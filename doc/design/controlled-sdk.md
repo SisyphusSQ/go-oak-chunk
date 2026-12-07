@@ -3,8 +3,7 @@
 `NewControlledExecutor(ctx, conn, config, hooks)` is an opt-in API for embedding
 applications which own approval, scheduling, credentials and database sessions.
 It does not use the ordinary executor's connection discovery, retry, strategy
-selection, progress goroutines or logging. Existing `NewExecutor` behavior is
-unchanged.
+selection, progress goroutines or logging.
 
 ## Caller responsibilities
 
@@ -55,9 +54,13 @@ the selected id count. A smaller count is rolled back and the run stops as
 `failed` without moving the keyset cursor. Limits are enforced before
 DML, not by treating a post-commit counter as a hard budget. When committed
 rows reach that budget, Run returns `budget_reached` and a nil error without
-waiting out the rate limit. Otherwise the executor waits for rows/rate with
-cancellation enabled; the caller must independently
-renew/check its execution lease during waits and queries. Hooks should finish
+waiting out the rate limit. Between batches, pacing spaces batch starts by
+`affected rows / RowsPerSec`. Candidate selection, hooks and transaction time
+count toward that interval. A three-row batch at ten rows per second that
+takes 200 ms waits about 100 ms after its receipt. If the work fills the
+interval, the next batch can start immediately. Canceling the run or calling
+`Stop()` interrupts a pending wait. The caller must independently renew and
+check its execution lease during waits and queries. Hooks should finish
 within their supplied context; approval checks happen at the statement boundary
 and cannot revoke a transaction already committed.
 
@@ -73,6 +76,40 @@ unknown transaction had no effect.
 `Run` returns `exhausted`, `budget_reached`, `guard_denied`, `canceled`, `timeout`,
 `failed` or `outcome_unknown`. Budget exhaustion is not proof that no matching
 rows remain. Each executor can run only once. Construct a new one for each run.
+
+## Replication lag guard
+
+Install `oak.BeforeBatchGuard` only in `ControlledHooks.BeforeBatch`. A replica
+can take several samples to recover. `BeforeBatch` uses the run deadline for
+that wait. Keep approval and lease checks in `BeforeStatement`, which shares
+the DELETE's short deadline. If there is already a preparation hook, call both
+hooks in sequence and propagate the first error.
+
+Pass `replication.NewProber` a caller-owned `DialFunc`. It must honor its
+context and return a dedicated `*sql.Conn` for the requested endpoint. The
+prober releases each borrowed replica connection after probing. The caller
+owns the connection pools, credentials and driver logging policy. Use a
+silent or redacting driver logger and give endpoints public aliases that are
+safe to include in metrics. If `Config.Discover` is enabled, supply a separate
+primary connection for discovery. The caller retains ownership of that
+connection. The prober refreshes the replica list on each probe.
+
+The default source reads replication status. A stopped thread, missing or
+NULL lag, failed probe, or too few healthy replicas closes the gate. By
+default all channels are checked and the largest lag is used. Set
+`Config.Channel` to check only the named channel. For `SourceHeartbeat`,
+use a pt-heartbeat table with the `ts` and `server_id` columns and run
+pt-heartbeat with `--utc`. Configure `HeartbeatTable` with its SQL identifier.
+For each selected channel the prober binds its `Source_Server_Id` or
+`Master_Server_Id` as the heartbeat row's `server_id`.
+
+A sample at or above `MaxLag` pauses execution. The gate resumes when a
+fresh, healthy sample is at or below `ResumeLag`. Expired or future-dated
+samples are unavailable. `OnUnavailable` chooses whether to wait for a new
+sample or yield the run. `MaxWait` limits cumulative gate waiting across all
+batches in one run. Time spent doing batch work is excluded. Construct a new
+guard for each run. When it yields, `Run` reports `guard_denied` in the
+`prepare` phase and `errors.Is(err, replication.ErrLagYield)` is true.
 
 ## Stop and resource ownership
 

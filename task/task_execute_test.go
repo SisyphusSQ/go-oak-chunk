@@ -8,15 +8,20 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
 	parser_mysql "github.com/pingcap/tidb/parser/mysql"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
+	"github.com/SisyphusSQ/go-oak-chunk/v3/log"
 	"github.com/SisyphusSQ/go-oak-chunk/v3/mysql"
+	"github.com/SisyphusSQ/go-oak-chunk/v3/task/lag_checker"
 )
 
 type executeDriverPlan struct {
@@ -267,5 +272,57 @@ func TestExecute_WriteErrBranch_CanceledIsNormalized(t *testing.T) {
 	})
 	if !errors.Is(err, ErrExecutionStopped) {
 		t.Fatalf("Execute() should normalize context.Canceled to ErrExecutionStopped, got %v", err)
+	}
+}
+
+func TestExecuteStopsOnReplicaInitFailureAndRedactsConfig(t *testing.T) {
+	core, entries := observer.New(zap.DebugLevel)
+	log.NewFromSugaredLogger(zap.New(core).Sugar())
+	t.Cleanup(func() { log.NewFromSugaredLogger(zap.NewNop().Sugar()) })
+
+	cfg := &conf.Config{Host: "synthetic-primary.invalid", Password: "synthetic-config-marker"}
+	const raw = "synthetic-driver-detail"
+	db := newExecuteTestDB(t, executeDriverPlan{queryErr: errors.New(raw)})
+	err := Execute(context.Background(), cfg, newExecuteTestWriter(db, 1), RunOptions{})
+	if err == nil {
+		t.Fatal("replica initialization failure was ignored")
+	}
+	output := fmt.Sprint(entries.All()) + err.Error()
+	for _, marker := range []string{cfg.Host, cfg.Password, raw} {
+		if strings.Contains(output, marker) {
+			t.Fatal("sensitive marker in task output")
+		}
+	}
+	if strings.Contains(output, "selected strategy") {
+		t.Fatal("strategy launched after initialization failure")
+	}
+}
+
+func TestExecuteRedactsConfigWhenReplicaChecksDisabled(t *testing.T) {
+	core, entries := observer.New(zap.DebugLevel)
+	log.NewFromSugaredLogger(zap.New(core).Sugar())
+	t.Cleanup(func() { log.NewFromSugaredLogger(zap.NewNop().Sugar()) })
+	cfg := &conf.Config{NoSlaves: true, Host: "synthetic-primary.invalid", Password: "synthetic-config-marker"}
+	db := newExecuteTestDB(t, executeDriverPlan{beginTxErr: context.Canceled})
+	err := Execute(context.Background(), cfg, newExecuteTestWriter(db, 0), RunOptions{})
+	if !errors.Is(err, ErrExecutionStopped) {
+		t.Fatalf("unexpected task result: %v", err)
+	}
+	output := fmt.Sprint(entries.All())
+	if strings.Contains(output, cfg.Host) || strings.Contains(output, cfg.Password) {
+		t.Fatal("sensitive configuration in task logs with replica checks disabled")
+	}
+}
+
+func TestPeriodicCheckStopsIssuingTokensOnUnavailable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	// The scheduler starts with the synchronous sample, then must stop as soon
+	// as the next check finds no healthy replica.
+	writer := newExecuteTestWriter(nil, 1)
+	tokens := make(chan int64, 4)
+	err := getStopTime(ctx, &lag_checker.SlaveChecker{}, tokens, NewRateLimiter(0, 0, 0, false), writer)
+	if err == nil || ctx.Err() != nil || len(tokens) != 1 {
+		t.Fatalf("probe failure: err=%v tokens=%d", err, len(tokens))
 	}
 }
