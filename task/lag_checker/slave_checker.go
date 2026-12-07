@@ -3,10 +3,12 @@ package lag_checker
 import (
 	"context"
 	"database/sql"
-	"strconv"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
+	"github.com/SisyphusSQ/go-oak-chunk/v3/internal/replicastatus"
 	"github.com/SisyphusSQ/go-oak-chunk/v3/log"
 	"github.com/SisyphusSQ/go-oak-chunk/v3/mysql"
 	"github.com/SisyphusSQ/go-oak-chunk/v3/utils/string_utils"
@@ -19,9 +21,16 @@ type SlaveChecker struct {
 
 type slaveInfo struct {
 	MysqlClient *sql.DB
-	host        string
 	lagSql      string
-	canSkip     bool
+}
+
+var errUnavailable = errors.New("replica lag unavailable")
+
+func unavailable(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errUnavailable
 }
 
 func NewSlaveChecker(masterClient *sql.DB, config *conf.Config) (*SlaveChecker, error) {
@@ -30,173 +39,125 @@ func NewSlaveChecker(masterClient *sql.DB, config *conf.Config) (*SlaveChecker, 
 
 func NewSlaveCheckerWithContext(ctx context.Context, masterClient *sql.DB, config *conf.Config) (*SlaveChecker, error) {
 	if config.NoSlaves {
-		log.Logger.Debug("NoSlaves is true, skip create SlaveChecker")
 		return nil, nil
 	}
 
-	var (
-		hosts         = make([]mysql.SlaveHost, 0)
-		mysqlClients  = make([]*sql.DB, 0)
-		slaves        = make([]*slaveInfo, 0)
-		includeSlaves = strings.Split(config.IncludeSlaves, ",")
-		excludeSlaves = strings.Split(config.ExcludeSlaves, ",")
-	)
-	showSlaveSql, err := getCheckSql(ctx, masterClient, "master")
+	hosts, err := discover(ctx, masterClient)
 	if err != nil {
 		return nil, err
 	}
-
-	rows, err := masterClient.QueryContext(ctx, showSlaveSql)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var h mysql.SlaveHost
-		err = rows.Scan(&h.ServerId, &h.Host, &h.Port, &h.MasterId, &h.SlaveUUID)
+	include := strings.Split(config.IncludeSlaves, ",")
+	exclude := strings.Split(config.ExcludeSlaves, ",")
+	checker := &SlaveChecker{}
+	for _, host := range hosts {
+		if config.IncludeSlaves != "" && !string_utils.ContainsAny(host.Host, include) {
+			continue
+		}
+		if config.ExcludeSlaves != "" && string_utils.ContainsAny(host.Host, exclude) {
+			continue
+		}
+		client, err := mysql.NewMysqlClientForSlaveAtPort(config, host.Host, host.Port)
 		if err != nil {
+			checker.Close()
+			return nil, unavailable(ctx)
+		}
+		_, status, err := checkCommands(ctx, client)
+		if err != nil {
+			_ = client.Close()
+			checker.Close()
 			return nil, err
 		}
-
-		hosts = append(hosts, h)
+		checker.Slaves = append(checker.Slaves, &slaveInfo{MysqlClient: client, lagSql: status})
 	}
-	if err = rows.Err(); err != nil {
+	if len(checker.Slaves) == 0 {
+		return nil, errUnavailable
+	}
+	return checker, nil
+}
+
+func checkCommands(ctx context.Context, db *sql.DB) (string, string, error) {
+	version, err := mysql.CheckVersionContext(ctx, db)
+	if err != nil {
+		return "", "", unavailable(ctx)
+	}
+	return replicastatus.Commands(version)
+}
+
+func discover(ctx context.Context, db *sql.DB) ([]mysql.SlaveHost, error) {
+	query, _, err := checkCommands(ctx, db)
+	if err != nil {
 		return nil, err
 	}
-
-	for _, host := range hosts {
-		log.Logger.Debugf("slave host: [%s]", host.Host)
-		if config.IncludeSlaves != "" {
-			if !string_utils.ContainsAny(host.Host, includeSlaves) {
-				continue
-			}
-		} else if config.ExcludeSlaves != "" {
-			if string_utils.ContainsAny(host.Host, excludeSlaves) {
-				continue
-			}
-		}
-		log.Logger.Debugf("Prepare to check slave lag, host: [%s]", host.Host)
-
-		client, err := mysql.NewMysqlClientForSlave(config, host.Host)
-		if err != nil {
-			log.Logger.Debugf("Slave host can't be created, host: [%s]", host.Host)
-			continue
-		}
-
-		lagSql, err := getCheckSql(ctx, client, "slave")
-		if err != nil {
-			log.Logger.Debugf("Can't get slave lag check sql, host: [%s]", host.Host)
-			continue
-		}
-
-		slave := &slaveInfo{
-			host:        host.Host,
-			MysqlClient: client,
-			lagSql:      lagSql,
-		}
-		slaves = append(slaves, slave)
-		mysqlClients = append(mysqlClients, client)
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, unavailable(ctx)
 	}
-
-	slaveChecker := &SlaveChecker{
-		Slaves: slaves,
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, unavailable(ctx)
 	}
-	return slaveChecker, nil
+	var hosts []mysql.SlaveHost
+	for rows.Next() {
+		var host mysql.SlaveHost
+		foundPort := false
+		dest := make([]any, len(columns))
+		for i, col := range columns {
+			switch strings.ToLower(col) {
+			case "host":
+				dest[i] = &host.Host
+			case "port":
+				dest[i] = &host.Port
+				foundPort = true
+			default:
+				dest[i] = new(sql.RawBytes)
+			}
+		}
+		if err := rows.Scan(dest...); err != nil || host.Host == "" || !foundPort || host.Port < 0 || host.Port > 65535 {
+			return nil, unavailable(ctx)
+		}
+		hosts = append(hosts, host)
+	}
+	if rows.Err() != nil {
+		return nil, unavailable(ctx)
+	}
+	return hosts, nil
 }
 
 func (s *SlaveChecker) CheckLag(ctx context.Context) error {
+	if len(s.Slaves) == 0 {
+		return errUnavailable
+	}
 	var maxLag int64
 	for _, sl := range s.Slaves {
-		if sl.canSkip {
-			continue
-		}
-
-		// 默认不是多源同步
-		slaveLag, err := s.getSlaveLag(ctx, sl.MysqlClient, sl.lagSql)
+		lag, err := s.getSlaveLag(ctx, sl.MysqlClient, sl.lagSql)
 		if err != nil {
-			// 如果此处取Seconds_Behind_Master报错了。则默认该从库已坏，并将其从延迟检测中摘除
-			sl.canSkip = true
-			log.Logger.Warnf("SlaveHost[%s], fetch slave lag got err: %v", sl.host, err)
-			continue
+			return err
 		}
-
-		log.Logger.Debugf("SlaveHost[%s], Seconds_Behind_Master: %d", sl.host, slaveLag)
-		if slaveLag > maxLag {
-			maxLag = slaveLag
-		}
+		maxLag = max(maxLag, lag)
 	}
-
 	s.MaxLag = maxLag
-	log.Logger.Debugf("MaxLag Seconds_Behind_Master: %d", maxLag)
+	log.Logger.Debugf("Maximum replica lag in seconds: %d", maxLag)
 	return nil
 }
 
 func (s *SlaveChecker) Close() {
 	for _, sl := range s.Slaves {
-		sl.MysqlClient.Close()
+		_ = sl.MysqlClient.Close()
 	}
 }
 
-func (s *SlaveChecker) getSlaveLag(ctx context.Context, client *sql.DB, lagSql string) (slaveLag int64, err error) {
-	slaveStatusRows, err := client.QueryContext(ctx, lagSql)
+func (s *SlaveChecker) getSlaveLag(ctx context.Context, client *sql.DB, lagSql string) (int64, error) {
+	rows, err := client.QueryContext(ctx, lagSql)
 	if err != nil {
+		return 0, unavailable(ctx)
+	}
+	lag, _, err := replicastatus.Read(rows, "", false)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, err
 	}
-	defer slaveStatusRows.Close()
-
-	slaveCols, err := slaveStatusRows.Columns()
-	if err != nil {
-		return 0, err
-	}
-
-	for slaveStatusRows.Next() {
-		scanArgs := make([]interface{}, len(slaveCols))
-		for i := range scanArgs {
-			scanArgs[i] = &sql.RawBytes{}
-		}
-
-		if err = slaveStatusRows.Scan(scanArgs...); err != nil {
-			return 0, err
-		}
-
-		slaveLag, err = mysql.ColumnValueInt64(scanArgs, slaveCols, "Seconds_Behind_Master")
-		if err != nil {
-			return 0, err
-		}
-	}
-	if err = slaveStatusRows.Err(); err != nil {
-		return 0, err
-	}
-	return slaveLag, nil
-}
-
-func getCheckSql(ctx context.Context, client *sql.DB, either string) (string, error) {
-	// 首先确定MySQL的版本
-	// 8.0.21以下版本用 SHOW SLAVE STATUS
-	// 8.0.22 以及8.1.x 8.2.x ...用 SHOW REPLICA STATUS
-	version, err := mysql.CheckVersionContext(ctx, client)
-	if err != nil {
-		return "", err
-	}
-
-	ver1, _ := strconv.ParseInt(strings.Split(version, ".")[0], 10, 64)
-	ver2, _ := strconv.ParseInt(strings.Split(version, ".")[1], 10, 64)
-	subStr := strings.Split(strings.Split(version, ".")[2], "-")[0]
-	ver3, _ := strconv.ParseInt(subStr, 10, 64)
-
-	if either == "master" {
-		if (ver1 >= 8 && ver3 >= 21) || (ver1 >= 8 && ver2 > 0) {
-			return "SHOW REPLICA HOSTS", nil
-		} else {
-			return "SHOW SLAVE HOSTS", nil
-		}
-	} else {
-		// either == "slave"
-		if (ver1 >= 8 && ver3 >= 21) || (ver1 >= 8 && ver2 > 0) {
-			return "SHOW REPLICA STATUS", nil
-		} else {
-			return "SHOW SLAVE STATUS", nil
-		}
-	}
+	return int64(lag / time.Second), nil
 }

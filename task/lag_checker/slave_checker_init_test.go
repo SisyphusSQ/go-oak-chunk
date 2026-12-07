@@ -16,6 +16,8 @@ import (
 )
 
 type initDriverPlan struct {
+	version        string
+	host           string
 	blockVersion   bool
 	blockHostQuery bool
 }
@@ -68,19 +70,27 @@ func (c *initFakeConn) QueryContext(ctx context.Context, query string, _ []drive
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
+		version := c.state.plan.version
+		if version == "" {
+			version = "8.0.36"
+		}
 		return &initFakeRows{
 			columns: []string{"@@version"},
-			rows:    [][]driver.Value{{[]byte("8.0.36")}},
+			rows:    [][]driver.Value{{[]byte(version)}},
 		}, nil
-	case strings.Contains(lower, "show slave hosts"), strings.Contains(lower, "show replica hosts"):
+	case strings.Contains(lower, "show slave hosts"), strings.Contains(lower, "show replicas"):
 		c.state.hostQueryCalls.Add(1)
 		if c.state.plan.blockHostQuery {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
+		var values [][]driver.Value
+		if c.state.plan.host != "" {
+			values = [][]driver.Value{{int64(1), c.state.plan.host, int64(3307), int64(2), "uuid"}}
+		}
 		return &initFakeRows{
 			columns: []string{"Server_id", "Host", "Port", "Master_id", "Slave_UUID"},
-			rows:    [][]driver.Value{},
+			rows:    values,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unexpected query: %s", query)
@@ -192,5 +202,20 @@ func TestNewSlaveCheckerWithContext_RespectsCancelDuringHostQuery(t *testing.T) 
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timeout waiting NewSlaveCheckerWithContext return")
+	}
+}
+
+func TestLegacyQueriesAtMySQLVersionBoundary(t *testing.T) {
+	for _, tt := range []struct{ version, discovery, status string }{
+		{"5.7.44", "SHOW SLAVE HOSTS", "SHOW SLAVE STATUS"},
+		{"8.0.21-log", "SHOW SLAVE HOSTS", "SHOW SLAVE STATUS"},
+		{"8.0.22", "SHOW REPLICAS", "SHOW REPLICA STATUS"},
+		{"8.4.0", "SHOW REPLICAS", "SHOW REPLICA STATUS"},
+	} {
+		db, _ := newInitTestDB(t, initDriverPlan{version: tt.version})
+		d, s, err := checkCommands(context.Background(), db)
+		if err != nil || d != tt.discovery || s != tt.status {
+			t.Errorf("%s: got %q %q %v", tt.version, d, s, err)
+		}
 	}
 }

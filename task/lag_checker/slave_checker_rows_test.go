@@ -7,8 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
+	"github.com/SisyphusSQ/go-oak-chunk/v3/log"
 )
 
 type lagRowsPlan struct {
@@ -183,4 +190,68 @@ func TestSlaveChecker_GetSlaveLag_RowsFinalizationRisks(t *testing.T) {
 
 func int64Ptr(v int64) *int64 {
 	return &v
+}
+
+func TestLegacyLagRequiresAllChannelsAndRecovers(t *testing.T) {
+	columns := []string{"Seconds_Behind_Source", "Replica_IO_Running", "Replica_SQL_Running"}
+	healthy := [][]driver.Value{{int64(9), "Yes", "Yes"}, {int64(2), "Yes", "Yes"}}
+	db, state := newLagTestDB(t, lagRowsPlan{columns: columns, rows: healthy})
+	checker := &SlaveChecker{Slaves: []*slaveInfo{{MysqlClient: db, lagSql: "SHOW REPLICA STATUS"}}}
+	for _, tt := range []struct {
+		label string
+		plan  lagRowsPlan
+	}{
+		{"null lag", lagRowsPlan{columns: columns, rows: [][]driver.Value{healthy[0], {nil, "Yes", "Yes"}}}},
+		{"io stopped", lagRowsPlan{columns: columns, rows: [][]driver.Value{{int64(0), "Connecting", "Yes"}}}},
+		{"sql stopped", lagRowsPlan{columns: columns, rows: [][]driver.Value{{int64(0), "Yes", "No"}}}},
+		{"missing lag", lagRowsPlan{columns: columns[1:], rows: [][]driver.Value{{"Yes", "Yes"}}}},
+		{"empty", lagRowsPlan{columns: columns}},
+	} {
+		state.plan = tt.plan
+		if err := checker.CheckLag(context.Background()); err == nil {
+			t.Fatalf("%s passed", tt.label)
+		}
+		state.plan = lagRowsPlan{columns: columns, rows: healthy}
+		if err := checker.CheckLag(context.Background()); err != nil || checker.MaxLag != 9 {
+			t.Fatalf("%s recovery: lag=%d err=%v", tt.label, checker.MaxLag, err)
+		}
+	}
+	state.plan.columns = []string{"Seconds_Behind_Master", "Slave_IO_Running", "Slave_SQL_Running"}
+	if err := checker.CheckLag(context.Background()); err != nil || checker.MaxLag != 9 {
+		t.Fatal("legacy columns not accepted")
+	}
+}
+
+func TestLegacyCheckerRedactsLogsAndErrors(t *testing.T) {
+	core, entries := observer.New(zap.DebugLevel)
+	log.NewFromSugaredLogger(zap.New(core).Sugar())
+	t.Cleanup(func() { log.NewFromSugaredLogger(zap.NewNop().Sugar()) })
+	const host = "fixture-host.invalid"
+	const password = "password-marker"
+	const driverError = "synthetic-driver-marker"
+
+	discovery, _ := newInitTestDB(t, initDriverPlan{host: host})
+	_, err := NewSlaveCheckerWithContext(context.Background(), discovery, &conf.Config{ExcludeSlaves: host, Password: password})
+	if err == nil {
+		t.Fatal("filtered discovery passed")
+	}
+	text := err.Error()
+
+	db, state := newLagTestDB(t, lagRowsPlan{nextErr: errors.New(driverError + " " + host + " " + password)})
+	checker := &SlaveChecker{Slaves: []*slaveInfo{{MysqlClient: db, lagSql: "SHOW REPLICA STATUS"}}}
+	err = checker.CheckLag(context.Background())
+	if err == nil {
+		t.Fatal("driver error passed")
+	}
+	text += err.Error()
+	state.plan = lagRowsPlan{columns: []string{"Seconds_Behind_Master", "Slave_IO_Running", "Slave_SQL_Running"}, rows: [][]driver.Value{{int64(3), "Yes", "Yes"}}}
+	if err := checker.CheckLag(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	text += fmt.Sprint(entries.All())
+	for _, marker := range []string{host, password, driverError} {
+		if strings.Contains(text, marker) {
+			t.Fatal("sensitive marker in legacy checker output")
+		}
+	}
 }

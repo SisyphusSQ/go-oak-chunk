@@ -2,7 +2,6 @@ package task
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,15 +67,10 @@ func Execute(ctx context.Context, config *conf.Config, writer *mysql.Writer, opt
 		return fmt.Errorf("writer is nil")
 	}
 
-	// print json of config
-	configJson, err := json.Marshal(&config)
-	if err == nil {
-		log.Logger.Debugf("config json: %s", string(configJson))
-	}
-
 	var (
 		wg                    sync.WaitGroup
-		runCtx, cancel        = context.WithCancel(ctx)
+		runCtx, stopRun       = context.WithCancelCause(ctx)
+		cancel                = func() { stopRun(nil) }
 		deferCancelOnce       sync.Once
 		cleanupOnce           sync.Once
 		printProgressDoneChan = make(chan struct{}, 1)
@@ -99,11 +93,6 @@ func Execute(ctx context.Context, config *conf.Config, writer *mysql.Writer, opt
 	}
 
 	sl, err := lag_checker.NewSlaveCheckerWithContext(runCtx, writer.MysqlClient, config)
-	if err != nil {
-		log.Logger.Errorf("create SlaveChecker goroutine is failed, err: %v", err)
-		sl = nil
-	}
-
 	cleanup := func() {
 		cleanupOnce.Do(func() {
 			if sl != nil {
@@ -115,12 +104,10 @@ func Execute(ctx context.Context, config *conf.Config, writer *mysql.Writer, opt
 		})
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		getStopTime(runCtx, sl, bucketNum, rateLimiter, writer)
-		log.Logger.Debug("getStopTime goroutine is finished")
-	}()
+	if err != nil {
+		cleanup()
+		return normalizeStopError(err)
+	}
 
 	// Preflight runs before the first chunk. Skipped under dry-run (no DB work).
 	if !config.DryRun {
@@ -130,6 +117,23 @@ func Execute(ctx context.Context, config *conf.Config, writer *mysql.Writer, opt
 			return err
 		}
 	}
+
+	// Interactive preflight can take time. Obtain the initial sample immediately
+	// before launching the strategy.
+	if sl != nil {
+		if err := sl.CheckLag(runCtx); err != nil {
+			cleanup()
+			return normalizeStopError(err)
+		}
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := getStopTime(runCtx, sl, bucketNum, rateLimiter, writer); err != nil {
+			stopRun(err)
+		}
+	}()
 
 	strategy := selectStrategy(config, writer)
 	log.Logger.Infof("selected strategy: %s", strategy.Name())
@@ -170,31 +174,35 @@ func Execute(ctx context.Context, config *conf.Config, writer *mysql.Writer, opt
 		}
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			deferCancelOnce.Do(cancel)
-			cleanup()
-			waitProgressDone()
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return ErrExecutionStopped
-			}
+	// A canceled parent may carry an arbitrary cause. Preserve the public stop
+	// semantics and expose only errors produced by our own replica monitor.
+	runError := func() error {
+		if ctx.Err() != nil {
 			return ctx.Err()
-		case execErr := <-executeErrChan:
-			if execErr != nil {
-				execErr = normalizeStopError(execErr)
-				deferCancelOnce.Do(cancel)
-				cleanup()
-				waitProgressDone()
-				return execErr
-			}
-			executeErrChan = nil
-		case <-tasksDoneChan:
-			deferCancelOnce.Do(cancel)
-			cleanup()
-			waitProgressDone()
-			return nil
 		}
+		return context.Cause(runCtx)
+	}
+	for {
+		var result error
+		select {
+		case <-runCtx.Done():
+		case result = <-executeErrChan:
+			executeErrChan = nil
+			if result == nil {
+				continue
+			}
+		case <-tasksDoneChan:
+			if executeErrChan != nil {
+				result = <-executeErrChan
+			}
+		}
+		if err := runError(); err != nil {
+			result = err
+		}
+		deferCancelOnce.Do(cancel)
+		cleanup()
+		waitProgressDone()
+		return normalizeStopError(result)
 	}
 }
 
@@ -283,38 +291,32 @@ func runPreflight(ctx context.Context, config *conf.Config, writer *mysql.Writer
 	return nil
 }
 
-func getStopTime(ctx context.Context, sl *lag_checker.SlaveChecker, bucketNum chan int64, rateLimiter *RateLimiter, writer *mysql.Writer) {
+func getStopTime(ctx context.Context, sl *lag_checker.SlaveChecker, bucketNum chan int64, rateLimiter *RateLimiter, writer *mysql.Writer) error {
+	first := true
 	for {
 		select {
 		case <-ctx.Done():
 			log.Logger.Debug("get stop time is finished")
-			return
+			return nil
 		default:
 		}
 
 		if writer.IsFinished() {
 			log.Logger.Debug("get stop time is finished")
-			return
+			return nil
 		}
 
-		var (
-			token  int64
-			lag    int64
-			lagErr error
-		)
-		if sl != nil {
-			log.Logger.Debug("start to get slave check lag")
-			lagErr = sl.CheckLag(ctx)
-			if lagErr != nil {
-				log.Logger.Errorf("slave check lag got err: %v", lagErr)
-			} else {
-				lag = sl.MaxLag
-			}
-		}
-
-		if sl == nil || lagErr != nil {
+		var token int64
+		if sl == nil {
 			token = rateLimiter.bucketErrHandle()
 		} else {
+			if !first {
+				if err := sl.CheckLag(ctx); err != nil {
+					return err
+				}
+			}
+			first = false
+			lag := sl.MaxLag
 			rateLimiter.SetCurrentLag(lag)
 			log.Logger.Debugf("sl.MaxLag: %d", lag)
 			if rateLimiter.ShouldThrottle(lag) {
@@ -323,14 +325,14 @@ func getStopTime(ctx context.Context, sl *lag_checker.SlaveChecker, bucketNum ch
 				if len(bucketNum) < 500 {
 					select {
 					case <-ctx.Done():
-						return
+						return nil
 					case bucketNum <- vars.LagThreshold:
 					default:
 					}
 				}
 				select {
 				case <-ctx.Done():
-					return
+					return nil
 				case <-time.After(800 * time.Millisecond):
 				}
 				continue
@@ -347,7 +349,7 @@ func getStopTime(ctx context.Context, sl *lag_checker.SlaveChecker, bucketNum ch
 		if len(bucketNum) < 500 {
 			select {
 			case <-ctx.Done():
-				return
+				return nil
 			case bucketNum <- token + correct:
 			default:
 			}
@@ -360,7 +362,7 @@ func getStopTime(ctx context.Context, sl *lag_checker.SlaveChecker, bucketNum ch
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(sleepTime):
 		}
 	}

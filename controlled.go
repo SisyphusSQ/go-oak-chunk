@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/SisyphusSQ/go-oak-chunk/v3/replication"
 )
 
 // ControlledConfig is deliberately a typed DELETE plan, with no connection
@@ -192,6 +194,7 @@ func (e *ControlledExecutor) Run(ctx context.Context) (result ControlledResult, 
 		if runCtx.Err() != nil {
 			return e.contextFailure(result, runCtx)
 		}
+		batchStart := time.Now()
 		limit := min(e.cfg.BatchSize, int(e.cfg.MaxRows-result.CommittedRows))
 		op, stop := context.WithTimeout(runCtx, e.cfg.StatementTimeout)
 		ids, readErr := e.selectIDs(op, lastID, limit)
@@ -212,7 +215,12 @@ func (e *ControlledExecutor) Run(ctx context.Context) (result ControlledResult, 
 				if failed, failure, ok := e.contextOr(result, prepareErr, runCtx, "prepare"); ok {
 					return failed, failure
 				}
-				return e.failure(result, ControlledGuardDenied, "prepare", false)
+				failed, failure := e.failure(result, ControlledGuardDenied, "prepare", false)
+				if errors.Is(prepareErr, replication.ErrLagYield) {
+					// Preserve the public sentinel without exposing the hook's error text.
+					failure = errors.Join(failure, replication.ErrLagYield)
+				}
+				return failed, failure
 			}
 			if runCtx.Err() != nil {
 				return e.contextFailure(result, runCtx)
@@ -263,8 +271,12 @@ func (e *ControlledExecutor) Run(ctx context.Context) (result ControlledResult, 
 		if result.CommittedRows >= e.cfg.MaxRows {
 			break
 		}
-		delay := time.Duration(affected) * time.Second / time.Duration(e.cfg.RowsPerSec)
-		timer := time.NewTimer(delay)
+		interval := time.Duration(affected) * time.Second / time.Duration(e.cfg.RowsPerSec)
+		remaining := interval - time.Since(batchStart)
+		if remaining <= 0 {
+			continue
+		}
+		timer := time.NewTimer(remaining)
 		select {
 		case <-runCtx.Done():
 			timer.Stop()

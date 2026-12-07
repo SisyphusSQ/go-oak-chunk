@@ -3,9 +3,12 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"net"
 	"strconv"
+	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	driver "github.com/go-sql-driver/mysql"
 
 	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
 )
@@ -30,15 +33,29 @@ func NewMysqlClient(t *conf.Config) (*sql.DB, error) {
 }
 
 func NewMysqlClientForSlave(t *conf.Config, host string) (*sql.DB, error) {
-	dsn := t.User + ":" + t.Password + "@(" + host + ":" + strconv.Itoa(t.Port) + ")/" + t.Database
-	dsn += "?checkConnLiveness=true"
-	db, err := sql.Open("mysql", dsn)
+	return NewMysqlClientForSlaveAtPort(t, host, 0)
+}
+
+// NewMysqlClientForSlaveAtPort uses the discovered port, or the configured port when it is zero.
+func NewMysqlClientForSlaveAtPort(t *conf.Config, host string, port int) (*sql.DB, error) {
+	db, err := sql.Open("mysql", replicaDSN(t, host, port))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid replica connection configuration")
 	}
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(5)
 	return db, nil
+}
+
+func replicaDSN(t *conf.Config, host string, port int) string {
+	if port == 0 {
+		port = t.Port
+	}
+	cfg := driver.NewConfig()
+	cfg.User, cfg.Passwd, cfg.DBName = t.User, t.Password, t.Database
+	cfg.Net, cfg.Addr = "tcp", net.JoinHostPort(host, strconv.Itoa(port))
+	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = 2*time.Second, 2*time.Second, 2*time.Second
+	return cfg.FormatDSN()
 }
 
 func CheckVersion(client *sql.DB) (version string, err error) {

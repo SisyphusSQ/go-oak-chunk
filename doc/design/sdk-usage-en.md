@@ -579,3 +579,49 @@ func RunChunkJob(ctx context.Context, cfg *conf.Config) error {
 ```
 
 This pattern covers the core production needs for observability, online pace control, and interruption.
+
+## 18. Replication lag guard for controlled DELETE
+
+Use `github.com/SisyphusSQ/go-oak-chunk/v3/replication` to check replica lag
+before each controlled write. In this example, the caller supplies
+`endpoints` and a `dial` function backed by its own pools and credentials.
+The dialer must honor the supplied context and return a dedicated `*sql.Conn`
+that the prober releases after use. Give endpoints publicly safe names and
+configure a silent or redacting driver logger.
+
+Install the lag guard only in `BeforeBatch`. If that hook already prepares
+each batch, compose both operations and propagate the first error. The
+required `BeforeStatement` checks approval and lease under the same statement
+deadline as the DELETE. Waiting for replication there consumes the write budget.
+
+```go
+prober, err := replication.NewProber(ctx, replication.Config{
+    Endpoints: endpoints,
+}, dial, nil)
+if err != nil {
+    return err
+}
+defer prober.Close()
+
+hooks.BeforeBatch = oak.BeforeBatchGuard(prober, replication.Policy{
+    MaxLag:        5 * time.Second,
+    ResumeLag:     2 * time.Second,
+    SampleTTL:     3 * time.Second,
+    MaxWait:       30 * time.Second,
+    OnUnavailable: "yield",
+}, time.Second, time.Now)
+```
+
+This policy pauses at five seconds of lag, resumes at two seconds or less,
+and allows at most thirty seconds of waiting per batch. Missing or stale
+samples yield the run. Construct a new guard for each run and use
+`errors.Is(err, replication.ErrLagYield)` to recognize a yield from `Run`.
+With `Discover` enabled, supply a separate primary
+connection that you own. The prober refreshes discovery on every probe.
+For `SourceHeartbeat`, run pt-heartbeat with `--utc` and provide a table with
+`ts` and `server_id` columns. The prober binds each selected channel's
+`Source_Server_Id` or `Master_Server_Id` when reading its heartbeat row.
+
+`ControlledConfig.RowsPerSec` spaces batch starts and includes selection,
+guard, transaction and receipt time. Reaching the row budget returns
+`budget_reached` immediately. [Controlled SDK design](controlled-sdk.md)

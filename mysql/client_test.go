@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
+	sqlmysql "github.com/go-sql-driver/mysql"
 )
 
 func TestNewMysqlClient_PoolSizing(t *testing.T) {
@@ -169,4 +172,26 @@ func TestCheckVersionContext(t *testing.T) {
 			t.Fatal("timeout waiting CheckVersionContext cancel result")
 		}
 	})
+}
+
+func TestReplicaDSNUsesReportedPortAndPreservesPassword(t *testing.T) {
+	cfg := &conf.Config{Port: 3306, User: "probe", Password: "synthetic:@/?#%&", Database: "example"}
+	for _, tt := range []struct {
+		host               string
+		reported, wantPort int
+	}{
+		{"replica.invalid", 3317, 3317},
+		{"2001:db8::10", 0, 3306},
+	} {
+		got, err := sqlmysql.ParseDSN(replicaDSN(cfg, tt.host, tt.reported))
+		if err != nil {
+			t.Fatal("generated replica DSN did not parse")
+		}
+		if got.Addr != net.JoinHostPort(tt.host, strconv.Itoa(tt.wantPort)) || got.Net != "tcp" || got.Passwd != cfg.Password || got.User != cfg.User || got.DBName != cfg.Database {
+			t.Fatal("replica connection settings did not round-trip")
+		}
+		if got.Timeout <= 0 || got.ReadTimeout <= 0 || got.WriteTimeout <= 0 {
+			t.Fatal("unbounded replica timeout")
+		}
+	}
 }
