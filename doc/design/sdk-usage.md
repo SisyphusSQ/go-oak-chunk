@@ -604,6 +604,6 @@ hooks.BeforeBatch = oak.BeforeBatchGuard(prober, replication.Policy{
 }, time.Second, time.Now)
 ```
 
-此例在延迟达到 5 秒时暂停，降至 2 秒及以下恢复，单批最多等待 30 秒。探测失败或样本过期时，让出本轮。每轮创建独立门禁，让出时可用 `errors.Is(err, replication.ErrLagYield)` 识别 `Run` 返回的错误。启用 `Discover` 时由调用方另行提供并持有主库连接，每次探测重新发现从库。使用 `SourceHeartbeat` 时，pt-heartbeat 须启用 `--utc`，表含 `ts` 和 `server_id`；探测器按所选通道绑定 `Source_Server_Id` 或 `Master_Server_Id`。
+此例在延迟达到 5 秒时暂停，降至 2 秒及以下恢复，整轮累计最多等待 30 秒（跨批累计，不含批间工作耗时）。探测失败或样本过期时，让出本轮。每轮创建独立门禁，让出时可用 `errors.Is(err, replication.ErrLagYield)` 识别 `Run` 返回的错误。启用 `Discover` 时由调用方另行提供并持有主库连接，每次探测重新发现从库。使用 `SourceHeartbeat` 时，pt-heartbeat 须启用 `--utc`，表含 `ts` 和 `server_id`；探测器按所选通道绑定 `Source_Server_Id` 或 `Master_Server_Id`。
 
 `ControlledConfig.RowsPerSec` 按相邻批次的开始时间限速。选取候选、门禁、事务及回执耗时都计入本批间隔，行预算满后立即返回 `budget_reached`。[受控 SDK 设计](controlled-sdk.md)

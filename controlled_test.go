@@ -846,3 +846,40 @@ func TestControlledStopInterruptsPacing(t *testing.T) {
 		t.Fatalf("result=%+v err=%v statements=%d", result, runErr, len(state.statements))
 	}
 }
+
+func TestControlledPacingSkipsWaitWhenBatchExceedsInterval(t *testing.T) {
+	conn, _, cfg, hooks := controlledFixture(t)
+	cfg.BatchSize, cfg.MaxRows, cfg.RowsPerSec = 1, 2, 5
+	cfg.MaxDuration = 5 * time.Second
+	interval := time.Second / time.Duration(cfg.RowsPerSec)
+	var firstReceipt, secondStart time.Time
+	hooks.BeforeBatch = func(_ context.Context, batch ControlledBatch) error {
+		switch batch.Number {
+		case 1:
+			time.Sleep(interval + 80*time.Millisecond)
+		case 2:
+			secondStart = time.Now()
+		}
+		return nil
+	}
+	hooks.AfterCommit = func(_ context.Context, receipt ControlledReceipt) error {
+		if receipt.Number == 1 {
+			firstReceipt = time.Now()
+		}
+		return nil
+	}
+	executor, err := NewControlledExecutor(context.Background(), conn, cfg, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := executor.Run(context.Background())
+	if err != nil || result.Reason != ControlledBudgetReached || result.CommittedRows != 2 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if firstReceipt.IsZero() || secondStart.Before(firstReceipt) {
+		t.Fatal("missing or out-of-order batch timestamps")
+	}
+	if idle := secondStart.Sub(firstReceipt); idle >= interval/2 {
+		t.Fatalf("idle after overlong batch = %v, want less than %v", idle, interval/2)
+	}
+}

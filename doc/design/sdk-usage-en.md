@@ -613,8 +613,9 @@ hooks.BeforeBatch = oak.BeforeBatchGuard(prober, replication.Policy{
 ```
 
 This policy pauses at five seconds of lag, resumes at two seconds or less,
-and allows at most thirty seconds of waiting per batch. Missing or stale
-samples yield the run. Construct a new guard for each run and use
+and allows at most thirty seconds of cumulative waiting across the run
+(excluding batch work time). Missing or stale samples yield the run.
+Construct a new guard for each run and use
 `errors.Is(err, replication.ErrLagYield)` to recognize a yield from `Run`.
 With `Discover` enabled, supply a separate primary
 connection that you own. The prober refreshes discovery on every probe.

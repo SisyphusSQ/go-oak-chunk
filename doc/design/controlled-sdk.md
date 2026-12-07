@@ -106,7 +106,8 @@ For each selected channel the prober binds its `Source_Server_Id` or
 A sample at or above `MaxLag` pauses execution. The gate resumes when a
 fresh, healthy sample is at or below `ResumeLag`. Expired or future-dated
 samples are unavailable. `OnUnavailable` chooses whether to wait for a new
-sample or yield the run. `MaxWait` bounds a batch's wait. Construct a new
+sample or yield the run. `MaxWait` limits cumulative gate waiting across all
+batches in one run. Time spent doing batch work is excluded. Construct a new
 guard for each run. When it yields, `Run` reports `guard_denied` in the
 `prepare` phase and `errors.Is(err, replication.ErrLagYield)` is true.
 
