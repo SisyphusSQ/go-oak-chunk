@@ -1,0 +1,254 @@
+package periodic
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPlanFilterBinding(t *testing.T) {
+	filters := []Filter{
+		{"tenant", "=", "integer", []string{"-42"}},
+		{"tag", "IN", "string", []string{"a' OR 1=1", ""}},
+		{"day", "<", "string", []string{"2026-12-01T01:00:00Z"}},
+		{"code", "!=", "integer", []string{"18446744073709551615"}},
+		{"done", "IS NULL", "", nil},
+	}
+	clause, args, err := filterSQL(filters, "day")
+	want := " AND `tenant` = ? AND `tag` IN (?,?) AND `day` < ? AND `code` != ? AND `done` IS NULL"
+	if err != nil || clause != want || !reflect.DeepEqual(args, []any{int64(-42), "a' OR 1=1", "", "2026-12-01 01:00:00", uint64(math.MaxUint64)}) {
+		t.Fatalf("%s %v %v", clause, args, err)
+	}
+	for _, f := range []Filter{
+		{"bad.name", "=", "string", []string{"a"}},
+		{"x", "= 1 OR", "integer", []string{"0"}},
+		{"x", "=", "integer", []string{"18446744073709551616"}},
+		{"x", "=", "integer", []string{"+1"}},
+		{"x", "=", "string", nil},
+		{"x", "IS NOT NULL", "string", []string{""}},
+		{"x", "=", "string", []string{strings.Repeat("x", 257)}},
+		{"x", "IN", "string", make([]string, 101)},
+		{"x", "IN", "string", nil},
+		{"DAY", "IN", "string", []string{"2026-12-01T00:00:00Z"}},
+		{"day", "<", "string", []string{"2026-01-01"}},
+		{"day", ">", "string", []string{"2026-01-01T00:00:00Z"}},
+	} {
+		if _, _, err := filterSQL([]Filter{f}, "day"); !errors.Is(err, ErrPlan) {
+			t.Errorf("accepted %+v", f)
+		}
+	}
+	if _, _, err := filterSQL(make([]Filter, 11), "day"); !errors.Is(err, ErrPlan) {
+		t.Error("accepted 11 filters")
+	}
+}
+
+func TestPlanIntegerWidthsAndPK(t *testing.T) {
+	for _, tc := range []struct {
+		typ, value string
+		ok         bool
+	}{
+		{"tinyint", "128", false}, {"smallint(6) unsigned", "65535", true}, {"mediumint", "-8388609", false},
+		{"int unsigned", "-1", false}, {"bigint unsigned", "18446744073709551615", true}, {"bigint", "9223372036854775808", false},
+		{"varchar(8)", "1", false},
+	} {
+		if validFilterColumn(Filter{"a", "IN", "integer", []string{tc.value}}, Column{SQLType: tc.typ}, "ts") != tc.ok {
+			t.Errorf("wrong width/signedness %+v", tc)
+		}
+	}
+	for _, tc := range []struct {
+		typ, collation string
+		n              int
+		ok             bool
+	}{
+		{"varchar(128)", "utf8mb4_bin", 512, true}, {"binary(4)", "", 4, true}, {"char(255)", "utf8mb4_bin", 1020, false},
+		{"char(8)", "latin1_swedish_ci", 8, false}, {"decimal(8,0)", "", 8, false},
+	} {
+		if planPK(planColumn{Column: Column{SQLType: tc.typ, Collation: tc.collation, MaxBytes: tc.n}, Nullable: "NO"}) != tc.ok {
+			t.Errorf("unexpected PK %+v", tc)
+		}
+	}
+}
+
+func planTestSpec() Spec {
+	return Spec{
+		Target:   Target{Resource: "resource", ServerUUID: "uuid", Schema: "app", Table: "events"},
+		Strategy: MySQLTime, TimeColumn: "ts", CutoffUTC: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Filters: []Filter{{"tenant", "=", "integer", []string{"7"}}},
+	}
+}
+
+func TestPlanIndexOrder(t *testing.T) {
+	s := planTestSpec()
+	idx := map[string][]string{"a": {"ts"}, "z": {"tenant", "ts", "pk"}, "b": {"tenant", "ts"}, "aa": {"tenant", "ts", "other", "pk"}}
+	best, prefix := choosePlanIndex(s, idx, "pk")
+	if best != "b" || !reflect.DeepEqual(prefix, []string{"tenant"}) {
+		t.Fatal(best, prefix)
+	}
+	for _, f := range []Filter{{"tenant", "IN", "integer", []string{"7"}}, {"tenant", "=", "string", []string{""}}} {
+		s.Filters = []Filter{f}
+		if got, _ := choosePlanIndex(s, idx, "pk"); got != "a" {
+			t.Fatal("non-equality prefix admitted", got)
+		}
+	}
+	if got, _ := choosePlanIndex(s, map[string][]string{"bad": {"ts", "other"}}, "pk"); got != "" {
+		t.Fatal("unordered suffix")
+	}
+}
+
+type planFixture struct {
+	scenario string
+	count    int64
+	counted  bool
+}
+
+func (f *planFixture) script(t *testing.T) *mysqlScript {
+	return &mysqlScript{query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+		version := "8.0.36"
+		if f.scenario == "legacy" || f.scenario == "warnings" {
+			version = "5.7.40"
+		}
+		switch {
+		case q == sessionIdentitySQL:
+			return mysqlRows("uuid,user,db,id,zone,version,autocommit", []driver.Value{"uuid", "user@host", "app", int64(1), "+00:00", version, int64(1)}), nil
+		case strings.HasPrefix(q, "SELECT TABLE_ID FROM"):
+			return mysqlRows("id", []driver.Value{int64(77)}), nil
+		case strings.HasPrefix(q, "SELECT VERSION()"):
+			return mysqlRows("version,user,fk", []driver.Value{version, "user@host", int64(1)}), nil
+		case q == "SELECT @@global.partial_revokes":
+			if version == "5.7.40" {
+				t.Fatal("5.7 queried 8.0 variable")
+			}
+			return mysqlRows("partial", []driver.Value{map[string]int64{"partial": 1}[f.scenario]}), nil
+		case q == "SHOW COUNT(*) WARNINGS":
+			return mysqlRows("warnings", []driver.Value{map[string]int64{"warnings": 1}[f.scenario]}), nil
+		case q == planSafetyQuery:
+			if len(a) != 9 || a[0].Value != "'user'@'host'" || a[7].Value != "events" || a[8].Value != "app" {
+				t.Fatalf("bad catalog args %v", a)
+			}
+			v := []driver.Value{int64(1), int64(1), int64(0), int64(0)}
+			switch f.scenario {
+			case "grant":
+				v[0] = int64(0)
+			case "hidden":
+				v[1] = int64(0)
+			case "trigger":
+				v[2] = int64(1)
+			case "fk":
+				v[3] = int64(1)
+			}
+			return mysqlRows("global,access,trigger,fk", v), nil
+		case strings.HasPrefix(q, planColumnsQuery):
+			data := [][]driver.Value{{"BASE TABLE", "InnoDB", "id", "bigint unsigned", "", int64(0), nil, "NO", ""}, {"BASE TABLE", "InnoDB", "ts", "datetime(6)", "", int64(0), int64(6), "NO", "DEFAULT_GENERATED"}, {"BASE TABLE", "InnoDB", "tenant", "int unsigned", "", int64(0), nil, "NO", ""}}
+			switch f.scenario {
+			case "engine":
+				data[0][1] = "MyISAM"
+			case "precision":
+				data[1][6] = int64(7)
+			case "generated":
+				data[1][8] = "VIRTUAL GENERATED"
+			case "missing":
+				data = data[:2]
+			case "filter_type":
+				data[2][3] = "varchar(8)"
+			case "drift":
+				data[2][3] = "bigint unsigned"
+			}
+			return mysqlRows("kind,engine,name,type,collation,bytes,precision,nullable,extra", data...), nil
+		case q == planIndexesQuery:
+			data := [][]driver.Value{{"PRIMARY", int64(1), "id", "BTREE", nil, "A", "YES"}, {"idx", int64(1), "tenant", "BTREE", nil, "A", "YES"}, {"idx", int64(2), "ts", "BTREE", nil, "A", "YES"}}
+			names := "index,seq,col,kind,sub,dir,visible"
+			switch f.scenario {
+			case "legacy", "missing_visibility":
+				names = "index,seq,col,kind,sub,dir"
+				for i := range data {
+					data[i] = data[i][:6]
+				}
+			case "composite":
+				data = append(data, []driver.Value{"PRIMARY", int64(2), "tenant", "BTREE", nil, "A", "YES"})
+			case "invisible":
+				data[2][6] = "NO"
+			case "desc":
+				data[2][5] = "D"
+			case "prefix":
+				data[1][4] = int64(1)
+			case "no_time":
+				data = data[:1]
+			}
+			return mysqlRows(names, data...), nil
+		case strings.HasPrefix(q, "EXPLAIN "):
+			extra := "Using where"
+			if f.scenario == "filesort" {
+				extra = "Using filesort"
+			}
+			return mysqlRows("type,key,Extra", []driver.Value{"range", "idx", extra}), nil
+		case strings.HasPrefix(q, "SELECT /*+ MAX_EXECUTION_TIME("):
+			f.counted = true
+			if !strings.Contains(q, "COUNT(*) FROM (SELECT 1 FROM `app`.`events` FORCE INDEX (`idx`) WHERE `ts` < ? AND `tenant` = ? LIMIT ?)") || len(a) != 3 || a[0].Value != "2026-01-01 00:00:00" || a[2].Value != int64(11) {
+				t.Fatalf("unbounded count %s %v", q, a)
+			}
+			if f.scenario == "timeout" {
+				return nil, context.DeadlineExceeded
+			}
+			return mysqlRows("n", []driver.Value{f.count}), nil
+		}
+		t.Fatalf("unexpected SQL %s", q)
+		return nil, nil
+	}}
+}
+
+func TestPlanBoundedDigest(t *testing.T) {
+	var base Plan
+	for _, tc := range []struct {
+		name  string
+		count int64
+		state string
+	}{{"cap", 10, "exact"}, {"cap_plus_one", 11, "at_least"}, {"legacy", 0, "exact"}, {"drift", 8, "exact"}, {"timeout", 0, "unavailable"}, {"invalid", 12, "unavailable"}, {"filesort", 0, "unavailable"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := planFixture{scenario: tc.name, count: tc.count}
+			spec := planTestSpec()
+			p, err := (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, f.script(t)), spec, CountRequest{Cap: 10, Timeout: time.Second})
+			if p.Count.State != tc.state || f.counted == (tc.name == "filesort") {
+				t.Fatalf("state=%s counted=%v err=%v", p.Count.State, f.counted, err)
+			}
+			if tc.state == "unavailable" {
+				if !errors.Is(err, ErrCount) || p.Digest != "" {
+					t.Fatal("failed count authorized", err)
+				}
+				return
+			}
+			if err != nil || p.Count.Rows != tc.count || p.Index != "idx" || p.Spec.Target.TableID != "77" || p.Digest == "" || p.Count.At.IsZero() {
+				t.Fatalf("plan invalid %+v %v", p, err)
+			}
+			spec.Filters[0].Values[0] = "8"
+			if p.Spec.Filters[0].Values[0] != "7" {
+				t.Fatal("plan aliases caller")
+			}
+			if tc.name == "cap" {
+				base = p
+			} else if tc.name == "drift" {
+				if p.Shape == base.Shape || p.Digest == base.Digest {
+					t.Fatal("filter shape drift hidden")
+				}
+			} else if p.Digest != base.Digest {
+				t.Fatal("count or sample changed digest")
+			}
+		})
+	}
+}
+
+func TestPlanRejectsUnverifiedStructure(t *testing.T) {
+	for _, name := range []string{"partial", "warnings", "grant", "hidden", "trigger", "fk", "engine", "precision", "generated", "missing", "filter_type", "composite", "invisible", "missing_visibility", "desc", "prefix", "no_time"} {
+		t.Run(name, func(t *testing.T) {
+			f := planFixture{scenario: name}
+			p, err := (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, f.script(t)), planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
+			if !errors.Is(err, ErrStructure) || f.counted || p.Digest != "" {
+				t.Fatalf("unexpected admission %+v %v", p, err)
+			}
+		})
+	}
+}

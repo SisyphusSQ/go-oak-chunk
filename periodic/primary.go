@@ -1,0 +1,144 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+)
+
+// PrimaryEngine requires explicit MySQLPrimary approval. It never falls back
+// from a time-index plan. Use the same borrowed, locked session as M1.
+type PrimaryEngine struct{ MySQLEngine }
+
+const (
+	PrimaryMaxSpan  int64 = 100_000
+	PrimaryIntent         = "primary_scan_intent"
+	PrimaryRollback       = "primary_scan_rollback"
+	PrimaryAdvance        = "primary_scan_advance"
+	PrimaryReceipt        = "primary_scan_receipt"
+	PrimaryYield          = "primary_scan_yield"
+	PrimaryWrap           = "primary_scan_wrap"
+)
+
+var (
+	ErrPrimaryMaxRows    = errors.New("periodic: primary scan matching rows exceed allowance")
+	ErrPrimaryCheckpoint = errors.New("periodic: primary checkpoint not confirmed")
+)
+
+// Span is the maximum inclusive integer width of a segment. Rows and Duration
+// bound visible rows inspected and cumulative read time for the entire pass,
+// independently of the DELETE allowance. All three must be positive.
+type PrimaryLimits struct {
+	Span, Rows int64
+	Duration   time.Duration
+}
+
+// PrimaryCursor is a trusted, durable checkpoint, not caller-supplied task
+// input. High is inclusive, After exclusive. Key strings are canonical decimal.
+type PrimaryCursor struct {
+	Version, RunID, Digest, High, After string
+	Number                              int
+	Confirmed, Scanned                  int64
+	Elapsed                             time.Duration
+	Complete, Pending, Blocked          bool
+}
+
+type PrimaryRequest struct {
+	MySQLRequest
+	Scan               PrimaryLimits
+	Checkpoint         *PrimaryCursor
+	EnforceTotalBudget bool
+	YieldAt            time.Time
+}
+
+type PrimaryEvent struct {
+	Phase                 string
+	Cursor                PrimaryCursor
+	Lower, Upper          string
+	SpanRows, VisibleRows int64
+	Duration              time.Duration
+	Batch                 int
+}
+
+type PrimaryHooks struct {
+	MySQLHooks
+	// Save durably records non-receipt transitions. Persist receipt progress
+	// atomically with the batch in AfterCommit using PrimaryProgress(ctx).
+	Save func(context.Context, PrimaryEvent) error
+}
+
+type primaryEventKey struct{}
+
+// PrimaryProgress returns a copy of the scan evidence bound to the hook.
+// The receipt event is final only if the controller confirms persistence.
+func PrimaryProgress(ctx context.Context) (PrimaryEvent, bool) {
+	if ctx == nil {
+		return PrimaryEvent{}, false
+	}
+	e, ok := ctx.Value(primaryEventKey{}).(PrimaryEvent)
+	return e, ok
+}
+
+func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
+	if ctx == nil || q == nil || validateSpecFor(s, MySQLPrimary) != nil {
+		return Plan{}, ErrPlan
+	}
+	fields, err := planSafety(ctx, q, s.Target)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	cols, err := planColumns(ctx, q, s)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	indexes, err := planIndexes(ctx, q, s.Target, fields)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	pk := cols["id"]
+	if indexes["PRIMARY"][0] != "id" || pk.Name != "id" || !planPK(pk) || mysqlIntegerBits(pk.SQLType) == 0 {
+		return Plan{}, ErrStructure
+	}
+	s.CutoffUTC = s.CutoffUTC.UTC()
+	s.Filters = append([]Filter(nil), s.Filters...)
+	for i := range s.Filters {
+		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
+	}
+	p := Plan{Spec: s, Version: string(MySQLPrimary), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: "PRIMARY"}
+	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, pk.Name, p.Index, indexes[p.Index])
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Digest, err = planHash(p.Version, s, p.Shape)
+	if err != nil {
+		return Plan{}, err
+	}
+	return p, nil
+}
+
+// Plan verifies a declared single integer id PRIMARY and counts matches
+// using bounded numeric ranges, a fixed high key and a total timeout.
+func (PrimaryEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count CountRequest) (Plan, error) {
+	if ctx == nil || conn == nil || validateSpecFor(spec, MySQLPrimary) != nil || count.Cap < 1 || count.Cap > 1_000_000 || count.Timeout <= 0 {
+		return Plan{}, ErrPlan
+	}
+	op, cancel := context.WithTimeout(ctx, count.Timeout)
+	defer cancel()
+	session, err := inspectIdentity(op, conn, spec.Target)
+	if err != nil {
+		return Plan{}, err
+	}
+	spec.Target = session.Target
+	p, err := primaryInspect(op, conn, spec)
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Count, err = primaryCount(op, conn, p, count.Cap, PrimaryCursor{})
+	if err != nil {
+		p.Digest = ""
+		return p, errors.Join(ErrCount, op.Err())
+	}
+	return p, nil
+}

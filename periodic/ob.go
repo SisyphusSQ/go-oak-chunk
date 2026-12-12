@@ -1,0 +1,88 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"time"
+)
+
+// OBPrimary is the single integer-PK OceanBase path. OBPartition is the
+// explicit, local-index partition path. Neither mode falls back to the other.
+const OBPrimary Strategy = "ob.primary.v1"
+
+// OBEngine borrows preconfigured OceanBase MySQL-mode connections. The caller
+// owns tenant routing, the platform lease, physical quarantine and close.
+type OBEngine struct{}
+
+type OBPlan struct {
+	Plan
+	Partitions []string
+	Tablets    map[string]int64
+	IndexID    int64
+}
+
+// OBRequest.Writers corresponds positionally to NewRun's pinned connections.
+// Resume has one entry per partition with durable progress, "" for OBPrimary.
+type OBRequest struct {
+	Binding    Binding
+	Plan       OBPlan
+	Writers    []Session
+	Window     Window
+	Remaining  Limits
+	Resume     map[string]Cursor
+	NextNumber int
+	Confirmed  int64
+	// CandidateTimeout optionally bounds a candidate read independently.
+	CandidateTimeout time.Duration
+}
+
+type OBHooks struct {
+	BeforeBatch     func(context.Context, Batch) error
+	BeforeStatement func(context.Context, Batch) (StatementPermit, error)
+	// If OBReceiptDeferred(ctx) is true, persist evidence only. Never move
+	// global or per-partition checkpoints across a gap in issued numbers.
+	AfterCommit func(context.Context, Receipt) error
+}
+
+// OBResult.Pending records issued batches requiring reconciliation. A frozen
+// result cannot be resumed merely because old writer sessions have disappeared.
+type OBResult struct {
+	Result
+	Cursors    map[string]Cursor
+	NextNumber int
+	Frozen     bool
+	Pending    []Batch
+	// Deferred records known commits after an unresolved earlier number.
+	// Their cursors are evidence for reconciliation, never resume tokens.
+	Deferred []Receipt
+	// Dispositions contains every non-durable batch in the failed wave.
+	Dispositions map[int]OBDisposition
+}
+
+type OBDisposition struct {
+	Effect Effect
+	Ack    Ack
+	Phase  string
+}
+
+type obDeferredKey struct{}
+
+// OBReceiptDeferred distinguishes a peer commit beyond an unresolved batch.
+// Such a receipt is for audit only. Batch.Next deliberately carries no key.
+func OBReceiptDeferred(ctx context.Context) bool {
+	deferred, _ := ctx.Value(obDeferredKey{}).(bool)
+	return deferred
+}
+
+type OBRunner interface {
+	Run(context.Context) (OBResult, error)
+	Stop()
+	Wait(context.Context) error
+}
+
+type OBAPI interface {
+	Acquire(context.Context, *sql.Conn, Target, string) (Session, error)
+	Plan(context.Context, *sql.Conn, Spec, CountRequest) (OBPlan, error)
+	NewRun(context.Context, []*sql.Conn, OBRequest, OBHooks) (OBRunner, error)
+	VerifyStopped(context.Context, *sql.Conn, Prior) (Proof, error)
+}

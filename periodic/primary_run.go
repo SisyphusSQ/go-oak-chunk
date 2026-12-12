@@ -1,0 +1,265 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+)
+
+type primaryRun struct {
+	*mysqlRun
+	scan    PrimaryLimits
+	save    func(context.Context, PrimaryEvent) error
+	cursor  PrimaryCursor
+	segment PrimaryEvent
+	enforce bool
+	yieldAt time.Time
+}
+
+var errPrimaryYield = errors.New("periodic: primary scan paused")
+
+func primaryCheckpoint(p Plan, req PrimaryRequest) (PrimaryCursor, error) {
+	c := PrimaryCursor{Version: p.Version, RunID: req.Binding.RunID, Digest: p.Digest}
+	if req.Checkpoint == nil {
+		if req.NextNumber != 1 || req.Confirmed != 0 {
+			return PrimaryCursor{}, ErrCursor
+		}
+		return c, nil
+	}
+	saved := *req.Checkpoint
+	if saved.Version != c.Version || saved.RunID != c.RunID || saved.Digest != c.Digest ||
+		saved.Pending || saved.Blocked || saved.Complete ||
+		saved.Number != req.NextNumber-1 || saved.Confirmed != req.Confirmed ||
+		saved.Scanned < saved.Confirmed || saved.Scanned > req.Scan.Rows ||
+		saved.Elapsed < 0 || saved.Elapsed > req.Scan.Duration ||
+		saved.Number == 0 && saved.Confirmed != 0 || int64(saved.Number) > saved.Scanned {
+		return PrimaryCursor{}, ErrCursor
+	}
+	if _, err := primaryKey(p, saved.High); err != nil {
+		return PrimaryCursor{}, ErrCursor
+	}
+	if saved.After == "" {
+		if saved.Number != 0 {
+			return PrimaryCursor{}, ErrCursor
+		}
+	} else if _, err := primaryKey(p, saved.After); err != nil || primaryCompare(saved.After, saved.High) >= 0 {
+		return PrimaryCursor{}, ErrCursor
+	}
+	return saved, nil
+}
+
+// NewRun borrows the dedicated, locked writer. A primary scan cannot resume
+// from the time-index Resume field: empty segments advance without a receipt.
+func (PrimaryEngine) NewRun(ctx context.Context, conn *sql.Conn, req PrimaryRequest, h PrimaryHooks) (Runner, error) {
+	if err := req.Lag.validate(h.LagGuard != nil, h.BeforeBatch != nil, h.BeforeStatement != nil, h.AfterCommit != nil); err != nil {
+		return nil, err
+	}
+	if h.Save == nil {
+		return nil, ErrPrimaryCheckpoint
+	}
+	if ctx == nil || conn == nil {
+		return nil, ErrIdentity
+	}
+	if err := validateBindings(req.MySQLRequest, MySQLPrimary); err != nil {
+		return nil, err
+	}
+	if req.Resume != nil {
+		return nil, ErrCursor
+	}
+	if req.Scan.Span <= 0 || req.Scan.Span > PrimaryMaxSpan || req.Scan.Rows <= 0 || req.Scan.Duration <= 0 ||
+		req.EnforceTotalBudget && (req.Remaining.Rows == nil || *req.Remaining.Rows == 0) {
+		return nil, ErrBudget
+	}
+	op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
+	defer cancel()
+	if err := checkWriter(op, conn, req.Writer); err != nil {
+		return nil, err
+	}
+	p, err := primaryInspect(op, conn, req.Plan.Spec)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesPlan(p, req.Plan) {
+		return nil, ErrPlan
+	}
+	c, err := primaryCheckpoint(p, req)
+	if err != nil {
+		return nil, err
+	}
+	req.Plan = p
+	if req.Remaining.Rows != nil {
+		n := *req.Remaining.Rows
+		req.Remaining.Rows = &n
+	}
+	if req.Remaining.Duration != nil {
+		d := *req.Remaining.Duration
+		req.Remaining.Duration = &d
+	}
+	if err := op.Err(); err != nil {
+		return nil, err
+	}
+	r := &primaryRun{
+		mysqlRun: &mysqlRun{req: req.MySQLRequest, conn: conn, hooks: h.MySQLHooks, done: make(chan struct{})},
+		scan:     req.Scan, cursor: c, save: h.Save, enforce: req.EnforceTotalBudget, yieldAt: req.YieldAt,
+	}
+	r.hooks.AfterCommit = func(ctx context.Context, receipt Receipt) error {
+		event := r.segment
+		event.Phase = PrimaryReceipt
+		event.Cursor.Number = receipt.Number
+		event.Cursor.Confirmed = receipt.CommittedRows
+		event.Cursor.Pending = false
+		event.Cursor.After = event.Upper
+		event.Cursor.Complete = event.Upper == event.Cursor.High
+		if err := h.AfterCommit(context.WithValue(ctx, primaryEventKey{}, event), receipt); err != nil {
+			return err
+		}
+		r.cursor = event.Cursor
+		return nil
+	}
+	return r, nil
+}
+
+func (r *primaryRun) Run(ctx context.Context) (Result, error) {
+	out, err := r.mysqlRun.run(ctx, r.readPrimary, r.writePrimary)
+	// Only the separately persisted PrimaryCursor includes nonmatching keys.
+	out.DurableCursor = nil
+	if err == errPrimaryYield {
+		out.Reason, out.Phase = oak.ControlledBudgetReached, PrimaryYield
+		return out, nil
+	}
+	return out, err
+}
+
+func (r *primaryRun) checkpoint(ctx context.Context, event PrimaryEvent) error {
+	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Receipt)
+	defer cancel()
+	if err := r.save(op, event); err != nil {
+		return errors.Join(ErrPrimaryCheckpoint, hookFailure{err})
+	}
+	r.cursor = event.Cursor
+	return nil
+}
+
+// Optional breaker for callers whose entire remaining pass must fit the
+// deletion allowance. Recount before the first write and pin the same high key.
+func (r *primaryRun) precheck(ctx context.Context) error {
+	op, cancel := context.WithTimeout(ctx, min(r.req.Remaining.Statement, r.scan.Duration-r.cursor.Elapsed))
+	defer cancel()
+	started := time.Now()
+	if r.cursor.High == "" {
+		high, err := primaryOne(op, r.conn, r.req.Plan, " ORDER BY `id` DESC LIMIT 1")
+		if err != nil {
+			return err
+		}
+		r.cursor.High = high
+		if high == "" {
+			r.cursor.Complete = true
+			return nil
+		}
+	}
+	allowance := *r.req.Remaining.Rows
+	observed, err := primaryCount(op, r.conn, r.req.Plan, allowance, r.cursor)
+	if err != nil {
+		return err
+	}
+	if observed.Rows > allowance {
+		return ErrPrimaryMaxRows
+	}
+	elapsed := time.Since(started)
+	if elapsed >= r.scan.Duration-r.cursor.Elapsed {
+		return ErrBudget
+	}
+	r.cursor.Elapsed += elapsed
+	return r.checkTime(op)
+}
+
+func (r *primaryRun) readPrimary(ctx context.Context, _ *Cursor, limit int) ([]Cursor, error) {
+	for {
+		if err := r.checkTime(ctx); err != nil {
+			return nil, err
+		}
+		if r.cursor.Complete {
+			return nil, nil
+		}
+		if r.cursor.Scanned >= r.scan.Rows || r.cursor.Elapsed >= r.scan.Duration ||
+			!r.yieldAt.IsZero() && !time.Now().Before(r.yieldAt) {
+			if r.cursor.High != "" {
+				if err := r.checkpoint(ctx, PrimaryEvent{Phase: PrimaryYield, Cursor: r.cursor, Batch: r.cursor.Number}); err != nil {
+					return nil, err
+				}
+			}
+			return nil, errPrimaryYield
+		}
+		if r.enforce {
+			if err := r.precheck(ctx); err != nil {
+				return nil, err
+			}
+			r.enforce = false
+			if r.cursor.Complete {
+				return nil, r.checkpoint(ctx, PrimaryEvent{Phase: PrimaryWrap, Cursor: r.cursor})
+			}
+		}
+		event, page, err := r.readSegment(ctx, r.cursor, limit)
+		if err != nil {
+			return nil, err
+		}
+		if event.Lower == "" {
+			event.Phase = PrimaryWrap
+			event.Cursor.After = event.Cursor.High
+			event.Cursor.Complete = true
+			return nil, r.checkpoint(ctx, event)
+		}
+		if len(page) > 0 {
+			r.segment = event
+			return page, nil
+		}
+		event.Phase = PrimaryAdvance
+		event.Cursor.After = event.Upper
+		event.Cursor.Complete = event.Upper == event.Cursor.High
+		if err := r.checkpoint(ctx, event); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (r *primaryRun) writePrimary(ctx context.Context, page []Cursor, b Batch, out *Result) error {
+	event := r.segment
+	// Preparing an admitted batch may wait on lag. Do not spend the soft
+	// checkpoint reserve on another write after that wait. Charge the read,
+	// but retain the previous After so no eligible key is skipped.
+	if !r.yieldAt.IsZero() && !time.Now().Before(r.yieldAt) {
+		event.Phase, event.Batch = PrimaryYield, event.Cursor.Number
+		if err := r.checkpoint(ctx, event); err != nil {
+			return err
+		}
+		return errPrimaryYield
+	}
+	event.Phase, event.Cursor.Pending, event.Batch = PrimaryIntent, true, b.Number
+	out.Phase = PrimaryIntent
+	if err := r.checkpoint(ctx, event); err != nil {
+		return err
+	}
+	r.segment = event
+	if err := r.checkTime(ctx); err != nil {
+		return r.releaseIntent(ctx, event, err)
+	}
+	err := r.writeChecked(context.WithValue(ctx, primaryEventKey{}, event), page, b, out, primaryInspect)
+	if err != nil && out.Effect != Unknown && !errors.Is(err, ErrRollback) {
+		return r.releaseIntent(ctx, event, err)
+	}
+	return err
+}
+
+// An unknown target outcome or a missing receipt intentionally leaves the
+// durable intent pending. A failed registration also requires reconciliation
+// in the controller before the scan may resume.
+func (r *primaryRun) releaseIntent(ctx context.Context, event PrimaryEvent, cause error) error {
+	event.Phase, event.Cursor.Pending = PrimaryRollback, false
+	if err := r.checkpoint(context.WithoutCancel(ctx), event); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
+}

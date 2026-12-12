@@ -1,0 +1,183 @@
+package periodic
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	driver "github.com/go-sql-driver/mysql"
+)
+
+const tidbIdentitySQL = "SELECT IF(TIDB_VERSION() IS NOT NULL,'tidb-cluster',NULL),CURRENT_USER(),DATABASE(),CONNECTION_ID(),@@session.time_zone,VERSION(),@@autocommit,@@tidb_mem_quota_query"
+const tidbPhysicalSQL = "SELECT ENGINE,TIDB_PK_TYPE,TIDB_TABLE_ID FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
+
+var tidbRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-TiDB-v([4-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
+
+func tidbServerError(err error, code uint16) bool {
+	var server *driver.MySQLError
+	return errors.As(err, &server) && server.Number == code
+}
+
+func tidbPhysical(ctx context.Context, q mysqlQuery, t Target) (id, kind string, err error) {
+	var engine string
+	var n int64
+	err = q.QueryRowContext(ctx, tidbPhysicalSQL, t.Schema, t.Table).Scan(&engine, &kind, &n)
+	if tidbServerError(err, 1054) {
+		var sharding string
+		err = q.QueryRowContext(ctx, strings.Replace(tidbPhysicalSQL, "TIDB_PK_TYPE", "TIDB_ROW_ID_SHARDING_INFO", 1), t.Schema, t.Table).Scan(&engine, &sharding, &n)
+		switch {
+		case sharding == "NOT_SHARDED(PK_IS_HANDLE)", strings.HasPrefix(sharding, "PK_AUTO_RANDOM_BITS="):
+			kind = "CLUSTERED"
+		case sharding == "NOT_SHARDED", strings.HasPrefix(sharding, "SHARD_BITS="):
+			kind = "NONCLUSTERED"
+		default:
+			return "", "", ErrStructure
+		}
+	}
+	if err != nil || n <= 0 || engine != "InnoDB" || (kind != "CLUSTERED" && kind != "NONCLUSTERED") {
+		return "", "", sessionError(ctx, ErrStructure)
+	}
+	id = strconv.FormatInt(n, 10)
+	if t.TableID != "" && t.TableID != id {
+		return "", "", ErrIdentity
+	}
+	return id, kind, nil
+}
+
+// The cluster route is bound by the controller; TiDB's MySQL protocol UUID
+// is not a globally unique cluster identifier.
+func tidbIdentity(ctx context.Context, q mysqlQuery, t Target) (Session, string, error) {
+	if strings.TrimSpace(t.Resource) == "" || t.ServerUUID != TiDBClusterIdentity || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
+		return Session{}, "", ErrIdentity
+	}
+	var cluster, account, schema, zone, version, oom string
+	var connection uint64
+	var auto, quota int
+	err := q.QueryRowContext(ctx, tidbIdentitySQL).Scan(&cluster, &account, &schema, &connection, &zone, &version, &auto, &quota)
+	user, host, ok := strings.Cut(account, "@")
+	if err != nil || !ok || user == "" || host == "" || strings.ContainsAny(account, "'\\") || strings.Contains(host, "@") || cluster != t.ServerUUID || schema != t.Schema || connection == 0 || zone != "+00:00" || !tidbRelease.MatchString(version) || auto != 1 || quota != 100<<20 {
+		return Session{}, "", sessionError(ctx, ErrIdentity)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(account)))
+	if t.AccountDigest != "" && t.AccountDigest != digest {
+		return Session{}, "", ErrIdentity
+	}
+	err = q.QueryRowContext(ctx, "SELECT @@global.tidb_mem_oom_action").Scan(&oom)
+	if tidbServerError(err, 1193) {
+		err = q.QueryRowContext(ctx, `SELECT JSON_UNQUOTE(JSON_EXTRACT(@@tidb_config,'$."oom-action"'))`).Scan(&oom)
+	}
+	if err != nil || !strings.EqualFold(oom, "cancel") {
+		return Session{}, "", sessionError(ctx, ErrIdentity)
+	}
+	id, _, err := tidbPhysical(ctx, q, t)
+	if err != nil {
+		return Session{}, "", err
+	}
+	t.TableID, t.AccountDigest = id, digest
+	return Session{Target: t, ConnectionID: connection}, "'" + user + "'@'" + host + "'", nil
+}
+
+// Acquire records a non-secret reference to an already-held platform lease.
+// The caller owns this connection, session setup and actual lease lifecycle.
+func (TiDBEngine) Acquire(ctx context.Context, c *sql.Conn, t Target, leaseRef string) (Session, error) {
+	if ctx == nil || c == nil || strings.TrimSpace(leaseRef) == "" {
+		return Session{}, ErrIdentity
+	}
+	op, cancel := context.WithTimeout(ctx, sessionTimeout)
+	defer cancel()
+	s, _, err := tidbIdentity(op, c, t)
+	if err != nil {
+		return Session{}, err
+	}
+	s.Worker = leaseRef
+	return s, nil
+}
+func tidbWriter(ctx context.Context, q mysqlQuery, s Session) (string, error) {
+	if s.ConnectionID == 0 || s.LockName != "" || strings.TrimSpace(s.Worker) == "" {
+		return "", ErrIdentity
+	}
+	got, grantee, err := tidbIdentity(ctx, q, s.Target)
+	if err != nil {
+		return "", err
+	}
+	if got.ConnectionID != s.ConnectionID || got.Target != s.Target {
+		return "", ErrIdentity
+	}
+	return grantee, nil
+}
+
+// Release verifies the borrowed session only. It cannot release a platform
+// lease or prove server-side stop after a transport error.
+func (TiDBEngine) Release(ctx context.Context, c *sql.Conn, s Session) error {
+	if ctx == nil || c == nil {
+		return ErrIdentity
+	}
+	op, cancel := context.WithTimeout(ctx, sessionTimeout)
+	defer cancel()
+	_, err := tidbWriter(op, c, s)
+	return err
+}
+
+const tidbProcesses = "SELECT COUNT(CASE WHEN ID=? THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END) FROM information_schema.CLUSTER_PROCESSLIST WHERE ID IN (?,CONNECTION_ID())"
+const tidbTransactions = "SELECT COUNT(*) FROM information_schema.CLUSTER_TIDB_TRX WHERE SESSION_ID=?"
+
+// VerifyStopped is an independent observation, never commit evidence.
+// Read warning_count immediately after each distributed query: missing nodes
+// may otherwise look like a clean absence.
+func (TiDBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (Proof, error) {
+	prior.Writers = slices.Clone(prior.Writers)
+	p := Proof{Prior: prior, State: "inconclusive"}
+	b := prior.Binding
+	if ctx == nil || c == nil || len(prior.Writers) != 1 || strings.TrimSpace(b.RunID) == "" || strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.UnitID) == "" || strings.TrimSpace(b.ApprovedDigest) == "" || b.Epoch == 0 {
+		return p, ErrStopProof
+	}
+	old := prior.Writers[0]
+	if old.ConnectionID == 0 || old.LockName != "" || strings.TrimSpace(old.Worker) == "" || old.Target.AccountDigest == "" || old.Target.TableID == "" {
+		return p, ErrStopProof
+	}
+	op, cancel := context.WithTimeout(ctx, sessionTimeout)
+	defer cancel()
+	finish := func(state, basis string) (Proof, error) {
+		p.State = state
+		p.Evidence = []Evidence{{Session: old, State: state, Basis: basis, ObservedAt: time.Now().UTC()}}
+		if state == "inconclusive" {
+			return p, sessionError(op, ErrStopProof)
+		}
+		return p, nil
+	}
+	observer, grantee, err := tidbIdentity(op, c, old.Target)
+	if err != nil || observer.ConnectionID == old.ConnectionID || observer.Target != old.Target {
+		return finish("inconclusive", "observer_identity")
+	}
+	var visible, present, self, trx, warnings int
+	if c.QueryRowContext(op, "SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='PROCESS')", grantee).Scan(&visible) != nil || visible != 1 {
+		return finish("inconclusive", "visibility")
+	}
+	clean := func() bool {
+		return c.QueryRowContext(op, "SELECT @@warning_count").Scan(&warnings) == nil && warnings == 0
+	}
+	if c.QueryRowContext(op, tidbProcesses, old.ConnectionID, old.ConnectionID).Scan(&present, &self) != nil || !clean() || self != 1 || present < 0 || present > 1 {
+		return finish("inconclusive", "process_list")
+	}
+	if present == 1 {
+		return finish("active", "writer_present")
+	}
+	if c.QueryRowContext(op, tidbTransactions, old.ConnectionID).Scan(&trx) != nil || !clean() || trx < 0 {
+		return finish("inconclusive", "transactions")
+	}
+	if trx > 0 {
+		return finish("active", "transaction_present")
+	}
+	after, _, err := tidbIdentity(op, c, old.Target)
+	if err != nil || after != observer || op.Err() != nil {
+		return finish("inconclusive", "identity_changed")
+	}
+	return finish("stopped", "cluster_session_and_transaction_absent")
+}

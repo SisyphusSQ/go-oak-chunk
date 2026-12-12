@@ -1,0 +1,219 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math"
+	"strings"
+	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+)
+
+var _ TiDBAPI = TiDBEngine{}
+
+type tidbRun struct {
+	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
+	plan         TiDBPlan
+	beforeCommit func(context.Context, Batch) error
+}
+
+func tidbValidate(req TiDBRequest, h TiDBHooks) error {
+	switch {
+	case h.BeforeBatch == nil:
+		return ErrBeforeBatch
+	case h.BeforeStatement == nil:
+		return ErrBeforeStatement
+	case h.BeforeCommit == nil:
+		return ErrTiDBBeforeCommit
+	case h.AfterCommit == nil:
+		return ErrAfterCommit
+	}
+	p, b, w, l := req.Plan, req.Binding, req.Window, req.Remaining
+	if !tidbValidSpec(p.Spec) || p.Version != string(TiDBTuple) || p.Digest == "" || p.Digest != b.ApprovedDigest || strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.RunID) == "" || strings.TrimSpace(b.UnitID) == "" || b.Epoch == 0 || p.Count.At.IsZero() || p.Count.Rows < 0 || (p.Count.State != "exact" && p.Count.State != "at_least") {
+		return ErrPlan
+	}
+	if req.Writer.Target != p.Spec.Target || p.Spec.Target.TableID == "" || p.Spec.Target.AccountDigest == "" || req.Writer.ConnectionID == 0 || req.Writer.LockName != "" || strings.TrimSpace(req.Writer.Worker) == "" {
+		return ErrIdentity
+	}
+	if w.Unlimited {
+		if !w.Start.IsZero() || !w.End.IsZero() {
+			return ErrWindow
+		}
+	} else if !validBound(w.Start) || !validBound(w.End) || !w.Start.Before(w.End) {
+		return ErrWindow
+	}
+	if l.BatchSize < 1 || l.BatchSize > 5000 || l.RowsPerSec < 1 || l.RowsPerSec > 30000 || l.Statement <= 0 || l.Statement > 5*time.Second || l.Receipt <= 0 || l.Duration != nil && (*l.Duration < 0 || *l.Duration > time.Hour) {
+		return ErrBudget
+	}
+	if req.Confirmed < 0 || req.Confirmed > 1_000_000_000 || req.NextNumber < 1 || req.NextNumber == math.MaxInt {
+		return ErrCursor
+	}
+	if l.Rows != nil && (*l.Rows < 0 || *l.Rows > 1_000_000_000-req.Confirmed) {
+		return ErrBudget
+	}
+	if c := req.Resume; c != nil {
+		if p.HighKey == nil || c.Version != p.Version || c.Digest != p.Digest || c.RunID != b.RunID || !c.TimeUTC.IsZero() || c.Partition != "" || c.Number < 1 || c.Number != req.NextNumber-1 || c.Confirmed != req.Confirmed {
+			return ErrCursor
+		}
+	} else if req.NextNumber != 1 || req.Confirmed != 0 {
+		return ErrCursor
+	}
+	return nil
+}
+
+func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
+	grantee, err := tidbWriter(ctx, q, s)
+	if err != nil {
+		return TiDBPlan{}, err
+	}
+	p, err := tidbShape(ctx, q, expected.Spec, grantee)
+	if err != nil {
+		return TiDBPlan{}, err
+	}
+	if p.Shape != expected.Shape {
+		return TiDBPlan{}, ErrStructure
+	}
+	high := copyCursor(Cursor{Key: expected.HighKey}).Key
+	if high != nil {
+		if _, err := tidbValues(p, high); err != nil {
+			return TiDBPlan{}, ErrPlan
+		}
+	}
+	p.Digest, err = planHash(p.Version, p.Spec, p.Shape, high)
+	if err != nil || !matchesPlan(p, expected.Plan) {
+		return TiDBPlan{}, ErrPlan
+	}
+	p.Count = expected.Count
+	return TiDBPlan{Plan: p, HighKey: high}, nil
+}
+
+func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
+	if ctx == nil || c == nil {
+		return nil, ErrIdentity
+	}
+	if err := tidbValidate(req, h); err != nil {
+		return nil, err
+	}
+	op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
+	defer cancel()
+	p, err := tidbRecheck(op, c, req.Writer, req.Plan)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.PK)*req.Remaining.BatchSize+1100 > 65535 {
+		return nil, ErrBudget
+	}
+	if req.Resume != nil {
+		checkpoint := copyCursor(*req.Resume)
+		if _, err := tidbValues(p.Plan, checkpoint.Key); err != nil {
+			return nil, err
+		}
+		if cmp, ok := tidbCompare(p.Plan, checkpoint.Key, p.HighKey); ok && cmp > 0 {
+			return nil, ErrCursor
+		}
+		req.Resume = &checkpoint
+	}
+	rows := int64(1_000_000_000) - req.Confirmed
+	if req.Remaining.Rows != nil {
+		rows = *req.Remaining.Rows
+	}
+	req.Remaining.Rows = &rows
+	if req.Remaining.Duration != nil {
+		d := *req.Remaining.Duration
+		req.Remaining.Duration = &d
+	}
+	if op.Err() != nil {
+		return nil, op.Err()
+	}
+	base := &mysqlRun{conn: c, done: make(chan struct{}),
+		req:   MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
+		hooks: MySQLHooks{BeforeBatch: h.BeforeBatch, BeforeStatement: h.BeforeStatement, AfterCommit: h.AfterCommit}}
+	return &tidbRun{mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+}
+
+func (r *tidbRun) Run(ctx context.Context) (Result, error) { return r.run(ctx, r.read, r.write) }
+
+// A single transaction per batch. The controller must reconcile failed
+// registration and any uncertain result. No error authorizes local replay.
+func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result) (failure error) {
+	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	defer cancel()
+	out.Phase = "begin"
+	tx, err := r.conn.BeginTx(op, nil)
+	if err != nil {
+		return sessionError(op, ErrTiDBWrite)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := tx.Rollback(); err != nil {
+			if out.Effect == Unknown {
+				failure = errors.Join(ErrCommitUnknown, ErrRollback)
+			} else {
+				failure = errors.Join(failure, ErrRollback)
+			}
+		} else if out.Effect == Unknown {
+			out.Effect = RolledBack
+		}
+	}()
+	out.Phase = "lock"
+	eligible, err := tidbLock(op, tx, r.plan.Plan, page)
+	if err != nil {
+		return err
+	}
+	out.Phase = "structure"
+	if _, err = tidbRecheck(op, tx, r.req.Writer, r.plan); err != nil {
+		return err
+	}
+	out.Phase = "guard"
+	if err = r.checkTime(op); err != nil {
+		return err
+	}
+	permit, err := r.hooks.BeforeStatement(op, copyBatch(b))
+	if err != nil {
+		return hookFailure{err}
+	}
+	if permit.Batch != b.ControlledBatch || !permit.Registered || !permit.Authorized {
+		return ErrBeforeStatement
+	}
+	if err = r.checkTime(op); err != nil {
+		return err
+	}
+	var n int64
+	if len(eligible) > 0 {
+		out.Phase, out.Effect = "execute", Unknown
+		n, err = tidbDelete(op, tx, r.plan.Plan, eligible, r.req.Window)
+		if err != nil {
+			return err
+		}
+	}
+	if r.plan.Spec.RequireFullBatch && n != int64(len(page)) {
+		out.Phase = "rows_affected"
+		return ErrPartialBatch
+	}
+	out.Phase = "guard"
+	if err = r.checkTime(op); err != nil {
+		return err
+	}
+	if err = r.beforeCommit(op, copyBatch(b)); err != nil {
+		return hookFailure{err}
+	}
+	if err = r.checkTime(op); err != nil {
+		return err
+	}
+	out.Phase, out.Effect = "commit", Unknown
+	committed = true // database/sql owns completion after Commit is attempted.
+	if tx.Commit() != nil {
+		return ErrCommitUnknown
+	}
+	out.CommittedRows += n
+	out.Batches++
+	out.Effect, out.Ack = Committed, Unconfirmed
+	b.Next.Confirmed = out.CommittedRows
+	out.LastReceipt = &Receipt{ControlledReceipt: oak.ControlledReceipt{Number: b.Number, AffectedRows: n, CommittedRows: out.CommittedRows}, Batch: b}
+	return nil
+}
