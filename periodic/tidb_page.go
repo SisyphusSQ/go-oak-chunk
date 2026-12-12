@@ -1,0 +1,319 @@
+package periodic
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"slices"
+	"strings"
+	"time"
+)
+
+func tidbColumns(p Plan, suffix string) string {
+	names := make([]string, len(p.PK))
+	for i, c := range p.PK {
+		names[i] = quoted(c.Name) + suffix
+	}
+	return strings.Join(names, ", ")
+}
+func tidbSource(p Plan) string {
+	if p.Index == "PRIMARY" {
+		return pageTable(p) + " FORCE INDEX (`PRIMARY`)"
+	}
+	return pageTable(p) + " USE INDEX ()"
+}
+func tidbTuple(p Plan, parts string) string {
+	if len(p.PK) == 1 {
+		return parts
+	}
+	return "(" + parts + ")"
+}
+func tidbBinds(p Plan) string { return tidbTuple(p, "?"+strings.Repeat(", ?", len(p.PK)-1)) }
+func tidbValues(p Plan, key [][]byte) ([]any, error) {
+	if len(key) != len(p.PK) || len(key) == 0 {
+		return nil, ErrCursor
+	}
+	args := make([]any, len(key))
+	for i, k := range key {
+		if k == nil {
+			return nil, ErrCursor
+		}
+		// Empty strings are legal components of clustered TiDB keys.
+		if len(k) == 0 && mysqlIntegerBits(p.PK[i].SQLType) == 0 {
+			args[i] = ""
+			continue
+		}
+		v, err := pageKey(p.PK[i], k)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = v
+	}
+	return args, nil
+}
+func tidbScan(row interface{ Scan(...any) error }, p Plan, extra ...any) (Cursor, error) {
+	key := make([][]byte, len(p.PK))
+	args := make([]any, len(key))
+	for i := range key {
+		args[i] = &key[i]
+	}
+	if err := row.Scan(append(args, extra...)...); err != nil {
+		return Cursor{}, err
+	}
+	if _, err := tidbValues(p, key); err != nil {
+		return Cursor{}, err
+	}
+	return Cursor{Key: key}, nil
+}
+
+// TiDB orders text keys by column collation. Only compare locally when the
+// first differing field is a numeric component; tuple bounds remain in SQL.
+func tidbCompare(p Plan, a, b [][]byte) (int, bool) {
+	for i, col := range p.PK {
+		if bytes.Equal(a[i], b[i]) {
+			continue
+		}
+		if mysqlIntegerBits(col.SQLType) == 0 {
+			return 0, false
+		}
+		x, _ := pageKey(col, a[i])
+		y, _ := pageKey(col, b[i])
+		switch v := x.(type) {
+		case int64:
+			if v < y.(int64) {
+				return -1, true
+			}
+		case uint64:
+			if v < y.(uint64) {
+				return -1, true
+			}
+		}
+		return 1, true
+	}
+	return 0, true
+}
+
+// For ISO dates walk physical handles, even when none of the scanned rows
+// qualify. Validate dates again under lock before admitting any DELETE.
+func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count bool) (string, []any, error) {
+	base := p.Plan
+	high, err := tidbValues(base, p.HighKey)
+	if err != nil {
+		return "", nil, err
+	}
+	cols := tidbColumns(base, "")
+	key, marks := tidbTuple(base, cols), tidbBinds(base)
+	selectCols := "/*+ MAX_EXECUTION_TIME(3000) */ " + cols
+	if count {
+		selectCols = "1"
+	}
+	query := "SELECT " + selectCols + " FROM " + tidbSource(base) + " WHERE " + key + " <= " + marks
+	args := high
+	if after != nil {
+		k, err := tidbValues(base, after.Key)
+		if err != nil {
+			return "", nil, err
+		}
+		query += " AND " + key + " > " + marks
+		args = append(args, k...)
+	}
+	if count || !tidbISO(base) {
+		where, filters, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+		if err != nil {
+			return "", nil, err
+		}
+		query += " AND " + quoted(p.Time.Name) + " < ?" + where
+		args = append(args, tidbCutoff(base))
+		args = append(args, filters...)
+	}
+	return query + " ORDER BY " + cols + " LIMIT ?", append(args, limit), nil
+}
+
+// A pushed-down scan must preserve handle order. Refuse top-N, sort,
+// fanout, unrelated scans and plans lacking a limit.
+func tidbExplain(ctx context.Context, q mysqlQuery, stmt string, args []any) bool {
+	rows, err := q.QueryContext(ctx, "EXPLAIN "+stmt, args...)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	id, info := slices.Index(cols, "id"), slices.Index(cols, "operator info")
+	if err != nil || id < 0 || info < 0 {
+		return false
+	}
+	dest := make([]any, len(cols))
+	v := make([]sql.NullString, len(cols))
+	for i := range v {
+		dest[i] = &v[i]
+	}
+	limits, scans := 0, 0
+	for n := 0; rows.Next(); n++ {
+		if n >= 32 || rows.Scan(dest...) != nil {
+			return false
+		}
+		name := strings.TrimLeft(v[id].String, " ┌├└─│")
+		op, _, _ := strings.Cut(name, "_")
+		switch op {
+		case "Limit":
+			limits++
+		case "TableRangeScan", "TableFullScan":
+			if !strings.Contains(v[info].String, "keep order:true") {
+				return false
+			}
+			scans++
+		case "TableReader", "Selection", "Projection":
+		default:
+			return false
+		}
+	}
+	return rows.Err() == nil && rows.Close() == nil && limits > 0 && scans == 1
+}
+
+func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor, error) {
+	p := r.plan
+	if p.HighKey == nil || after != nil && slices.EqualFunc(after.Key, p.HighKey, bytes.Equal) {
+		return nil, nil
+	}
+	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	defer cancel()
+	stmt, args, err := tidbSelect(p, after, int64(limit), false)
+	if err != nil {
+		return nil, err
+	}
+	if !tidbExplain(op, r.conn, stmt, args) {
+		return nil, sessionError(op, ErrCandidate)
+	}
+	rows, err := r.conn.QueryContext(op, stmt, args...)
+	if err != nil {
+		return nil, sessionError(op, ErrCandidate)
+	}
+	defer rows.Close()
+	var page []Cursor
+	seen := map[string]bool{}
+	prev := after
+	for rows.Next() {
+		cur, err := tidbScan(rows, p.Plan)
+		if err != nil || len(page) >= limit {
+			return nil, ErrCandidate
+		}
+		token, err := planHash(cur.Key)
+		if err != nil || seen[token] {
+			return nil, ErrCandidate
+		}
+		seen[token] = true
+		if prev != nil {
+			if cmp, ok := tidbCompare(p.Plan, prev.Key, cur.Key); ok && cmp >= 0 {
+				return nil, ErrCandidate
+			}
+		}
+		if cmp, ok := tidbCompare(p.Plan, cur.Key, p.HighKey); ok && cmp > 0 {
+			return nil, ErrCandidate
+		}
+		page = append(page, cur)
+		prev = &page[len(page)-1]
+	}
+	if rows.Err() != nil || rows.Close() != nil || op.Err() != nil {
+		return nil, sessionError(op, ErrCandidate)
+	}
+	return page, nil
+}
+
+func tidbIn(p Plan, page []Cursor) (string, []any, error) {
+	if len(page) == 0 {
+		return "", nil, ErrCandidate
+	}
+	binds := tidbBinds(p)
+	var args []any
+	for _, c := range page {
+		key, err := tidbValues(p, c.Key)
+		if err != nil {
+			return "", nil, err
+		}
+		args = append(args, key...)
+	}
+	return tidbTuple(p, tidbColumns(p, "")) + " IN (" + binds + strings.Repeat(", "+binds, len(page)-1) + ")", args, nil
+}
+
+func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) ([]Cursor, error) {
+	in, args, err := tidbIn(p, page)
+	if err != nil {
+		return nil, err
+	}
+	cols := tidbColumns(p, "")
+	iso := tidbISO(p)
+	if iso {
+		cols += ", " + quoted(p.Time.Name)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT "+cols+" FROM "+pageTable(p)+" WHERE "+in+" LIMIT ? FOR UPDATE", append(args, len(page)+1)...)
+	if err != nil {
+		return nil, sessionError(ctx, ErrCandidate)
+	}
+	defer rows.Close()
+	expected := map[string]bool{}
+	for _, c := range page {
+		k, _ := planHash(c.Key)
+		expected[k] = true
+	}
+	var eligible []Cursor
+	for rows.Next() {
+		var extra []any
+		var date sql.NullString
+		if iso {
+			extra = []any{&date}
+		}
+		cur, err := tidbScan(rows, p, extra...)
+		if err != nil {
+			return nil, ErrCandidate
+		}
+		token, _ := planHash(cur.Key)
+		if !expected[token] {
+			return nil, ErrCandidate
+		}
+		delete(expected, token)
+		if iso {
+			if !date.Valid {
+				continue
+			}
+			t, err := tidbParseISO(date.String)
+			if err != nil {
+				return nil, err
+			}
+			if !t.Before(p.Spec.CutoffUTC.UTC().Truncate(24 * time.Hour)) {
+				continue
+			}
+		}
+		eligible = append(eligible, cur)
+	}
+	if rows.Err() != nil || rows.Close() != nil {
+		return nil, sessionError(ctx, ErrCandidate)
+	}
+	return eligible, nil
+}
+
+func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Window) (int64, error) {
+	in, keys, err := tidbIn(p, eligible)
+	if err != nil {
+		return 0, err
+	}
+	clause, filter, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	if err != nil {
+		return 0, err
+	}
+	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Time.Name) + " < ?" + clause + " AND " + in
+	args := append([]any{tidbCutoff(p)}, filter...)
+	args = append(args, keys...)
+	if !w.Unlimited {
+		stmt += " AND UTC_TIMESTAMP(6) >= ? AND UTC_TIMESTAMP(6) < ?"
+		args = append(args, pageWindowBound(w.Start), pageWindowBound(w.End))
+	}
+	res, err := tx.ExecContext(ctx, stmt+" LIMIT ?", append(args, len(eligible))...)
+	if err != nil {
+		return 0, sessionError(ctx, ErrTiDBWrite)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil || affected < 0 || affected > int64(len(eligible)) {
+		return 0, ErrTiDBWrite
+	}
+	return affected, nil
+}
