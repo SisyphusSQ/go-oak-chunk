@@ -260,12 +260,16 @@ func planSafety(ctx context.Context, q mysqlQuery, t Target) (int, error) {
 	return 7, nil
 }
 
+// Bind both catalog lookups directly. On MySQL 5.7, merging this join can
+// force a broad COLUMNS scan even with both predicates present. The maximum
+// LIMIT keeps the derived table separate without hiding ambiguous matches.
 const planColumnsQuery = `SELECT t.TABLE_TYPE,t.ENGINE,c.COLUMN_NAME,c.COLUMN_TYPE,
  COALESCE(c.COLLATION_NAME,''),COALESCE(c.CHARACTER_OCTET_LENGTH,0),
  c.DATETIME_PRECISION,c.IS_NULLABLE,c.EXTRA
- FROM information_schema.TABLES t JOIN information_schema.COLUMNS c
- ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME
- WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND (c.COLUMN_KEY='PRI' OR c.COLUMN_NAME IN (?`
+ FROM (SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES
+ WHERE TABLE_SCHEMA=? AND TABLE_NAME=? LIMIT 18446744073709551615) t
+ JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME
+ WHERE c.TABLE_SCHEMA=? AND c.TABLE_NAME=? AND (c.COLUMN_KEY='PRI' OR c.COLUMN_NAME IN (?`
 
 type planColumn struct {
 	Column
@@ -273,7 +277,7 @@ type planColumn struct {
 }
 
 func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColumn, error) {
-	args := []any{s.Target.Schema, s.Target.Table, s.TimeColumn}
+	args := []any{s.Target.Schema, s.Target.Table, s.Target.Schema, s.Target.Table, s.TimeColumn}
 	for _, f := range s.Filters {
 		args = append(args, f.Field)
 	}

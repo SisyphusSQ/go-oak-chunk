@@ -143,6 +143,10 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 			}
 			return mysqlRows("global,access,trigger,fk", v), nil
 		case strings.HasPrefix(q, planColumnsQuery):
+			if !strings.Contains(q, "WHERE TABLE_SCHEMA=? AND TABLE_NAME=? LIMIT 18446744073709551615") || !strings.Contains(q, "c.TABLE_SCHEMA=? AND c.TABLE_NAME=?") ||
+				len(a) < 5 || a[0].Value != "app" || a[1].Value != "events" || a[2].Value != "app" || a[3].Value != "events" || a[4].Value != "ts" {
+				t.Errorf("both metadata tables must be scoped to the target: %v", a)
+			}
 			data := [][]driver.Value{{"BASE TABLE", "InnoDB", "id", "bigint unsigned", "", int64(0), nil, "NO", ""}, {"BASE TABLE", "InnoDB", "ts", "datetime(6)", "", int64(0), int64(6), "NO", "DEFAULT_GENERATED"}, {"BASE TABLE", "InnoDB", "tenant", "int unsigned", "", int64(0), nil, "NO", ""}}
 			switch f.scenario {
 			case "engine":
