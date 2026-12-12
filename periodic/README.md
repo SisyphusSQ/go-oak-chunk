@@ -1,6 +1,19 @@
-# 周期清理 M1 联调
+# 周期清理 SDK
 
-**MySQL 时间索引入口见 [MySQLEngine 对接说明](MYSQL.md)**，使用 MySQLRequest 和 MySQLHooks。下文是保留的整数 id 受控入口，两个入口不自动切换。
+| 清理策略 | 入口 | 接入说明 |
+|---|---|---|
+| MySQL 时间索引 | MySQLEngine | [时间与主键联合游标](MYSQL.md) |
+| MySQL 主键 | PrimaryEngine | [扫描上界和空段进度](PRIMARY.md) |
+| TiDB | TiDBEngine | [复合键和提交前复核](TIDB.md) |
+| OceanBase | OBEngine | [分区写入与回执缺口](OB.md) |
+
+## 升级与回退
+
+由调用方显式选择策略。创建执行记录时固定引擎版本、计划、截止时间和初始额度。接管时先独立确认旧执行已停止，再按原策略和已确认断点恢复。提交结果未知或回执未确认时冻结执行，先对账，禁止自动重放。OceanBase 回调发现 `OBReceiptDeferred(ctx)` 时仅记审计，不能推进断点。
+
+回退时先暂停新任务分配，保留可处理既有记录的原版本。只对新任务恢复已验证的旧策略。移除旧入口前需核清在途记录、未决回执及恢复依赖，并验证各目标库上的权限和执行计划。
+
+## 整数 id 受控入口
 
 根包及旧 ControlledHooks 不变。
 
