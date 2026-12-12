@@ -1,0 +1,79 @@
+# OceanBase periodic cleanup
+
+`periodic.OBEngine{}` implements `OBAPI` for OceanBase MySQL-mode user tenants. It has two explicit strategies.
+
+| Strategy | Ordering | Sessions |
+|---|---|---|
+| `OBPrimary` | Single integer primary key, strict fixed UTC cutoff in the predicate | One |
+| `OBPartition` | Per-partition time and all remaining primary-key columns, backed by a visible local index | One to eight, up to the number of partitions |
+
+The SDK validates 4.2/4.3 OceanBase version strings and rejects unsupported shapes. Deployment compatibility still requires testing the actual server's catalog and EXPLAIN format. The local tests use scripted drivers only.
+
+## Integration
+
+The controller owns endpoint selection, credentials, lease fencing, approvals, metadata transactions, deadlines across attempts and the connection pool. Use a trusted cluster pin as `Target.Resource`. A tenant number alone cannot identify a cluster. Use `ob-tenant:bound-target:<tenant-id>` for `Target.ServerUUID`. All sessions must use the same authorized account, database and target. A new plan can discover the physical table ID and account digest if omitted. Persist both in the approved plan.
+
+1. On a dedicated preconfigured connection call `engine.Plan(ctx, read, spec, periodic.CountRequest{Cap: 10000, Timeout: 5*time.Second})`. The count is bounded across partitions and distinguishes exact, at_least and unavailable. Never approve a missing digest or an error.
+2. After approval obtain the platform lease. On each pinned writer call `engine.Acquire(ctx, conn, plan.Spec.Target, workerID)`. Provide a distinct worker ID for each writer. Persist the ordered session list, plan, binding and initial budgets before starting. No MySQL advisory lock is taken.
+3. Invoke the runner with the approved digest and the same ordered connections. A fresh run starts at NextNumber 1 and Confirmed 0. This example assumes the controller already checked the persisted ledger for any outstanding issues.
+
+```go
+package adapter
+
+import (
+    "context"
+    "database/sql"
+    "github.com/SisyphusSQ/go-oak-chunk/v3/periodic"
+)
+
+type Ledger interface {
+    Prepare(context.Context, periodic.Batch) error
+    FenceAndRegister(context.Context, periodic.Batch) (periodic.StatementPermit, error)
+    CommitAndCheckpoint(context.Context, periodic.Receipt) error
+    AuditDeferred(context.Context, periodic.Receipt) error
+}
+
+func Execute(ctx context.Context, writers []*sql.Conn, req periodic.OBRequest, ledger Ledger) (periodic.OBResult, error) {
+    hooks := periodic.OBHooks{
+        BeforeBatch: ledger.Prepare,
+        BeforeStatement: ledger.FenceAndRegister,
+        AfterCommit: func(op context.Context, r periodic.Receipt) error {
+            if periodic.OBReceiptDeferred(op) {
+                return ledger.AuditDeferred(op, r)
+            }
+            return ledger.CommitAndCheckpoint(op, r)
+        },
+    }
+    runner, err := (periodic.OBEngine{}).NewRun(ctx, writers, req, hooks)
+    if err != nil {
+        return periodic.OBResult{}, err
+    }
+    return runner.Run(ctx)
+}
+```
+
+The caller preconfigures UTC (`+00:00`), autocommit and foreign keys enabled, query/transaction/idle timeouts between 1 and 3,000,000 microseconds, and lock timeout between 1 and 1,000,000 microseconds. The SDK never changes these settings. Driver transport deadlines must also bound transaction completion. A failed identity, timeout or rollback check requires isolating the connection before pool reuse.
+
+Catalog checks require visibility of the user tenant, physical table locations, indexed columns, global SELECT and trigger privileges, inbound references and delete triggers. The partition path also needs local index metadata and unique tablet identities. Unavailable evidence, subpartitions, nonlocal indexes or an unproven ordered candidate plan stop execution. A bounded precheck still consumes the cost of inspecting every partition. Large layouts may exceed the statement budget because metadata is rechecked inside every write transaction.
+
+## Batches and recovery
+
+Each wave reserves a shared row budget before parallel reads. Each writer holds at most one partition batch. The global rate applies to affected rows across the wave, with an initial burst of at most one wave. The engine does not read the next wave until all in-flight transactions and callbacks finish. Use a non-nil remaining row or duration pointer for a hard limit. Zero exhausts that budget, nil means explicitly unlimited. The statement batch ceiling is 1,000 rows (100 on the ordinary unlimited-window path). The optional candidate timeout defaults to one minute for partition reads and the statement timeout for ordinary reads.
+
+Callbacks are serialized. BeforeStatement must atomically reserve the proposed limit, register the number and recheck the current lease, cutoff, approval, cancellation and window. Return a matching StatementPermit only after durable registration and authorization. Preparation alone never allows writing. Each short transaction rechecks the pinned identity, safety constraints and table/index/tablet shape, then applies the original filters and window to the exact candidate keys. No transaction is retried internally.
+
+Persist ordinary receipts atomically with their audit, quota settlement and partition checkpoint. The empty string is the OBPrimary partition key. The cursor key vector is in PRIMARY ordinal order. Keep the complete cursor map and contiguous confirmed watermark. A new runner must use only reconciled durable state and the original cutoff, with already consumed time and row allowances deducted.
+
+A failed wave stops new dispatch and drains existing work. The controller must reject new claims while any registration remains unresolved. Use the following rules even if the process exits before returning a result.
+
+- Pending lists issued batches that need reconciliation. Dispositions records each effect and receipt status. For a prepared or authorized peer that never wrote, release a reservation only after confirming no write and reconciling the registration under the correct epoch. For an explicit rollback, verify its outcome before releasing the reservation.
+- A commit or rollback with uncertain outcome freezes the scope. A failed receipt after a known commit also freezes it. Retain reservations and do not repeat DELETE. A missing receipt requires a ledger read and reconciliation.
+- A known peer commit beyond an earlier gap is audited with OBReceiptDeferred(ctx) true. Its callback receives no usable checkpoint and the prior confirmed count. Save only the batch evidence and actual affected rows. Deferred contains the full evidence for subsequent reconciliation. Neither global nor partition progress can cross the gap. Never resume directly from Pending, Deferred or a frozen result.
+- Stop cancels local work. Wait joins local workers and callbacks. VerifyStopped uses a fresh observer and the complete Prior to check tenant-wide process visibility, warnings and identity. Only a fresh stopped result under an independently fenced lease can support takeover. Session disappearance alone cannot prove a prior transaction's disposition.
+
+## Offline checks
+
+```sh
+GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go test -mod=readonly -race -count=1 ./periodic -run '^TestOB'
+GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go vet -mod=readonly ./periodic
+```

@@ -1,0 +1,472 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+)
+
+type obFixture struct {
+	t                             *testing.T
+	engine                        OBEngine
+	req                           OBRequest
+	hooks                         OBHooks
+	conns                         []*sql.Conn
+	fault                         string
+	calls                         []int
+	receipts                      []Receipt
+	writes, active, peak, commits atomic.Int32
+	rendezvous                    chan struct{}
+}
+
+func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
+	var inTx bool
+	s := &mysqlScript{}
+	s.begin = func() error { inTx = true; return nil }
+	s.rollback = func() error {
+		inTx = false
+		if f.fault == "rollback" {
+			return errors.New("rollback failed")
+		}
+		return nil
+	}
+	s.commit = func() error {
+		inTx = false
+		f.commits.Add(1)
+		if id == 1 && f.fault == "commit" {
+			return errors.New("private")
+		}
+		return nil
+	}
+	s.exec = func(q string, args []driver.NamedValue) (driver.Result, error) {
+		f.writes.Add(1)
+		if !inTx || !strings.Contains(q, "DELETE /*+ PARALLEL(1) */") || !strings.Contains(q, "`ts` < ? AND `tenant` = ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) >= ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) < ?") || args[1].Value != int64(5) {
+			f.t.Errorf("unsafe write %s", q)
+		}
+		if partitioned && (!strings.Contains(q, "PARTITION (`p") || !strings.Contains(q, "(`id`,`tag`) IN ((?,?))") || args[3].Value != "001") {
+			f.t.Errorf("bad partition write %s %v", q, args)
+		}
+		if f.rendezvous != nil {
+			now := f.active.Add(1)
+			if now == 2 {
+				f.peak.Store(now)
+				close(f.rendezvous)
+			}
+			select {
+			case <-f.rendezvous:
+			case <-time.After(time.Second):
+				f.t.Error("no overlapping writes")
+			}
+			f.active.Add(-1)
+		}
+		if f.fault == "rollback" || f.fault == "write" {
+			return nil, errors.New("private")
+		}
+		if f.fault == "partial" {
+			return driver.RowsAffected(0), nil
+		}
+		return driver.RowsAffected(1), nil
+	}
+	s.query = func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		row := func(v ...driver.Value) (driver.Rows, error) {
+			return mysqlRows(strings.Repeat("x,", len(v)-1)+"x", v), nil
+		}
+		switch {
+		case strings.HasPrefix(q, "SHOW VARIABLES"):
+			return row("ob_compatibility_mode", "MYSQL")
+		case q == obIdentitySQL:
+			tenant := int64(1002)
+			if f.fault == "tenant" {
+				tenant++
+			}
+			return row("5.7.25-OceanBase_CE-v4.3.5.6", tenant, "test@%", "app", id, int64(1), "")
+		case q == obTenantSQL:
+			if f.fault == "catalog" {
+				return nil, errors.New("private")
+			}
+			return row(1)
+		case q == obLimitsSQL:
+			return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1))
+		case q == obTableIDSQL:
+			if f.fault == "table" && inTx {
+				return row(int64(111))
+			}
+			return row(int64(42))
+		case q == "SELECT CURRENT_USER()":
+			return row("test@%")
+		case q == planSafetyQuery:
+			if f.fault == "trigger" && inTx {
+				return row(1, 1, 1, 0)
+			}
+			return row(1, 1, 0, 0)
+		case q == obColumnsSQL:
+			data := [][]driver.Value{{"id", "bigint unsigned", "PRI", "NO", "", "", 0, 0}, {"ts", "datetime(6)", "", "NO", "", "", 0, 6}, {"tenant", "int", "", "NO", "", "", 0, 0}}
+			if partitioned {
+				data = append(data, []driver.Value{"tag", "varchar(10)", "PRI", "NO", "", "utf8mb4_bin", 40, 0})
+			}
+			return mysqlRows("name,type,key,null,extra,collation,bytes,precision", data...), nil
+		case q == obPrimarySQL:
+			data := [][]driver.Value{{1, "id", nil, "A"}}
+			if partitioned {
+				data = append(data, []driver.Value{2, "tag", nil, "A"})
+			}
+			return mysqlRows("seq,col,prefix,direction", data...), nil
+		case q == obIndexSQL:
+			return row("ix_ts", 1, "ts", 71, true)
+		case q == obTabletsSQL:
+			tablet := int64(90)
+			if f.fault == "tablet" && inTx {
+				tablet++
+			}
+			return mysqlRows("part,method,expr,sub,id,count", []driver.Value{"p0", "HASH", "id", nil, tablet, 1}, []driver.Value{"p1", "HASH", "id", nil, 95, 1}), nil
+		case strings.HasPrefix(q, "EXPLAIN "):
+			op := "|ID|OPERATOR|NAME|EST.ROWS|EST.TIME(us)|\n"
+			n := 0
+			if strings.Contains(q, "COUNT(*)") {
+				op += "|0|SCALAR GROUP BY||1|1|\n"
+				n++
+			}
+			op += fmt.Sprintf("|%d|LIMIT||1|1|\n", n)
+			leaf := "events"
+			if partitioned {
+				leaf += "(ix_ts)"
+			}
+			op += fmt.Sprintf("|%d|TABLE RANGE SCAN|%s|2|1|\nOutputs & filters:\npartitions(p0), range_key([events.id]), is_index_back=false", n+1, leaf)
+			if f.fault == "sort" {
+				op = strings.ReplaceAll(op, "|LIMIT|", "|SORT|")
+			}
+			return mysqlRows("Query Plan", []driver.Value{op}), nil
+		case strings.Contains(q, "COUNT(*) FROM (SELECT"):
+			if f.fault == "count" {
+				return nil, errors.New("private")
+			}
+			return row(1)
+		case strings.HasSuffix(q, "LIMIT 0 FOR UPDATE"):
+			return mysqlRows("id"), nil
+		case strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)"):
+			if strings.Contains(q, "PARTITION") != partitioned || !strings.Contains(q, "QUERY_TIMEOUT(") {
+				f.t.Errorf("bad read %s", q)
+			}
+			if f.fault == "timeout" {
+				return nil, context.DeadlineExceeded
+			}
+			key := int64(1)
+			if len(args) > 3 {
+				if partitioned {
+					if !strings.Contains(q, "(`ts`,`id`,`tag`) > (?,?,?)") || args[4].Value != "001" {
+						f.t.Errorf("bad cursor %s %v", q, args)
+					}
+					key = int64(args[3].Value.(uint64)) + 1
+				} else {
+					key = int64(args[2].Value.(uint64)) + 1
+				}
+			}
+			if key > 2 {
+				return mysqlRows("ts,id"), nil
+			}
+			if partitioned {
+				return row("2026-01-01 00:00:00.123456", key, "001")
+			}
+			return row("2026-01-01 00:00:00.123456", key)
+		case q == obStopSQL:
+			if f.fault == "invisible" {
+				return row(0, 0)
+			}
+			if f.fault == "active" && args[0].Value == uint64(2) {
+				return row(1, 1)
+			}
+			return row(0, 1)
+		case q == "SHOW COUNT(*) WARNINGS":
+			return row(0)
+		}
+		f.t.Errorf("unexpected query %s", q)
+		return nil, ErrCandidate
+	}
+	return newScriptConn(f.t, s)
+}
+
+func obTest(t *testing.T, partitioned bool) *obFixture {
+	t.Helper()
+	f := &obFixture{t: t}
+	ctx := context.Background()
+	spec := Spec{Target: Target{Resource: "cluster", ServerUUID: "ob-tenant:bound-target:1002", Schema: "app", Table: "events"}, TimeColumn: "ts", Strategy: OBPrimary, CutoffUTC: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), Filters: []Filter{{Field: "tenant", Op: "=", ValueType: "integer", Values: []string{"5"}}}}
+	n := 1
+	if partitioned {
+		n = 2
+		spec.Strategy = OBPartition
+	}
+	p, err := f.engine.Plan(ctx, f.obConn(99, partitioned), spec, CountRequest{Cap: 1, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partitioned && (p.Count.State != "at_least" || p.Count.Rows != 2) {
+		t.Fatalf("count %+v", p.Count)
+	}
+	f.req = OBRequest{Plan: p, Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest}, Window: Window{Start: time.Now().UTC().Add(-time.Minute), End: time.Now().UTC().Add(time.Minute)}, Remaining: Limits{BatchSize: 1, RowsPerSec: 10000, Statement: 2 * time.Second, Receipt: time.Second}, NextNumber: 1}
+	for i := 1; i <= n; i++ {
+		c := f.obConn(int64(i), partitioned)
+		w, err := f.engine.Acquire(ctx, c, p.Spec.Target, fmt.Sprint(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.conns = append(f.conns, c)
+		f.req.Writers = append(f.req.Writers, w)
+	}
+	f.hooks = OBHooks{
+		BeforeBatch: func(ctx context.Context, b Batch) error {
+			f.calls = append(f.calls, b.Number)
+			if f.fault == "prepare" {
+				return errors.New("private")
+			}
+			return nil
+		},
+		BeforeStatement: func(ctx context.Context, b Batch) (StatementPermit, error) {
+			if f.calls[len(f.calls)-1] != b.Number || b.Limit != 1 {
+				t.Errorf("bad batch %d", b.Number)
+			}
+			return StatementPermit{Batch: b.ControlledBatch, Registered: f.fault != "registration", Authorized: f.fault != "lease"}, nil
+		},
+		AfterCommit: func(ctx context.Context, r Receipt) error {
+			if OBReceiptDeferred(ctx) {
+				if r.Number != 2 || len(r.Batch.Next.Key) != 0 || r.Batch.Next.Number != 0 || r.CommittedRows != 0 {
+					t.Errorf("deferred receipt advanced %+v", r)
+				}
+			} else if (f.fault == "commit" || f.fault == "receipt") && r.Number == 2 {
+				t.Error("missing deferred signal")
+			}
+			f.receipts = append(f.receipts, r)
+			if f.fault == "receipt" && r.Number == 1 {
+				return errors.New("private")
+			}
+			return nil
+		},
+	}
+	return f
+}
+
+func (f *obFixture) obRun() (OBResult, error) {
+	r, err := f.engine.NewRun(context.Background(), f.conns, f.req, f.hooks)
+	if err != nil {
+		return OBResult{}, err
+	}
+	return r.Run(context.Background())
+}
+
+func TestOBGlobalBudgetAndResume(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprint(partitioned), func(t *testing.T) {
+			f := obTest(t, partitioned)
+			if partitioned {
+				f.rendezvous = make(chan struct{})
+			}
+			rows := int64(len(f.conns))
+			f.req.Remaining.Rows = &rows
+			result, err := f.obRun()
+			if err != nil || result.ConfirmedRows != rows || len(result.Cursors) != int(rows) || result.Reason != oak.ControlledBudgetReached || partitioned && f.peak.Load() != 2 {
+				t.Fatalf("out=%+v err=%v", result, err)
+			}
+			f.req.Resume, f.req.Confirmed, f.req.NextNumber = result.Cursors, result.ConfirmedRows, result.NextNumber
+			f.rendezvous = nil
+			one := int64(1)
+			f.req.Remaining.Rows = &one
+			resumed, err := f.obRun()
+			if err != nil || resumed.CommittedRows != rows+1 || resumed.Batches != 1 || int64(f.writes.Load()) != rows+1 || len(f.receipts) != int(rows+1) {
+				t.Fatalf("resume %+v err=%v", resumed, err)
+			}
+			for i, r := range f.receipts {
+				if r.Number != i+1 || r.CommittedRows != int64(i+1) || r.Batch.Next.Confirmed != r.CommittedRows {
+					t.Fatal("receipt watermark")
+				}
+			}
+			t.Logf("writers=%d peak=%d batchNumbers=%v rows=%d cursors=%d", len(f.conns), f.peak.Load(), f.calls, resumed.CommittedRows, len(resumed.Cursors))
+		})
+	}
+}
+func TestOBFailures(t *testing.T) {
+	for _, fault := range []string{"prepare", "registration", "lease", "sort", "tenant", "table", "tablet", "trigger", "timeout", "write", "rollback", "commit", "receipt", "window", "partial", "cursor", "duplicate", "zero"} {
+		t.Run(fault, func(t *testing.T) {
+			f := obTest(t, true)
+			f.fault = fault
+			if fault != "duplicate" && fault != "commit" && fault != "receipt" {
+				f.conns = f.conns[:1]
+				f.req.Writers = f.req.Writers[:1]
+			}
+			switch fault {
+			case "duplicate":
+				f.req.Writers[1] = f.req.Writers[0]
+			case "window":
+				f.req.Window.End = time.Now().UTC().Add(-time.Second)
+			case "partial":
+				f.req.Plan.Spec.RequireFullBatch = true
+				p, err := f.engine.Plan(context.Background(), f.conns[0], f.req.Plan.Spec, CountRequest{Cap: 1, Timeout: time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.req.Plan = p
+				f.req.Binding.ApprovedDigest = p.Digest
+			case "cursor":
+				f.req.Resume = map[string]Cursor{"p0": {Number: 1}}
+			case "zero":
+				var zero int64
+				f.req.Remaining.Rows = &zero
+			case "commit", "receipt":
+				f.rendezvous = make(chan struct{})
+			}
+			out, err := f.obRun()
+			if fault == "zero" {
+				if err != nil || out.Reason != oak.ControlledBudgetReached || f.writes.Load() != 0 {
+					t.Fatalf("%v %v", out, err)
+				}
+				return
+			}
+			if err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatalf("unsafe err %v %+v", err, out)
+			}
+			switch fault {
+			case "commit", "receipt":
+				if !out.Frozen || len(out.Pending) != 2 || len(out.Deferred) != 1 || out.Deferred[0].Number != 2 || out.Dispositions[2].Phase != "receipt_deferred" || f.writes.Load() != 2 || f.commits.Load() != 2 || out.ConfirmedRows != 0 || len(out.Cursors) != 0 {
+					t.Fatalf("missing drain %+v", out)
+				}
+				if fault == "commit" && (out.Effect != Unknown || out.Reason != oak.ControlledUnknown || len(f.receipts) != 1) {
+					t.Fatal("commit replay")
+				}
+				if fault == "receipt" && (out.Ack != Unconfirmed || out.CommittedRows != 2 || len(f.receipts) != 2) {
+					t.Fatal("receipt replay")
+				}
+			case "rollback":
+				if !out.Frozen || out.Effect != Unknown || f.writes.Load() != 1 {
+					t.Fatal("rollback not frozen")
+				}
+			case "write", "partial":
+				if out.Effect != RolledBack || out.Frozen || f.writes.Load() != 1 {
+					t.Fatalf("unexpected rollback %+v", out)
+				}
+			default:
+				if f.writes.Load() != 0 {
+					t.Fatalf("%d unexpected writes", f.writes.Load())
+				}
+			}
+			t.Logf("phase=%s writes=%d rows=%d frozen=%t pending=%d", out.Phase, f.writes.Load(), out.ConfirmedRows, out.Frozen, len(out.Pending))
+		})
+	}
+}
+
+func TestOBProofAndStop(t *testing.T) {
+	f := obTest(t, true)
+	prior := Prior{Binding: f.req.Binding, Writers: f.req.Writers}
+	ctx := context.Background()
+	observer := f.obConn(100, true)
+	for _, tc := range []struct{ fault, state string }{{"", "stopped"}, {"active", "active"}, {"invisible", "inconclusive"}} {
+		f.fault = tc.fault
+		p, err := f.engine.VerifyStopped(ctx, observer, prior)
+		if p.State != tc.state || len(p.Evidence) != 2 || (err != nil) != (tc.state == "inconclusive") {
+			t.Fatalf("%+v %v", p, err)
+		}
+	}
+	f.fault = ""
+	run, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Stop()
+	out, err := run.Run(ctx)
+	if !errors.Is(err, context.Canceled) || out.Reason != oak.ControlledCanceled || f.writes.Load() != 0 || run.Wait(ctx) != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if _, err = run.Run(ctx); !errors.Is(err, oak.ErrExecutorAlreadyRun) {
+		t.Fatal(err)
+	}
+}
+
+func TestOBCountAndPlanRefusal(t *testing.T) {
+	f := obTest(t, true)
+	for _, fault := range []string{"sort", "count", "tenant", "catalog"} {
+		f.fault = fault
+		p, err := f.engine.Plan(context.Background(), f.conns[0], f.req.Plan.Spec, CountRequest{Cap: 1, Timeout: time.Second})
+		if err == nil || p.Digest != "" || fault == "count" && p.Count.State != "unavailable" {
+			t.Fatalf("%s %+v %v", fault, p, err)
+		}
+	}
+	if !slices.Equal(f.req.Plan.Partitions, []string{"p0", "p1"}) {
+		t.Fatal("partitions")
+	}
+}
+
+func TestOBResumedWaveFailure(t *testing.T) {
+	f := obTest(t, true)
+	rows := int64(2)
+	f.req.Remaining.Rows = &rows
+	first, err := f.obRun()
+	if err != nil || first.ConfirmedRows != 2 {
+		t.Fatal(err)
+	}
+	f.req.Resume, f.req.Confirmed, f.req.NextNumber = first.Cursors, first.ConfirmedRows, first.NextNumber
+	f.hooks.AfterCommit = func(ctx context.Context, r Receipt) error {
+		if r.Number == 3 {
+			return ErrReceipt
+		}
+		if !OBReceiptDeferred(ctx) || r.CommittedRows != 2 || r.Batch.Next.Number != 0 {
+			t.Error("advanced past gap")
+		}
+		return nil
+	}
+	out, err := f.obRun()
+	if !errors.Is(err, ErrReceipt) || !out.Frozen || out.ConfirmedRows != 2 || out.CommittedRows != 4 || out.Cursors["p0"].Number != 1 || out.Cursors["p1"].Number != 2 || len(out.Deferred) != 1 {
+		t.Fatalf("gap result %+v %v", out, err)
+	}
+	f.req.Resume, f.req.Confirmed, f.req.NextNumber = out.Cursors, out.ConfirmedRows, out.NextNumber
+	if _, err = f.obRun(); !errors.Is(err, ErrCursor) || f.writes.Load() != 4 {
+		t.Fatalf("frozen vector accepted: %v", err)
+	}
+}
+
+func TestOBTimeKeyAndPlanLimits(t *testing.T) {
+	f := obTest(t, true)
+	p := f.req.Plan
+	p.PK = []Column{p.Time, p.PK[0], p.PK[1]}
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 123456000, time.UTC)
+	c := Cursor{TimeUTC: stamp, Partition: "p0", Key: [][]byte{[]byte(pageTime(stamp)), []byte("18446744073709551615"), []byte("001")}}
+	sql, args, err := obSelect(p, "p0", &c, 2)
+	if err != nil || strings.Count(sql, "ORDER BY `ts`,`id`,`tag`") != 1 || args[3] != ^uint64(0) {
+		t.Fatalf("%s %v %v", sql, args, err)
+	}
+	q, args, err := obDelete(p, "p0", []Cursor{c}, Window{Unlimited: true})
+	if err != nil || !strings.Contains(q, "(`ts`,`id`,`tag`) IN ((?,?,?))") || args[2] != pageTime(stamp) || args[4] != "001" {
+		t.Fatalf("%s %v %v", q, args, err)
+	}
+	c.Key[0] = []byte("bad")
+	if _, err := obKeys(p, c); !errors.Is(err, ErrCursor) {
+		t.Fatal("bad time key accepted")
+	}
+}
+
+func TestOBWindowClosesInGuard(t *testing.T) {
+	f := obTest(t, false)
+	f.req.Window.End = time.Now().UTC().Add(80 * time.Millisecond)
+	f.hooks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) {
+		<-ctx.Done()
+		return StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil
+	}
+	out, err := f.obRun()
+	if err == nil || f.writes.Load() != 0 || out.ConfirmedRows != 0 {
+		t.Fatalf("window result %+v %v", out, err)
+	}
+}
+
+func TestOBExhaustedAndPartial(t *testing.T) {
+	f := obTest(t, true)
+	f.fault = "partial"
+	out, err := f.obRun()
+	if err != nil || out.Reason != oak.ControlledExhausted || out.ConfirmedRows != 0 || len(out.Cursors) != 2 || len(f.receipts) != 4 || out.Batches != 4 {
+		t.Fatalf("zero receipts %+v %v", out, err)
+	}
+}
