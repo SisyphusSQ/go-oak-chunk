@@ -1,0 +1,467 @@
+package periodic
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	planRelease = regexp.MustCompile(`^(5\.7|8\.0)\.([0-9]{1,3})(-[A-Za-z0-9][A-Za-z0-9._+~-]*)?$`)
+	planInteger = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+)
+
+func quoted(name string) string { return "`" + strings.ReplaceAll(name, "`", "``") + "`" }
+
+func planBaseType(sqlType string) string {
+	t, _, _ := strings.Cut(strings.ToLower(sqlType), "(")
+	t, _, _ = strings.Cut(t, " ")
+	return t
+}
+
+func mysqlIntegerBits(sqlType string) int {
+	switch planBaseType(sqlType) {
+	case "tinyint":
+		return 8
+	case "smallint":
+		return 16
+	case "mediumint":
+		return 24
+	case "int":
+		return 32
+	case "bigint":
+		return 64
+	}
+	return 0
+}
+
+// Only operators below are SQL tokens. Values, including the fixed UTC
+// upper bound, always travel as parameters. Avoid the driver's local time zone.
+func filterSQL(filters []Filter, timeColumn string) (string, []any, error) {
+	if len(filters) > 10 {
+		return "", nil, ErrPlan
+	}
+	var out strings.Builder
+	var args []any
+	for _, f := range filters {
+		if !sessionIdentifier.MatchString(f.Field) {
+			return "", nil, ErrPlan
+		}
+		isTime := strings.EqualFold(f.Field, timeColumn)
+		out.WriteString(" AND " + quoted(f.Field) + " " + f.Op)
+		switch f.Op {
+		case "IS NULL", "IS NOT NULL":
+			if len(f.Values) != 0 || f.ValueType != "" {
+				return "", nil, ErrPlan
+			}
+			continue
+		case "IN":
+			if len(f.Values) < 1 || len(f.Values) > 100 || isTime {
+				return "", nil, ErrPlan
+			}
+			out.WriteString(" (?" + strings.Repeat(",?", len(f.Values)-1) + ")")
+		case "=", "!=", "<", "<=", ">", ">=":
+			if len(f.Values) != 1 {
+				return "", nil, ErrPlan
+			}
+			out.WriteString(" ?")
+		default:
+			return "", nil, ErrPlan
+		}
+		for _, v := range f.Values {
+			if len(v) > 256 || !utf8.ValidString(v) {
+				return "", nil, ErrPlan
+			}
+			switch {
+			case isTime:
+				ts, err := time.Parse(time.RFC3339, v)
+				if f.ValueType != "string" || f.Op != "<" || err != nil || ts.Year() < 1000 || ts.Format("2006-01-02T15:04:05Z") != v {
+					return "", nil, ErrPlan
+				}
+				args = append(args, ts.Format(time.DateTime))
+			case f.ValueType == "string":
+				args = append(args, v)
+			case f.ValueType == "integer" && planInteger.MatchString(v):
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+					args = append(args, n)
+				} else if u, err := strconv.ParseUint(v, 10, 64); err == nil {
+					args = append(args, u)
+				} else {
+					return "", nil, ErrPlan
+				}
+			default:
+				return "", nil, ErrPlan
+			}
+		}
+	}
+	return out.String(), args, nil
+}
+
+func validFilterColumn(f Filter, c Column, timeCol string) bool {
+	if f.Op == "IS NULL" || f.Op == "IS NOT NULL" || strings.EqualFold(c.Name, timeCol) {
+		return true
+	}
+	if f.ValueType == "integer" {
+		bits := mysqlIntegerBits(c.SQLType)
+		if bits == 0 {
+			return false
+		}
+		unsigned := strings.Contains(strings.ToLower(c.SQLType), " unsigned")
+		for _, v := range f.Values {
+			var err error
+			if unsigned {
+				_, err = strconv.ParseUint(v, 10, bits)
+			} else {
+				_, err = strconv.ParseInt(v, 10, bits)
+			}
+			if err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	switch planBaseType(c.SQLType) {
+	case "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set":
+		return true
+	}
+	return false
+}
+
+func validateSpec(spec Spec) error { return validateSpecFor(spec, MySQLTime) }
+func validateSpecFor(spec Spec, strategy Strategy) error {
+	_, off := spec.CutoffUTC.Zone()
+	if spec.Strategy != strategy || !sessionIdentifier.MatchString(spec.TimeColumn) ||
+		!sessionIdentifier.MatchString(spec.Target.Schema) || !sessionIdentifier.MatchString(spec.Target.Table) ||
+		!utf8.ValidString(spec.Target.Resource) || !utf8.ValidString(spec.Target.ServerUUID) ||
+		off != 0 || spec.CutoffUTC.Nanosecond() != 0 || spec.CutoffUTC.Year() < 1000 || spec.CutoffUTC.Year() > 9999 {
+		return ErrPlan
+	}
+	_, _, err := filterSQL(spec.Filters, spec.TimeColumn)
+	return err
+}
+
+// Plan borrows the caller's session and bounds both catalog inspection and
+// sampling. An unavailable count is never permission to start a run.
+func (MySQLEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count CountRequest) (Plan, error) {
+	if ctx == nil || conn == nil || validateSpec(spec) != nil || count.Cap < 1 || count.Cap > 1000000 || count.Timeout <= 0 {
+		return Plan{}, ErrPlan
+	}
+	op, cancel := context.WithTimeout(ctx, count.Timeout)
+	defer cancel()
+	session, err := inspectIdentity(op, conn, spec.Target)
+	if err != nil {
+		return Plan{}, err
+	}
+	spec.Target = session.Target
+	p, err := inspectPlan(op, conn, spec)
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Count, err = boundedCount(op, conn, p, count.Cap)
+	if err != nil {
+		// Keep unavailable visible, but do not return an approvable digest.
+		p.Digest = ""
+		return p, errors.Join(ErrCount, op.Err())
+	}
+	return p, nil
+}
+
+func boundedCount(ctx context.Context, q mysqlQuery, p Plan, cap int64) (Count, error) {
+	c := Count{State: "unavailable", At: time.Now().UTC()}
+	where, args, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	if err != nil {
+		return c, ErrCount
+	}
+	inner := "SELECT 1 FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + quoted(p.Time.Name) + " < ?" + where + " LIMIT ?"
+	args = append(append([]any{p.Spec.CutoffUTC.Format(time.DateTime)}, args...), cap+1)
+	if _, err := explainPage(ctx, q, p.Index, inner, args); err != nil {
+		return c, ErrCount
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) < time.Millisecond {
+		return c, ErrCount
+	}
+	ms := max(int64(1), min(time.Until(deadline).Milliseconds(), int64(4294967295)))
+	query := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ COUNT(*) FROM (%s) AS eligible", ms, inner)
+	var n int64
+	if err = q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil || ctx.Err() != nil || n < 0 || n > cap+1 {
+		return c, ErrCount
+	}
+	c.Rows = n
+	c.State = "exact"
+	if n > cap {
+		c.State = "at_least"
+	}
+	return c, nil
+}
+
+// A partial catalog can hide child schemas and DELETE triggers. Table-local
+// SELECT cannot establish global visibility of inbound references.
+const planSafetyQuery = `SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES
+ WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='SELECT'),
+ (EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES
+ WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='TRIGGER') OR
+ EXISTS(SELECT 1 FROM information_schema.TABLE_PRIVILEGES WHERE BINARY GRANTEE=BINARY ?
+ AND BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND PRIVILEGE_TYPE='TRIGGER')),
+ EXISTS(SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=?
+ AND EVENT_OBJECT_TABLE=? AND EVENT_MANIPULATION='DELETE'),
+ EXISTS(SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE REFERENCED_TABLE_NAME=?
+ AND (UNIQUE_CONSTRAINT_SCHEMA=? OR UNIQUE_CONSTRAINT_SCHEMA IS NULL OR UNIQUE_CONSTRAINT_SCHEMA='')
+ AND (DELETE_RULE IS NULL OR DELETE_RULE NOT IN ('RESTRICT','NO ACTION')))`
+
+// planSafety returns the expected number of index metadata fields. MySQL 8
+// must supply IS_VISIBLE even if a proxy strips a versioned SQL comment.
+func planSafety(ctx context.Context, q mysqlQuery, t Target) (int, error) {
+	var version, account string
+	var fk int
+	if q.QueryRowContext(ctx, "SELECT VERSION(),CURRENT_USER(),@@session.foreign_key_checks").Scan(&version, &account, &fk) != nil || fk != 1 {
+		return 0, ErrStructure
+	}
+	user, host, ok := strings.Cut(account, "@")
+	if !ok || user == "" || host == "" || strings.ContainsAny(user+host, "'\x60\\\x00\r\n@") {
+		return 0, ErrStructure
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(account))) != t.AccountDigest {
+		return 0, ErrIdentity
+	}
+	grantee := "'" + user + "'@'" + host + "'"
+	release := planRelease.FindStringSubmatch(version)
+	if release == nil {
+		return 0, ErrStructure
+	}
+	legacy := release[1] == "5.7"
+	patch, _ := strconv.Atoi(release[2])
+	if !legacy && patch >= 16 {
+		var partial int
+		if q.QueryRowContext(ctx, "SELECT @@global.partial_revokes").Scan(&partial) != nil || partial != 0 {
+			return 0, ErrStructure
+		}
+	}
+	var global, access, trigger, unsafe int
+	if q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&global, &access, &trigger, &unsafe) != nil || global != 1 || access != 1 || trigger != 0 || unsafe != 0 {
+		return 0, ErrStructure
+	}
+	if legacy {
+		var warnings int
+		if q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings) != nil || warnings != 0 {
+			return 0, ErrStructure
+		}
+		return 6, nil
+	}
+	return 7, nil
+}
+
+const planColumnsQuery = `SELECT t.TABLE_TYPE,t.ENGINE,c.COLUMN_NAME,c.COLUMN_TYPE,
+ COALESCE(c.COLLATION_NAME,''),COALESCE(c.CHARACTER_OCTET_LENGTH,0),
+ c.DATETIME_PRECISION,c.IS_NULLABLE,c.EXTRA
+ FROM information_schema.TABLES t JOIN information_schema.COLUMNS c
+ ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME
+ WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND (c.COLUMN_KEY='PRI' OR c.COLUMN_NAME IN (?`
+
+type planColumn struct {
+	Column
+	Nullable, Extra string
+}
+
+func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColumn, error) {
+	args := []any{s.Target.Schema, s.Target.Table, s.TimeColumn}
+	for _, f := range s.Filters {
+		args = append(args, f.Field)
+	}
+	rows, err := q.QueryContext(ctx, planColumnsQuery+strings.Repeat(",?", len(s.Filters))+"))", args...)
+	if err != nil {
+		return nil, ErrStructure
+	}
+	defer rows.Close()
+	cols := make(map[string]planColumn)
+	for rows.Next() {
+		var kind, eng string
+		var c planColumn
+		var precision sql.NullInt64
+		if rows.Scan(&kind, &eng, &c.Name, &c.SQLType, &c.Collation, &c.MaxBytes, &precision, &c.Nullable, &c.Extra) != nil ||
+			kind != "BASE TABLE" || eng != "InnoDB" || !sessionIdentifier.MatchString(c.Name) ||
+			c.SQLType == "" || !utf8.ValidString(c.SQLType) || slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") {
+			return nil, ErrStructure
+		}
+		name := strings.ToLower(c.Name)
+		if _, seen := cols[name]; seen {
+			return nil, ErrStructure
+		}
+		if strings.EqualFold(name, s.TimeColumn) {
+			base := planBaseType(c.SQLType)
+			if (base != "datetime" && base != "timestamp") || !precision.Valid || precision.Int64 < 0 || precision.Int64 > 6 {
+				return nil, ErrStructure
+			}
+			c.Precision = int(precision.Int64)
+		}
+		cols[name] = c
+	}
+	if rows.Err() != nil || cols[strings.ToLower(s.TimeColumn)].Name == "" {
+		return nil, ErrStructure
+	}
+	for _, f := range s.Filters {
+		c, found := cols[strings.ToLower(f.Field)]
+		if !found || !validFilterColumn(f, c.Column, s.TimeColumn) {
+			return nil, ErrStructure
+		}
+	}
+	return cols, nil
+}
+
+const planIndexesQuery = `SELECT INDEX_NAME,SEQ_IN_INDEX,COLUMN_NAME,INDEX_TYPE,SUB_PART,COLLATION /*!80000 ,IS_VISIBLE */
+ FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`
+
+func planIndexes(ctx context.Context, q mysqlQuery, t Target, fields int) (map[string][]string, error) {
+	rows, err := q.QueryContext(ctx, planIndexesQuery, t.Schema, t.Table)
+	if err != nil {
+		return nil, ErrStructure
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil || len(names) != fields {
+		return nil, ErrStructure
+	}
+	indexes := map[string][]string{}
+	for rows.Next() {
+		var name, kind string
+		var seq int
+		var col, dir sql.NullString
+		var sub sql.NullInt64
+		visible := "YES"
+		dest := []any{&name, &seq, &col, &kind, &sub, &dir}
+		if len(names) == 7 {
+			dest = append(dest, &visible)
+		}
+		if rows.Scan(dest...) != nil {
+			return nil, ErrStructure
+		}
+		prior, exists := indexes[name]
+		if (exists && prior == nil) || seq != len(prior)+1 || !sessionIdentifier.MatchString(name) || kind != "BTREE" || visible != "YES" || sub.Valid || dir.String != "A" || !sessionIdentifier.MatchString(col.String) {
+			indexes[name] = nil
+			continue
+		}
+		indexes[name] = append(prior, col.String)
+	}
+	if rows.Err() != nil || len(indexes["PRIMARY"]) != 1 {
+		return nil, ErrStructure
+	}
+	return indexes, nil
+}
+
+func planPK(c planColumn) bool {
+	if c.Nullable != "NO" {
+		return false
+	}
+	if mysqlIntegerBits(c.SQLType) != 0 {
+		return true
+	}
+	if c.MaxBytes < 1 || c.MaxBytes > 512 {
+		return false
+	}
+	switch planBaseType(c.SQLType) {
+	case "binary", "varbinary":
+		return true
+	case "varchar", "char":
+		charset, _, ok := strings.Cut(c.Collation, "_")
+		return ok && (charset == "utf8mb4" || charset == "utf8" || charset == "utf8mb3" || charset == "ascii")
+	}
+	return false
+}
+
+// InnoDB appends the PK to a secondary index. A different intervening
+// suffix destroys (time, PK) order and cannot use this keyset path.
+func choosePlanIndex(s Spec, indexes map[string][]string, pk string) (string, []string) {
+	eq := map[string]bool{}
+	for _, f := range s.Filters {
+		if f.Op == "=" && len(f.Values) == 1 && f.Values[0] != "" {
+			eq[strings.ToLower(f.Field)] = true
+		}
+	}
+	var best string
+	var prefix []string
+	for name, cols := range indexes {
+		for i, col := range cols {
+			if strings.EqualFold(col, s.TimeColumn) {
+				if i+1 < len(cols) && !strings.EqualFold(cols[i+1], pk) {
+					break
+				}
+				if best == "" || i > len(prefix) || i == len(prefix) && name < best {
+					best = name
+					prefix = slices.Clone(cols[:i])
+				}
+				break
+			}
+			if !eq[strings.ToLower(col)] || strings.EqualFold(col, pk) {
+				break
+			}
+		}
+	}
+	return best, prefix
+}
+
+// encoding/json supplies deterministic escaping and key order for the
+// restricted, validated fields here. Frame each component independently.
+func planHash(parts ...any) (string, error) {
+	h := sha256.New()
+	for _, part := range parts {
+		data, err := json.Marshal(part)
+		if err != nil {
+			return "", ErrPlan
+		}
+		fmt.Fprintf(h, "%d:", len(data))
+		h.Write(data)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// inspectPlan runs against the same borrowed connection or locked transaction
+// as the caller. Never trust caller-supplied index or column metadata.
+func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
+	if ctx == nil || q == nil || validateSpec(s) != nil {
+		return Plan{}, ErrPlan
+	}
+	fields, err := planSafety(ctx, q, s.Target)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	cols, err := planColumns(ctx, q, s)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	indexes, err := planIndexes(ctx, q, s.Target, fields)
+	if err != nil {
+		return Plan{}, sessionError(ctx, err)
+	}
+	pk := cols[strings.ToLower(indexes["PRIMARY"][0])]
+	if !planPK(pk) {
+		return Plan{}, ErrStructure
+	}
+	index, prefix := choosePlanIndex(s, indexes, pk.Name)
+	if index == "" {
+		return Plan{}, ErrStructure
+	}
+	s.CutoffUTC = s.CutoffUTC.UTC()
+	s.Filters = append([]Filter(nil), s.Filters...)
+	for i := range s.Filters {
+		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
+	}
+	p := Plan{Spec: s, Version: string(MySQLTime), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: index, Prefix: prefix}
+	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, pk.Name, index, indexes[index])
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Digest, err = planHash(p.Version, s, p.Shape)
+	if err != nil {
+		return Plan{}, err
+	}
+	return p, nil
+}

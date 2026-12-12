@@ -1,0 +1,65 @@
+# 周期清理 M1 联调
+
+**MySQL 时间索引入口见 [MySQLEngine 对接说明](MYSQL.md)**，使用 MySQLRequest 和 MySQLHooks。下文是保留的整数 id 受控入口，两个入口不自动切换。
+
+根包及旧 ControlledHooks 不变。
+
+包级函数 periodic.NewRun 借用已持目标锁的专用 UTC 连接，复用 ControlledExecutor 的 InnoDB、整数 id 键集、时间列严格小于固定截止、批量与速率限制。该入口按 id 扫描，不接收过滤和外部断点。
+
+## 调用
+
+以下为可编译的调用方适配示例。Controller 由调用方实现，绑定单次执行、目标、审批及租约。先校验生产策略已启用、清单查询成功且完整，持久化对应 EvidenceRef 后才可构造 admission。查询异常或策略缺失不得用空清单替代。GOC 校验组合，证据真实性由调用方负责。
+
+```go
+package adapter
+
+import (
+    "context"
+    "database/sql"
+    "time"
+
+    oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+    "github.com/SisyphusSQ/go-oak-chunk/v3/periodic"
+    "github.com/SisyphusSQ/go-oak-chunk/v3/replication"
+)
+
+type Controller interface {
+    Prepare(context.Context, oak.ControlledBatch) error
+    FenceAndRegister(context.Context, oak.ControlledBatch) (periodic.StatementPermit, error)
+    PersistAtomically(context.Context, oak.ControlledReceipt) error
+}
+
+func Start(ctx context.Context, conn *sql.Conn, cfg oak.ControlledConfig,
+    admission periodic.LagAdmission, c Controller, p replication.Prober,
+    policy replication.Policy, interval time.Duration) (*oak.ControlledExecutor, error) {
+    h := periodic.Hooks{
+        BeforeBatch: c.Prepare,
+        BeforeStatement: c.FenceAndRegister,
+        AfterCommit: c.PersistAtomically,
+    }
+    if admission.Mode == periodic.LagRequired {
+        if p == nil || interval <= 0 || policy.Validate() != nil {
+            return nil, periodic.ErrLagGuard
+        }
+        h.LagGuard = oak.BeforeBatchGuard(p, policy, interval, time.Now)
+    }
+    return periodic.NewRun(ctx, conn, periodic.Request{Config: cfg, Lag: admission}, h)
+}
+```
+
+- 有副本时用 `periodic.LagAdmission{Mode: periodic.LagRequired, PolicyEnabled: true, InventoryVerified: true, ReplicaCount: n, EvidenceRef: ref}`，n 必须为正数。每次 Run 独享一个 LagGuard，每个非空候选批只进入一次，内部可多次采样。原 prepare 不能再次等待延迟。
+- 仅当策略明确允许、查询成功且副本数确认为零，用 `periodic.LagAdmission{Mode: periodic.LagConfirmedEmpty, PolicyEnabled: true, InventoryVerified: true, ReplicaCount: 0, AllowEmpty: true, EvidenceRef: ref}`，LagGuard 必须为空。两种模式的三个控制回调都必填。
+- 成功创建后调用 `result, err := run.Run(ctx)` 一次。候选读 → 延迟门禁（免检时跳过）→ BeforeBatch 准备 → BeforeStatement 合并登记与写前授权 → 目标事务 DELETE 和 Commit → AfterCommit 回执。每批只有一条 DELETE。首版 BeforeStatement 在目标 BeginTx 前调用，沿用同一个语句期限。调用方在元库事务中复核租约、审批、证据、窗口和额度，登记本批，事务确认后才返回 `periodic.StatementPermit{Batch: b, Registered: true, Authorized: true}, nil`。不可预填成功值。结果不明要返回错误并回读元库。GOC 比较批号、上限及累计水位，不能独立证明元库实际落盘，跨 run 的隔离由调用方保证。
+- 错误时也要读取 result。创建失败用 errors.Is 区分 ErrLagMode、ErrLagGuard、ErrPolicy、ErrInventory、ErrEvidence、ErrLagConflict、ErrEmptyDenied 及缺失回调。运行时未获完整许可为 guard_denied / guard，具体原因由控制方脱敏记录。errors.Is(err, replication.ErrLagYield) 表示本次让出，保留已提交水位。Stop 请求取消，Wait 只等本地退出。暂停后的采样恢复发生在同一 Run 内，终止后不能重复 Run。
+- AfterCommit 使用独立 StatementTimeout 收尾。Phase 为 receipt 时已知目标提交，停止发批并对账。OutcomeUnknown 为真时冻结并核对，禁止重放。完整审计和断点由调用方原子持久化。
+
+## 本地验证
+
+关闭真库集成开关，使用 Go 1.26.1。TestAdmissionRejectsBeforeIO、TestModeConflicts 断言拒绝时连接读写均为零。TestBatchOrder、TestIncompletePermitNeverWrites 对照两种模式的逐批时序和水位。TestRecoveryThenYield、TestUnavailableProbe 与根包 TestControlledLag 系列验证延迟门禁与累计等待上限。TestDeniedAndUncertain、TestStopDuringLag、TestCancelledGuardCannotPrepare、TestStopAtCommitStillReceipts 覆盖零写、未知、回执和停止。策略取值和持久化由调用方验证。
+
+```sh
+export GO_OAK_CHUNK_INTEGRATION_TEST=0 GOWORK=off GOPROXY=off
+go test -mod=readonly -count=1 ./...
+go test -mod=readonly -race -count=1 -cover -v ./periodic . ./replication
+go vet -mod=readonly ./periodic
+```

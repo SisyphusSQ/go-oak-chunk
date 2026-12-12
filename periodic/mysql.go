@@ -1,0 +1,200 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+)
+
+type Strategy string
+
+const (
+	MySQLTime    Strategy = "mysql.time.v1"
+	MySQLPrimary Strategy = "mysql.primary.v1" // reserved
+	TiDBTuple    Strategy = "tidb.tuple.v1"    // reserved
+	OBPartition  Strategy = "ob.partition.v1"  // reserved
+)
+
+type Target struct{ Resource, ServerUUID, Schema, Table, TableID, AccountDigest string }
+type Session struct {
+	Target           Target
+	ConnectionID     uint64
+	LockName, Worker string
+}
+type Filter struct {
+	Field, Op, ValueType string
+	Values               []string
+}
+type Spec struct {
+	// RequireFullBatch enforces rollback on partial matches.
+	// Otherwise commit actual effects, including zero, using the last candidate as the cursor.
+	RequireFullBatch bool
+	Target           Target
+	Strategy         Strategy
+	TimeColumn       string
+	CutoffUTC        time.Time
+	Filters          []Filter
+}
+type CountRequest struct {
+	Cap     int64
+	Timeout time.Duration
+}
+type Count struct {
+	State string
+	Rows  int64
+	At    time.Time
+}
+type Column struct {
+	Name, SQLType, Collation string
+	Precision, MaxBytes      int
+}
+type Plan struct {
+	Spec                          Spec
+	Version, Shape, Digest, Index string
+	Prefix                        []string
+	Time                          Column
+	PK                            []Column
+	Count                         Count
+}
+
+// Cursor is durable only after AfterCommit succeeds. Number and Confirmed
+// identify the checkpoint, not the next batch or its estimated effect.
+type Cursor struct {
+	Number                            int
+	Confirmed                         int64
+	Version, RunID, Digest, Partition string
+	TimeUTC                           time.Time
+	Key                               [][]byte
+}
+type Window struct {
+	Unlimited  bool
+	Start, End time.Time
+}
+
+// Limits are remaining allowances. A nil Rows or Duration explicitly means
+// unlimited. Non-nil zero exhausts that budget.
+type Limits struct {
+	BatchSize          int
+	RowsPerSec         int64
+	Rows               *int64
+	Duration           *time.Duration
+	Statement, Receipt time.Duration
+}
+type Binding struct {
+	TaskID, RunID, UnitID, ApprovedDigest string
+	Epoch                                 uint64
+}
+type MySQLRequest struct {
+	Lag        LagAdmission
+	Binding    Binding
+	Plan       Plan
+	Writer     Session
+	Window     Window
+	Remaining  Limits
+	Resume     *Cursor
+	NextNumber int
+	Confirmed  int64
+}
+type Batch struct {
+	oak.ControlledBatch
+	Binding         Binding
+	Writer          Session
+	CandidateDigest string
+	Next            Cursor
+}
+type Receipt struct {
+	oak.ControlledReceipt
+	Batch Batch
+}
+
+// MySQLHooks use the same gate and two-part write permit as Hooks. Persist
+// Receipt.Batch.Next with the receipt in one metadata transaction.
+type MySQLHooks struct {
+	LagGuard        func(context.Context, oak.ControlledBatch) error
+	BeforeBatch     func(context.Context, Batch) error
+	BeforeStatement func(context.Context, Batch) (StatementPermit, error)
+	AfterCommit     func(context.Context, Receipt) error
+}
+type Effect string
+
+const (
+	NoWrite    Effect = "no_write"
+	RolledBack Effect = "rolled_back"
+	Committed  Effect = "committed"
+	Unknown    Effect = "unknown"
+)
+
+type Ack string
+
+const (
+	NotDue      Ack = "not_due"
+	Durable     Ack = "durable"
+	Unconfirmed Ack = "unconfirmed"
+)
+
+type Result struct {
+	Reason                       oak.ControlledReason
+	Phase                        string
+	Effect                       Effect
+	Ack                          Ack
+	Last                         *Batch
+	LastReceipt                  *Receipt
+	DurableCursor                *Cursor
+	CommittedRows, ConfirmedRows int64
+	Batches                      int
+}
+type Runner interface {
+	Run(context.Context) (Result, error)
+	Stop()
+	Wait(context.Context) error
+}
+type Prior struct {
+	Binding Binding
+	Writers []Session
+}
+type Evidence struct {
+	Session      Session
+	State, Basis string
+	ObservedAt   time.Time
+}
+type Proof struct {
+	Prior    Prior
+	Evidence []Evidence
+	State    string
+}
+type MySQLAPI interface {
+	Acquire(context.Context, *sql.Conn, Target, string) (Session, error)
+	Release(context.Context, *sql.Conn, Session) error
+	Plan(context.Context, *sql.Conn, Spec, CountRequest) (Plan, error)
+	NewRun(context.Context, *sql.Conn, MySQLRequest, MySQLHooks) (Runner, error)
+	VerifyStopped(context.Context, *sql.Conn, Prior) (Proof, error)
+}
+
+// MySQLEngine implements the MySQL time-index path. Its zero value is ready.
+type MySQLEngine struct{}
+
+type mysqlQuery interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+var (
+	ErrStructure     = errors.New("periodic: target structure rejected")
+	ErrPlan          = errors.New("periodic: invalid or unapproved mysql plan")
+	ErrIdentity      = errors.New("periodic: target identity mismatch")
+	ErrCount         = errors.New("periodic: bounded count unavailable")
+	ErrLock          = errors.New("periodic: target lock unavailable")
+	ErrStopProof     = errors.New("periodic: stop not confirmed")
+	ErrCursor        = errors.New("periodic: invalid resume cursor")
+	ErrCandidate     = errors.New("periodic: invalid candidate page")
+	ErrWindow        = errors.New("periodic: outside execution window")
+	ErrPartialBatch  = errors.New("periodic: candidate count changed")
+	ErrWrite         = errors.New("periodic: mysql delete failed")
+	ErrBudget        = errors.New("periodic: invalid execution budget")
+	ErrRollback      = errors.New("periodic: rollback not confirmed; quarantine writer")
+	ErrCommitUnknown = errors.New("periodic: transaction outcome unknown")
+	ErrReceipt       = errors.New("periodic: commit receipt unconfirmed")
+)
