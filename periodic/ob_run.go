@@ -58,8 +58,15 @@ func obMatch(a, b OBPlan) bool {
 
 func obRecheck(ctx context.Context, q mysqlQuery, w Session, p OBPlan) (OBPlan, string, error) {
 	got, err := obInspect(ctx, q, w.Target, w.Worker)
-	if err != nil || got != w {
-		return OBPlan{}, "ob_batch_identity", sessionError(ctx, ErrIdentity)
+	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) {
+			return OBPlan{}, detail.stage, err
+		}
+		return OBPlan{}, "ob_batch_identity", err
+	}
+	if got != w {
+		return OBPlan{}, "ob_writer_mismatch", sessionError(ctx, ErrIdentity)
 	}
 	fresh, err := obCatalog(ctx, q, p.Spec)
 	if err != nil {
@@ -547,8 +554,10 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 			out.Phase, out.Effect, out.Ack = j.phase, j.effect, ack
 			peerStopped = j.peerStopped || j.structureStage == "ob_batch_peer_stop"
 			out.StructureStage = j.structureStage
+			out.StructureErrorNumber = 0
 			if j.structureStage != "" {
 				out.StructureBatch = j.batch.Number
+				out.StructureErrorNumber = j.identityNumber()
 			} else {
 				out.StructureBatch = 0
 			}
@@ -573,10 +582,19 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 			if j.structureStage != "" {
 				stage = j.structureStage
 				out.StructureBatch, out.StructureStage = j.batch.Number, stage
+				out.StructureErrorNumber = j.identityNumber()
 			}
 			out.PeerFailureBatch, out.PeerFailureStage = j.batch.Number, stage
 			break
 		}
 	}
 	return failure
+}
+
+func (j *obJob) identityNumber() uint16 {
+	var detail *obIdentityFailure
+	if errors.As(j.err, &detail) && detail.stage == j.structureStage {
+		return detail.number
+	}
+	return 0
 }
