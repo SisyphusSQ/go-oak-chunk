@@ -504,3 +504,30 @@ func TestOBStructurePeerStop(t *testing.T) {
 		t.Fatal(err, jobs[0].structureStage)
 	}
 }
+
+func TestOBStructurePeerBeforeCause(t *testing.T) {
+	r := &obRun{}
+	var out OBResult
+	jobs := []obJob{
+		{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 1}}, effect: NoWrite, phase: "structure", structureStage: "ob_batch_peer_stop", err: ErrBeforeStatement},
+		{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 2}}, effect: NoWrite, phase: "structure", structureStage: "ob_batch_catalog", err: ErrStructure},
+	}
+	err := r.obSettle(context.Background(), jobs, &out)
+	if !errors.Is(err, ErrBeforeStatement) || !errors.Is(err, ErrStructure) || out.Last.Number != 1 || out.Phase != "structure" || out.Frozen || out.Effect != NoWrite || len(out.Pending) != 2 || out.StructureStage != "ob_batch_catalog" || out.StructureBatch != 2 {
+		t.Fatalf("last=%d detail=%s frozen=%t pending=%d", out.Last.Number, out.StructureStage, out.Frozen, len(out.Pending))
+	}
+}
+
+func TestOBPeerCannotOverrideUnknownCommit(t *testing.T) {
+	r := &obRun{}
+	jobs := []obJob{
+		{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 1}}, effect: NoWrite, phase: "structure", structureStage: "ob_batch_peer_stop", err: ErrBeforeStatement},
+		{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 2}}, effect: NoWrite, phase: "structure", structureStage: "ob_batch_identity", err: ErrIdentity},
+		{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 3}}, effect: Unknown, phase: "commit", err: ErrCommitUnknown},
+	}
+	var out OBResult
+	err := r.obSettle(context.Background(), jobs, &out)
+	if !errors.Is(err, ErrCommitUnknown) || out.Last.Number != 3 || out.Phase != "commit" || !out.Frozen || out.Effect != Unknown || out.StructureStage != "" || out.StructureBatch != 0 || len(out.Pending) != 3 {
+		t.Fatal(out)
+	}
+}

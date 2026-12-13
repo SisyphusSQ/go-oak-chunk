@@ -48,8 +48,9 @@ type OBHooks struct {
 // result cannot be resumed merely because old writer sessions have disappeared.
 type OBResult struct {
 	Result
-	// StructureStage describes only Last when its phase is structure.
-	// It is diagnostic only; disposition and recovery still use Phase.
+	// StructureBatch and StructureStage identify a concrete pre-delete
+	// failure ahead of a peer stop. Last and Phase still govern recovery.
+	StructureBatch int
 	StructureStage string
 	Cursors        map[string]Cursor
 	NextNumber     int

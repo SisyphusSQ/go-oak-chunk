@@ -3,7 +3,7 @@ package vars
 // Version info
 var (
 	AppName    = "go-oak-chunk"
-	AppVersion = "3.9.0"
+	AppVersion = "3.9.1"
 	GoVersion  = "default"
 	BuildTime  = "default"
 	GitCommit  = "default"
