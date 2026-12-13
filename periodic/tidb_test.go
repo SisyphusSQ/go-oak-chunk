@@ -18,12 +18,14 @@ import (
 // No driver registration or socket. Exercise real database/sql transaction,
 // cancellation and serialization boundaries using a scripted connector.
 type tidbFixture struct {
+	highID                                                      string
+	scanLimits                                                  []int64
 	t                                                           *testing.T
 	conn                                                        *sql.Conn
 	req                                                         TiDBRequest
 	hooks                                                       TiDBHooks
 	events                                                      []string
-	iso, hidden                                                 bool
+	iso, hidden, single                                         bool
 	version, timeType, fault                                    string
 	connection                                                  int64
 	trx                                                         bool
@@ -148,7 +150,9 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		if f.fault == "shadow" {
 			data = append(data, []driver.Value{"_tidb_rowid", "bigint", "", int64(0), int64(0), "", "NO", nil, nil})
 		}
-		if !f.hidden {
+		if f.single {
+			data = append(data, []driver.Value{"id", "bigint", "", int64(0), int64(0), "", "NO", int64(1), nil})
+		} else if !f.hidden {
 			keyCollation := "utf8mb4_general_ci"
 			if f.trx && f.fault == "pk" {
 				keyCollation = "utf8mb4_bin"
@@ -166,7 +170,10 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		if f.fault == "empty" {
 			return mysqlRows("name,id"), nil
 		}
-		if f.hidden {
+		if f.single && f.highID != "" {
+			return mysqlRows("id", []driver.Value{f.highID}), nil
+		}
+		if f.hidden || f.single {
 			return mysqlRows("id", []driver.Value{"9"}), nil
 		}
 		return mysqlRows("name,id", []driver.Value{"B", "9"}), nil
@@ -185,7 +192,7 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		return mysqlRows("n", []driver.Value{int64(2)}), nil
 	case strings.HasSuffix(q, "FOR UPDATE"):
 		f.events = append(f.events, "lock")
-		if f.hidden {
+		if f.hidden || f.single {
 			return mysqlRows("_tidb_rowid,ts", f.locked[f.reads-1]...), nil
 		}
 		return mysqlRows("name,id", f.locked[f.reads-1]...), nil
@@ -193,6 +200,19 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		f.events = append(f.events, "read")
 		if f.reads == len(f.pages) {
 			f.t.Fatal("query after high bound")
+		}
+		if f.single {
+			page := f.pages[f.reads]
+			f.reads++
+			if strings.Contains(q, "`id`, `ts` FROM") {
+				bound := a[len(a)-1].Value.(int64)
+				f.scanLimits = append(f.scanLimits, bound)
+				if bound > int64(f.req.ISOScanRows) || strings.Contains(q, "`ts` <") {
+					f.t.Fatal("invalid scan SQL")
+				}
+				return mysqlRows("id,ts", page...), nil
+			}
+			return mysqlRows("id", page...), nil
 		}
 		if !f.hidden {
 			if !strings.Contains(q, "(`name`, `id`) <= (?, ?)") || !strings.HasSuffix(q, "ORDER BY `name`, `id` LIMIT ?") || a[0].Value != "B" || a[1].Value != uint64(9) {
@@ -516,6 +536,220 @@ func TestTiDBIndependentStop(t *testing.T) {
 			proof, err := (TiDBEngine{}).VerifyStopped(context.Background(), o.conn, Prior{Binding: f.req.Binding, Writers: []Session{f.req.Writer}})
 			if proof.State != tc.state || len(proof.Evidence) != 1 || proof.Evidence[0].ObservedAt.IsZero() || (tc.state == "inconclusive") != (err != nil) {
 				t.Fatal(proof, err)
+			}
+		})
+	}
+}
+
+func isoScanFixture(t *testing.T, pages ...[][]driver.Value) *tidbFixture {
+	t.Helper()
+	f := newTiDBFixture(t)
+	f.iso, f.single = true, true
+	f.pages, f.locked = pages, pages
+	if err := f.setup(); err != nil {
+		t.Fatal(err)
+	}
+	f.req.ISOScanRows = 5000
+	return f
+}
+
+func TestTiDBISOScan(t *testing.T) {
+	const old = "2000-01-01"
+	const fresh = "2026-01-02"
+	t.Run("empty_then_match", func(t *testing.T) {
+		f := isoScanFixture(t, [][]driver.Value{{"1", fresh}, {"2", nil}}, [][]driver.Value{{"9", old}})
+		out, err := f.runner().Run(context.Background())
+		if err != nil || f.commits != 1 || f.writes != 1 || f.receipts != 2 || out.ConfirmedRows != 1 || out.DurableCursor.Number != 2 {
+			t.Fatal(out, err, f.events)
+		}
+	})
+	t.Run("resume_without_skipping", func(t *testing.T) {
+		f := isoScanFixture(t, [][]driver.Value{{"1", fresh}, {"2", old}, {"9", old}}, [][]driver.Value{{"9"}})
+		f.locked = [][][]driver.Value{{{"2", old}}, {{"9", old}}}
+		n := int64(1)
+		f.req.Remaining.Rows = &n
+		out, err := f.runner().Run(context.Background())
+		if err != nil || out.ConfirmedRows != 1 || string(out.DurableCursor.Key[0]) != "2" {
+			t.Fatal(out, err)
+		}
+		f.req.Resume = out.DurableCursor
+		f.req.NextNumber = 2
+		f.req.Confirmed = 1
+		f.req.ISOScanRows = 0
+		out, err = f.runner().Run(context.Background())
+		if err != nil || out.ConfirmedRows != 2 || f.writes != 2 || string(out.DurableCursor.Key[0]) != "9" {
+			t.Fatal(out, err)
+		}
+	})
+	t.Run("changed_under_lock", func(t *testing.T) {
+		f := isoScanFixture(t, [][]driver.Value{{"9", old}})
+		f.locked = [][][]driver.Value{{{"9", fresh}}}
+		out, err := f.runner().Run(context.Background())
+		if err != nil || f.commits != 1 || f.writes != 0 || out.ConfirmedRows != 0 {
+			t.Fatal(out, err)
+		}
+	})
+	for _, fault := range []string{"invalid", "receipt", "lease", "before_commit", "commit", "backwards"} {
+		t.Run(fault, func(t *testing.T) {
+			f := isoScanFixture(t, [][]driver.Value{{"9", fresh}})
+			f.fault = fault
+			switch fault {
+			case "invalid":
+				f.pages[0][0][1] = "2999-02-30"
+			case "commit":
+				f.pages[0][0][1] = old
+			case "backwards":
+				f.pages[0] = append(f.pages[0], []driver.Value{"8", fresh})
+			}
+			out, err := f.runner().Run(context.Background())
+			if err == nil || out.DurableCursor != nil || f.reads != 1 || (fault == "commit" && (!errors.Is(err, ErrCommitUnknown) || f.receipts != 0 || f.commits != 1)) || (fault != "commit" && (f.commits != 0 || f.writes != 0)) || (fault == "invalid" && !errors.Is(err, ErrTiDBISODate)) {
+				t.Fatal(out, err, f.events)
+			}
+		})
+	}
+}
+
+func TestTiDBISOScanSparseCost(t *testing.T) {
+	// 117 original full, nonmatching pages followed by one eligible row.
+	const empty = 117 * 500
+	for _, size := range []int{0, 5000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newTiDBFixture(t)
+			f.iso, f.single, f.highID = true, true, fmt.Sprint(empty+1)
+			f.pages, f.locked = nil, nil
+			pageSize := max(500, size)
+			for i := 1; i <= empty+1; i += pageSize {
+				var page, locks [][]driver.Value
+				for j := i; j < min(i+pageSize, empty+2); j++ {
+					date := "2026-01-03"
+					if j > empty {
+						date = "2025-01-01"
+					}
+					key := fmt.Sprint(j)
+					if size == 0 {
+						page = append(page, []driver.Value{key})
+					} else {
+						page = append(page, []driver.Value{key, date})
+					}
+					if size == 0 || j > empty {
+						locks = append(locks, []driver.Value{key, date})
+					}
+				}
+				f.pages = append(f.pages, page)
+				f.locked = append(f.locked, locks)
+			}
+			if err := f.setup(); err != nil {
+				t.Fatal(err)
+			}
+			f.req.ISOScanRows = size
+			f.req.Remaining.BatchSize = 500
+			out, err := f.runner().Run(context.Background())
+			t.Logf("reads=%d receipts=%d transactions=%d deletes=%d", f.reads, f.receipts, f.commits, f.writes)
+			reads, tx := 118, 118
+			if size > 0 {
+				reads, tx = 12, 1
+			}
+			if err != nil || out.ConfirmedRows != 1 || f.reads != reads || f.receipts != reads || f.commits != tx || f.writes != 1 || string(out.DurableCursor.Key[0]) != f.highID {
+				t.Fatal(out, err)
+			}
+		})
+	}
+}
+
+func TestTiDBISOScanDense(t *testing.T) {
+	const old = "2025-01-01"
+	f := isoScanFixture(t, [][]driver.Value{{"1", old}, {"2", old}, {"9", old}}, [][]driver.Value{{"2", old}}, [][]driver.Value{{"9", old}})
+	f.locked = [][][]driver.Value{{{"1", old}}, {{"2", old}}, {{"9", old}}}
+	out, err := f.runner().Run(context.Background())
+	if err != nil || !slices.Equal(f.scanLimits, []int64{5000, 1, 1}) || out.ConfirmedRows != 3 || f.commits != 3 {
+		t.Fatal(out, err, f.scanLimits)
+	}
+}
+
+func TestTiDBISOScanReceiptLoss(t *testing.T) {
+	f := isoScanFixture(t, [][]driver.Value{{"4", nil}}, [][]driver.Value{{"9", nil}})
+	ack := f.hooks.AfterCommit
+	f.hooks.AfterCommit = func(ctx context.Context, r Receipt) error {
+		if r.Number == 2 {
+			return errors.New("no ack")
+		}
+		return ack(ctx, r)
+	}
+	out, err := f.runner().Run(context.Background())
+	if !errors.Is(err, ErrReceipt) || out.Ack != Unconfirmed || out.Effect != NoWrite || out.DurableCursor == nil || string(out.DurableCursor.Key[0]) != "4" || f.commits != 0 {
+		t.Fatal(out, err)
+	}
+}
+
+func TestTiDBISOScanGuardAndRollback(t *testing.T) {
+	t.Run("invalid_at_lock", func(t *testing.T) {
+		f := isoScanFixture(t, [][]driver.Value{{"9", "2025-01-01"}})
+		f.locked = [][][]driver.Value{{{"9", "2025-02-29"}}}
+		out, err := f.runner().Run(context.Background())
+		if !errors.Is(err, ErrTiDBISODate) || out.DurableCursor != nil || f.rollbacks != 1 || f.receipts != 0 || f.writes != 0 {
+			t.Fatal(out, err)
+		}
+	})
+	t.Run("empty_checkpoint_old_reader", func(t *testing.T) {
+		f := isoScanFixture(t, [][]driver.Value{{"4", nil}}, [][]driver.Value{{"9"}})
+		f.locked = [][][]driver.Value{nil, {{"9", "2025-01-01"}}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ack := f.hooks.AfterCommit
+		f.hooks.AfterCommit = func(ctx context.Context, r Receipt) error { cancel(); return ack(ctx, r) }
+		out, err := f.runner().Run(ctx)
+		if !errors.Is(err, context.Canceled) || out.DurableCursor == nil || string(out.DurableCursor.Key[0]) != "4" || f.commits != 0 || f.receipts != 1 {
+			t.Fatal(out, err)
+		}
+		f.req.Resume = out.DurableCursor
+		f.req.NextNumber = 2
+		f.req.ISOScanRows = 0
+		f.hooks.AfterCommit = ack
+		out, err = f.runner().Run(context.Background())
+		if err != nil || out.ConfirmedRows != 1 || f.receipts != 2 || f.writes != 1 || out.DurableCursor.Number != 2 {
+			t.Fatal(out, err)
+		}
+	})
+	t.Run("over_limit", func(t *testing.T) {
+		f := isoScanFixture(t)
+		f.req.ISOScanRows = 5001
+		if _, err := (TiDBEngine{}).NewRun(context.Background(), f.conn, f.req, f.hooks); !errors.Is(err, ErrBudget) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestTiDBBoundedISOPrefix(t *testing.T) {
+	const fresh = "2026-01-02"
+	const old = "2025-12-31"
+	for _, tc := range []struct {
+		name  string
+		page  [][]driver.Value
+		state string
+		rows  int64
+		want  error
+	}{
+		{"zero_is_lower_bound", [][]driver.Value{{"1", nil}, {"2", fresh}}, "at_least", 0, nil},
+		{"high_seen_zero", [][]driver.Value{{"1", fresh}, {"9", nil}}, "exact", 0, nil},
+		{"sparse", [][]driver.Value{{"1", old}, {"4", fresh}}, "at_least", 1, nil},
+		{"count_cap", [][]driver.Value{{"1", old}, {"9", old}}, "at_least", 2, nil},
+		{"over_limit", [][]driver.Value{{"1", old}, {"2", old}, {"9", fresh}}, "", 0, ErrCount},
+		{"invalid_after_match", [][]driver.Value{{"1", old}, {"9", "2099-02-29"}}, "", 0, ErrTiDBISODate},
+		{"over_high", [][]driver.Value{{"10", fresh}}, "", 0, ErrCount},
+		{"duplicate", [][]driver.Value{{"2", fresh}, {"2", fresh}}, "", 0, ErrCount},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTiDBFixture(t)
+			f.single, f.iso = true, true
+			f.req.ISOScanRows = 2
+			f.pages = [][][]driver.Value{tc.page}
+			spec := Spec{Strategy: TiDBTuple, Target: tidbTestTarget, TimeColumn: "ts", CutoffUTC: time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)}
+			p, err := (TiDBEngine{}).PlanWithISOPrefix(context.Background(), f.conn, spec, CountRequest{Cap: 1, Timeout: time.Second}, 2)
+			if !errors.Is(err, tc.want) || f.reads != 1 || f.high != 1 || f.commits != 0 || f.writes != 0 || !slices.Equal(f.scanLimits, []int64{2}) {
+				t.Fatal(err, f.events)
+			}
+			if tc.want == nil && (p.Count.State != tc.state || p.Count.Rows != tc.rows || p.Digest == "") {
+				t.Fatal(p.Count)
 			}
 		})
 	}

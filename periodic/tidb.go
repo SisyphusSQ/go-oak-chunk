@@ -18,14 +18,18 @@ type TiDBPlan struct {
 }
 
 type TiDBRequest struct {
-	Binding    Binding
-	Plan       TiDBPlan
-	Writer     Session
-	Window     Window
-	Remaining  Limits
-	Resume     *Cursor
-	NextNumber int
-	Confirmed  int64
+	// ISOScanRows opts single integer clustered keys into bounded date prefiltering.
+	// Zero preserves locked-page scanning. Empty pages require the same durable
+	// zero-row acknowledgement but have NoWrite effect and no target transaction.
+	ISOScanRows int
+	Binding     Binding
+	Plan        TiDBPlan
+	Writer      Session
+	Window      Window
+	Remaining   Limits
+	Resume      *Cursor
+	NextNumber  int
+	Confirmed   int64
 }
 
 type TiDBHooks struct {

@@ -16,6 +16,7 @@ import (
 )
 
 type obFixture struct {
+	onPin                         func()
 	t                             *testing.T
 	engine                        OBEngine
 	req                           OBRequest
@@ -151,6 +152,12 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(1)
 		case strings.HasSuffix(q, "LIMIT 0 FOR UPDATE"):
+			if f.onPin != nil {
+				f.onPin()
+			}
+			if f.fault == "pin" {
+				return nil, errors.New("private lock error")
+			}
 			return mysqlRows("id"), nil
 		case strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)"):
 			if strings.Contains(q, "PARTITION") != partitioned || !strings.Contains(q, "QUERY_TIMEOUT(") {
@@ -292,7 +299,7 @@ func TestOBGlobalBudgetAndResume(t *testing.T) {
 	}
 }
 func TestOBFailures(t *testing.T) {
-	for _, fault := range []string{"prepare", "registration", "lease", "sort", "tenant", "table", "tablet", "trigger", "timeout", "write", "rollback", "commit", "receipt", "window", "partial", "cursor", "duplicate", "zero"} {
+	for _, fault := range []string{"pin", "prepare", "registration", "lease", "sort", "tenant", "table", "tablet", "trigger", "timeout", "write", "rollback", "commit", "receipt", "window", "partial", "cursor", "duplicate", "zero"} {
 		t.Run(fault, func(t *testing.T) {
 			f := obTest(t, true)
 			f.fault = fault
@@ -330,6 +337,11 @@ func TestOBFailures(t *testing.T) {
 			}
 			if err == nil || strings.Contains(err.Error(), "private") {
 				t.Fatalf("unsafe err %v %+v", err, out)
+			}
+			if want := map[string]string{"pin": "ob_batch_pin", "table": "ob_batch_identity", "tablet": "ob_batch_drift", "trigger": "ob_batch_catalog"}[fault]; want != "" {
+				if out.StructureStage != want || out.Phase != "structure" || out.Last == nil || out.Dispositions[out.Last.Number].Phase != "structure" || out.Frozen {
+					t.Fatal(out.StructureStage, out.Phase)
+				}
 			}
 			switch fault {
 			case "commit", "receipt":
@@ -468,5 +480,27 @@ func TestOBExhaustedAndPartial(t *testing.T) {
 	out, err := f.obRun()
 	if err != nil || out.Reason != oak.ControlledExhausted || out.ConfirmedRows != 0 || len(out.Cursors) != 2 || len(f.receipts) != 4 || out.Batches != 4 {
 		t.Fatalf("zero receipts %+v %v", out, err)
+	}
+}
+
+func TestOBStructurePeerStop(t *testing.T) {
+	f := obTest(t, true)
+	ctx := context.Background()
+	runner, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := runner.(*obRun)
+	var out OBResult
+	jobs, err := r.obWave(ctx, []string{"p0"}, &out)
+	if err != nil || len(jobs) != 1 {
+		t.Fatal(err)
+	}
+	var blocked atomic.Bool
+	f.onPin = func() { blocked.Store(true) }
+	jobs[0].effect = NoWrite // Set by obDispatch before opening the transaction.
+	err = r.obWrite(ctx, &jobs[0], &blocked)
+	if !errors.Is(err, ErrBeforeStatement) || jobs[0].structureStage != "ob_batch_peer_stop" || jobs[0].phase != "structure" || f.writes.Load() != 0 {
+		t.Fatal(err, jobs[0].structureStage)
 	}
 }
