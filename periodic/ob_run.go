@@ -540,9 +540,25 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 			out.Last, out.LastReceipt = &j.batch, receipt
 			out.Phase, out.Effect, out.Ack = j.phase, j.effect, ack
 			out.StructureStage = j.structureStage
+			if j.structureStage != "" {
+				out.StructureBatch = j.batch.Number
+			} else {
+				out.StructureBatch = 0
+			}
 			failure = j.err
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)
+		}
+	}
+	// Dispatch order need not be failure order. Never replace Last,
+	// the joined error or dispositions just to improve diagnostics.
+	if out.StructureStage == "ob_batch_peer_stop" {
+		for i := range jobs {
+			j := &jobs[i]
+			if j.err != nil && j.phase == "structure" && j.structureStage != "" && j.structureStage != "ob_batch_peer_stop" {
+				out.StructureBatch, out.StructureStage = j.batch.Number, j.structureStage
+				break
+			}
 		}
 	}
 	return failure
