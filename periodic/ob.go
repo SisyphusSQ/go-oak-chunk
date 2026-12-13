@@ -52,10 +52,14 @@ type OBResult struct {
 	// failure ahead of a peer stop. Last and Phase still govern recovery.
 	StructureBatch int
 	StructureStage string
-	Cursors        map[string]Cursor
-	NextNumber     int
-	Frozen         bool
-	Pending        []Batch
+	// PeerFailureBatch and PeerFailureStage are diagnostic only. A blocked
+	// writer may appear before the writer that failed in dispatch order.
+	PeerFailureBatch int
+	PeerFailureStage string
+	Cursors          map[string]Cursor
+	NextNumber       int
+	Frozen           bool
+	Pending          []Batch
 	// Deferred records known commits after an unresolved earlier number.
 	// Their cursors are evidence for reconciliation, never resume tokens.
 	Deferred []Receipt
