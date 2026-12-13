@@ -13,6 +13,7 @@ import (
 	"time"
 
 	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+	mysql "github.com/go-sql-driver/mysql"
 )
 
 type obFixture struct {
@@ -91,11 +92,17 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row("5.7.25-OceanBase_CE-v4.3.5.6", tenant, "test@%", "app", id, int64(1), "")
 		case q == obTenantSQL:
+			if inTx && f.fault == "tenant_read" {
+				return nil, &mysql.MySQLError{Number: 4012, Message: "private"}
+			}
 			if f.fault == "catalog" {
 				return nil, errors.New("private")
 			}
 			return row(1)
 		case q == obLimitsSQL:
+			if inTx && f.fault == "autocommit" {
+				return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(0))
+			}
 			return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1))
 		case q == obTableIDSQL:
 			if f.fault == "table" && inTx {
@@ -338,7 +345,7 @@ func TestOBFailures(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), "private") {
 				t.Fatalf("unsafe err %v %+v", err, out)
 			}
-			if want := map[string]string{"pin": "ob_batch_pin", "table": "ob_batch_identity", "tablet": "ob_batch_drift", "trigger": "ob_batch_catalog"}[fault]; want != "" {
+			if want := map[string]string{"pin": "ob_batch_pin", "table": "ob_table_mismatch", "tablet": "ob_batch_drift", "trigger": "ob_batch_catalog"}[fault]; want != "" {
 				if out.StructureStage != want || out.Phase != "structure" || out.Last == nil || out.Dispositions[out.Last.Number].Phase != "structure" || out.Frozen {
 					t.Fatal(out.StructureStage, out.Phase)
 				}
@@ -579,6 +586,20 @@ func TestOBPeerCrossPhase(t *testing.T) {
 			} else if out.Last.Number != 1 || out.Phase != phase || out.PeerFailureBatch != 2 || out.PeerFailureStage != "execute" {
 				t.Fatal(out)
 			}
+		}
+	}
+}
+
+func TestOBIdentityDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		fault, stage string
+		code         uint16
+	}{{"tenant_read", "ob_tenant_read", 4012}, {"autocommit", "ob_autocommit_mismatch", 0}, {"table", "ob_table_mismatch", 0}} {
+		f := obTest(t, false)
+		f.fault = tc.fault
+		out, err := f.obRun()
+		if !errors.Is(err, ErrIdentity) || strings.Contains(err.Error(), "private") || out.StructureStage != tc.stage || out.StructureErrorNumber != tc.code || out.StructureBatch != 1 || out.Frozen || f.writes.Load() != 0 {
+			t.Fatal(tc, err, out)
 		}
 	}
 }

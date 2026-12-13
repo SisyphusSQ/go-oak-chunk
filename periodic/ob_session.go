@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	driver "github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -22,6 +25,24 @@ const (
 
 var obRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-OceanBase(_CE)?-v4\.[23]\.[0-9]+(\.[0-9]+)?$`)
 
+// Capture only the failed check and driver number. Never retain driver text.
+type obIdentityFailure struct {
+	stage  string
+	number uint16
+	cause  error
+}
+
+func (e *obIdentityFailure) Error() string { return e.cause.Error() }
+func (e *obIdentityFailure) Unwrap() error { return e.cause }
+func obIdentityError(ctx context.Context, stage string, err error) error {
+	e := &obIdentityFailure{stage: stage, cause: sessionError(ctx, ErrIdentity)}
+	var server *driver.MySQLError
+	if errors.As(err, &server) {
+		e.number = server.Number
+	}
+	return e
+}
+
 func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
 	if strings.TrimSpace(t.Resource) == "" || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
 		return Session{}, ErrIdentity
@@ -30,32 +51,51 @@ func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Sess
 	var tenant, table, query, trx, idle, lock int64
 	var id uint64
 	var fk, autocommit int
-	if q.QueryRowContext(ctx, "SHOW VARIABLES LIKE 'ob_compatibility_mode'").Scan(&variable, &mode) != nil || variable != "ob_compatibility_mode" || mode != "MYSQL" ||
-		q.QueryRowContext(ctx, obIdentitySQL).Scan(&version, &tenant, &account, &schema, &id, &fk, &sqlMode) != nil ||
-		!obRelease.MatchString(version) || tenant <= 1000 || tenant%2 != 0 || t.ServerUUID != "ob-tenant:bound-target:"+strconv.FormatInt(tenant, 10) || schema != t.Schema || id == 0 || fk != 1 || strings.Contains(strings.ToUpper(sqlMode), "ANSI_QUOTES") {
-		return Session{}, sessionError(ctx, ErrIdentity)
+	if err := q.QueryRowContext(ctx, "SHOW VARIABLES LIKE 'ob_compatibility_mode'").Scan(&variable, &mode); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_mode_read", err)
+	}
+	if variable != "ob_compatibility_mode" || mode != "MYSQL" {
+		return Session{}, obIdentityError(ctx, "ob_mode_mismatch", nil)
+	}
+	if err := q.QueryRowContext(ctx, obIdentitySQL).Scan(&version, &tenant, &account, &schema, &id, &fk, &sqlMode); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_session_read", err)
+	}
+	if !obRelease.MatchString(version) || tenant <= 1000 || tenant%2 != 0 || t.ServerUUID != "ob-tenant:bound-target:"+strconv.FormatInt(tenant, 10) || schema != t.Schema || id == 0 || fk != 1 || strings.Contains(strings.ToUpper(sqlMode), "ANSI_QUOTES") {
+		return Session{}, obIdentityError(ctx, "ob_session_mismatch", nil)
 	}
 	var tenants int
-	if q.QueryRowContext(ctx, obTenantSQL, tenant).Scan(&tenants) != nil || tenants != 1 {
-		return Session{}, sessionError(ctx, ErrIdentity)
+	if err := q.QueryRowContext(ctx, obTenantSQL, tenant).Scan(&tenants); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_tenant_read", err)
 	}
-	if q.QueryRowContext(ctx, obLimitsSQL).Scan(&zone, &query, &trx, &idle, &lock, &autocommit) != nil || zone != "+00:00" || autocommit != 1 || query < 1 || query > 3000000 || trx < 1 || trx > 3000000 || idle < 1 || idle > 3000000 || lock < 1 || lock > 1000000 {
-		return Session{}, sessionError(ctx, ErrIdentity)
+	if tenants != 1 {
+		return Session{}, obIdentityError(ctx, "ob_tenant_mismatch", nil)
+	}
+	if err := q.QueryRowContext(ctx, obLimitsSQL).Scan(&zone, &query, &trx, &idle, &lock, &autocommit); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_limits_read", err)
+	}
+	if autocommit != 1 {
+		return Session{}, obIdentityError(ctx, "ob_autocommit_mismatch", nil)
+	}
+	if zone != "+00:00" || query < 1 || query > 3000000 || trx < 1 || trx > 3000000 || idle < 1 || idle > 3000000 || lock < 1 || lock > 1000000 {
+		return Session{}, obIdentityError(ctx, "ob_limits_mismatch", nil)
 	}
 	user, host, ok := strings.Cut(account, "@")
 	if !ok || user == "" || host == "" || strings.ContainsAny(user+host, "'\x60\\\x00\r\n@") {
-		return Session{}, ErrIdentity
+		return Session{}, obIdentityError(ctx, "ob_account_mismatch", nil)
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(account)))
 	if t.AccountDigest != "" && hash != t.AccountDigest {
-		return Session{}, ErrIdentity
+		return Session{}, obIdentityError(ctx, "ob_account_mismatch", nil)
 	}
-	if q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table).Scan(&table) != nil || table <= 0 {
-		return Session{}, sessionError(ctx, ErrIdentity)
+	if err := q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table).Scan(&table); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_table_read", err)
+	}
+	if table <= 0 {
+		return Session{}, obIdentityError(ctx, "ob_table_missing", nil)
 	}
 	key := strconv.FormatInt(table, 10)
 	if t.TableID != "" && key != t.TableID {
-		return Session{}, ErrIdentity
+		return Session{}, obIdentityError(ctx, "ob_table_mismatch", nil)
 	}
 	t.TableID, t.AccountDigest = key, hash
 	return Session{Target: t, ConnectionID: id, Worker: worker}, nil

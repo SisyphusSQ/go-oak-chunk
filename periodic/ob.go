@@ -50,8 +50,9 @@ type OBResult struct {
 	Result
 	// StructureBatch and StructureStage identify a concrete pre-delete
 	// failure ahead of a peer stop. Last and Phase still govern recovery.
-	StructureBatch int
-	StructureStage string
+	StructureBatch       int
+	StructureErrorNumber uint16 // Optional server number for StructureBatch only.
+	StructureStage       string
 	// PeerFailureBatch and PeerFailureStage are diagnostic only. A blocked
 	// writer may appear before the writer that failed in dispatch order.
 	PeerFailureBatch int
