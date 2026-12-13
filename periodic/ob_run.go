@@ -165,6 +165,7 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 }
 
 type obJob struct {
+	peerStopped    bool
 	structureStage string
 	part           string
 	conn           *sql.Conn
@@ -384,13 +385,15 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if err = r.hooks.BeforeBatch(ctx, copyBatch(j.batch)); err != nil {
 		return hookFailure{err}
 	}
-	j.phase = "guard"
 	if err = r.control.checkTime(ctx); err != nil {
 		return err
 	}
 	if blocked.Load() {
+		j.peerStopped = true
 		return ErrBeforeStatement
 	}
+	// Until callback entry there cannot be a reservation for this job.
+	j.phase = "guard"
 	permit, err := r.hooks.BeforeStatement(ctx, copyBatch(j.batch))
 	if err != nil {
 		return hookFailure{err}
@@ -404,6 +407,7 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
 	j.phase = "begin"
 	if blocked.Load() {
+		j.peerStopped = true
 		return ErrBeforeStatement
 	}
 	if err = r.control.checkTime(ctx); err != nil {
@@ -440,6 +444,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return err
 	}
 	if blocked.Load() {
+		j.peerStopped = true
 		j.structureStage = "ob_batch_peer_stop"
 		return ErrBeforeStatement
 	}
@@ -494,6 +499,7 @@ func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 // cannot make an earlier missing receipt disappear from a durable checkpoint.
 func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error {
 	var failure error
+	peerStopped := false
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
@@ -539,26 +545,37 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 		if failure == nil || j.effect == Unknown && out.Effect != Unknown {
 			out.Last, out.LastReceipt = &j.batch, receipt
 			out.Phase, out.Effect, out.Ack = j.phase, j.effect, ack
+			peerStopped = j.peerStopped || j.structureStage == "ob_batch_peer_stop"
 			out.StructureStage = j.structureStage
 			if j.structureStage != "" {
 				out.StructureBatch = j.batch.Number
 			} else {
 				out.StructureBatch = 0
 			}
-			failure = j.err
+			if failure != nil {
+				failure = errors.Join(j.err, failure)
+			} else {
+				failure = j.err
+			}
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)
 		}
 	}
 	// Dispatch order need not be failure order. Never replace Last,
 	// the joined error or dispositions just to improve diagnostics.
-	if out.StructureStage == "ob_batch_peer_stop" {
+	if peerStopped && out.Effect != Unknown {
 		for i := range jobs {
 			j := &jobs[i]
-			if j.err != nil && j.phase == "structure" && j.structureStage != "" && j.structureStage != "ob_batch_peer_stop" {
-				out.StructureBatch, out.StructureStage = j.batch.Number, j.structureStage
-				break
+			if j.err == nil || j.peerStopped || j.structureStage == "ob_batch_peer_stop" || j.phase == "receipt_deferred" {
+				continue
 			}
+			stage := j.phase
+			if j.structureStage != "" {
+				stage = j.structureStage
+				out.StructureBatch, out.StructureStage = j.batch.Number, stage
+			}
+			out.PeerFailureBatch, out.PeerFailureStage = j.batch.Number, stage
+			break
 		}
 	}
 	return failure

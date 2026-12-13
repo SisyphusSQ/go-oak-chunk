@@ -531,3 +531,54 @@ func TestOBPeerCannotOverrideUnknownCommit(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestOBBlockedBeforeRegistration(t *testing.T) {
+	f := obTest(t, true)
+	var blocked atomic.Bool
+	f.hooks.BeforeBatch = func(context.Context, Batch) error { blocked.Store(true); return nil }
+	called := false
+	f.hooks.BeforeStatement = func(context.Context, Batch) (StatementPermit, error) { called = true; return StatementPermit{}, nil }
+	ctx := context.Background()
+	r, e := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+	if e != nil {
+		t.Fatal(e)
+	}
+	j := obJob{effect: NoWrite, phase: "prepare", batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 2}}}
+	j.err = r.(*obRun).obAdmit(ctx, &j, &blocked)
+	if called || !errors.Is(j.err, ErrBeforeStatement) {
+		t.Fatal("unexpected entry")
+	}
+
+	if j.phase != "prepare" {
+		t.Error("not identifiable as pre-registration")
+	}
+}
+
+func TestOBPeerCrossPhase(t *testing.T) {
+	for _, phase := range []string{"begin", "structure"} {
+		for _, unknown := range []bool{false, true} {
+			jobs := []obJob{
+				{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 1}}, effect: NoWrite, phase: phase, peerStopped: true, err: ErrBeforeStatement},
+				{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 2}}, effect: RolledBack, phase: "execute", err: ErrWrite},
+			}
+			if phase == "structure" {
+				jobs[0].structureStage = "ob_batch_peer_stop"
+			}
+			if unknown {
+				jobs = append(jobs, obJob{batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 3}}, effect: Unknown, phase: "commit", err: ErrCommitUnknown})
+			}
+			var out OBResult
+			err := (&obRun{}).obSettle(context.Background(), jobs, &out)
+			if !errors.Is(err, ErrWrite) || !errors.Is(err, ErrBeforeStatement) || out.Frozen != unknown || len(out.Pending) != len(jobs) {
+				t.Fatal(err, out)
+			}
+			if unknown {
+				if !errors.Is(err, ErrCommitUnknown) || out.Last.Number != 3 || out.Phase != "commit" || out.Effect != Unknown || out.PeerFailureBatch != 0 || out.PeerFailureStage != "" {
+					t.Fatal(out)
+				}
+			} else if out.Last.Number != 1 || out.Phase != phase || out.PeerFailureBatch != 2 || out.PeerFailureStage != "execute" {
+				t.Fatal(out)
+			}
+		}
+	}
+}
