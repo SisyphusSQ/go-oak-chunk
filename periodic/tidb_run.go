@@ -14,6 +14,9 @@ import (
 var _ TiDBAPI = TiDBEngine{}
 
 type tidbRun struct {
+	scanRows     int
+	scanOnly     bool
+	dense        bool
 	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
 	plan         TiDBPlan
 	beforeCommit func(context.Context, Batch) error
@@ -31,6 +34,9 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 		return ErrAfterCommit
 	}
 	p, b, w, l := req.Plan, req.Binding, req.Window, req.Remaining
+	if req.ISOScanRows < 0 || req.ISOScanRows > 5000 {
+		return ErrBudget
+	}
 	if !tidbValidSpec(p.Spec) || p.Version != string(TiDBTuple) || p.Digest == "" || p.Digest != b.ApprovedDigest || strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.RunID) == "" || strings.TrimSpace(b.UnitID) == "" || b.Epoch == 0 || p.Count.At.IsZero() || p.Count.Rows < 0 || (p.Count.State != "exact" && p.Count.State != "at_least") {
 		return ErrPlan
 	}
@@ -130,7 +136,11 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	base := &mysqlRun{conn: c, done: make(chan struct{}),
 		req:   MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
 		hooks: MySQLHooks{BeforeBatch: h.BeforeBatch, BeforeStatement: h.BeforeStatement, AfterCommit: h.AfterCommit}}
-	return &tidbRun{mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+	scanRows := 0
+	if singleISOHandle(p.Plan) {
+		scanRows = req.ISOScanRows
+	}
+	return &tidbRun{scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) { return r.run(ctx, r.read, r.write) }
@@ -140,6 +150,18 @@ func (r *tidbRun) Run(ctx context.Context) (Result, error) { return r.run(ctx, r
 func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result) (failure error) {
 	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 	defer cancel()
+	if r.scanOnly {
+		// The sole key is a scan boundary, never a DELETE candidate.
+		if err := r.guardPage(op, r.conn, b, out); err != nil {
+			return err
+		}
+		if err := r.finishGuard(op, b); err != nil {
+			return err
+		}
+		out.Effect = NoWrite
+		r.recordPage(b, out, 0)
+		return nil
+	}
 	out.Phase = "begin"
 	tx, err := r.conn.BeginTx(op, nil)
 	if err != nil {
@@ -165,22 +187,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if err != nil {
 		return err
 	}
-	out.Phase = "structure"
-	if _, err = tidbRecheck(op, tx, r.req.Writer, r.plan); err != nil {
-		return err
-	}
-	out.Phase = "guard"
-	if err = r.checkTime(op); err != nil {
-		return err
-	}
-	permit, err := r.hooks.BeforeStatement(op, copyBatch(b))
-	if err != nil {
-		return hookFailure{err}
-	}
-	if permit.Batch != b.ControlledBatch || !permit.Registered || !permit.Authorized {
-		return ErrBeforeStatement
-	}
-	if err = r.checkTime(op); err != nil {
+	if err = r.guardPage(op, tx, b, out); err != nil {
 		return err
 	}
 	var n int64
@@ -196,13 +203,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return ErrPartialBatch
 	}
 	out.Phase = "guard"
-	if err = r.checkTime(op); err != nil {
-		return err
-	}
-	if err = r.beforeCommit(op, copyBatch(b)); err != nil {
-		return hookFailure{err}
-	}
-	if err = r.checkTime(op); err != nil {
+	if err = r.finishGuard(op, b); err != nil {
 		return err
 	}
 	out.Phase, out.Effect = "commit", Unknown
@@ -210,10 +211,50 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if tx.Commit() != nil {
 		return ErrCommitUnknown
 	}
+	out.Effect = Committed
+	r.recordPage(b, out, n)
+	return nil
+}
+
+func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
+	out.Phase = "structure"
+	if _, err := tidbRecheck(op, q, r.req.Writer, r.plan); err != nil {
+		return err
+	}
+	out.Phase = "guard"
+	if err := r.checkTime(op); err != nil {
+		return err
+	}
+	permit, err := r.hooks.BeforeStatement(op, copyBatch(b))
+	if err != nil {
+		return hookFailure{err}
+	}
+	if permit.Batch != b.ControlledBatch || !permit.Registered || !permit.Authorized {
+		return ErrBeforeStatement
+	}
+	if err := r.checkTime(op); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *tidbRun) finishGuard(op context.Context, b Batch) error {
+	if err := r.checkTime(op); err != nil {
+		return err
+	}
+	if err := r.beforeCommit(op, copyBatch(b)); err != nil {
+		return hookFailure{err}
+	}
+	if err := r.checkTime(op); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *tidbRun) recordPage(b Batch, out *Result, n int64) {
 	out.CommittedRows += n
 	out.Batches++
-	out.Effect, out.Ack = Committed, Unconfirmed
+	out.Ack = Unconfirmed
 	b.Next.Confirmed = out.CommittedRows
 	out.LastReceipt = &Receipt{ControlledReceipt: oak.ControlledReceipt{Number: b.Number, AffectedRows: n, CommittedRows: out.CommittedRows}, Batch: b}
-	return nil
 }

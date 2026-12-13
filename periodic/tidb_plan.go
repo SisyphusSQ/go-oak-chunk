@@ -176,6 +176,24 @@ func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) error {
 // Plan samples ISO columns, freezes the upper handle and runs a bounded
 // count. Never recalculate the upper handle when resuming an existing run.
 func (TiDBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequest) (TiDBPlan, error) {
+	return planTiDB(ctx, c, s, count, 0)
+}
+
+// PlanWithISOPrefix limits ISO inspection by physical rows, never matches.
+// An incomplete prefix is only a lower bound, including when it yields zero.
+// The execution cursor always starts before the prefix.
+func (TiDBEngine) PlanWithISOPrefix(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, rows int) (TiDBPlan, error) {
+	if rows < 1 || rows > 5000 {
+		return TiDBPlan{}, ErrBudget
+	}
+	return planTiDB(ctx, c, s, count, rows)
+}
+
+func singleISOHandle(p Plan) bool {
+	return tidbISO(p) && p.Index == "PRIMARY" && len(p.PK) == 1 && mysqlIntegerBits(p.PK[0].SQLType) > 0 && !p.Spec.RequireFullBatch
+}
+
+func planTiDB(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, prefix int) (TiDBPlan, error) {
 	if ctx == nil || c == nil || !tidbValidSpec(s) || count.Cap < 1 || count.Cap > 1_000_000_000 || count.Timeout <= 0 {
 		return TiDBPlan{}, ErrPlan
 	}
@@ -204,7 +222,14 @@ func (TiDBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequ
 	}
 	if err == nil {
 		p.HighKey = high.Key
-		query, args, err := tidbSelect(p, nil, count.Cap+1, true)
+		if prefix > 0 && singleISOHandle(base) && len(s.Filters) == 0 {
+			if err := countISOPrefix(op, c, &p, prefix, count.Cap); err != nil {
+				return p, err
+			}
+			p.Digest, err = planHash(p.Version, p.Spec, p.Shape, p.HighKey)
+			return p, err
+		}
+		query, args, err := tidbSelect(p, nil, count.Cap+1, true, false)
 		if err != nil || !tidbExplain(op, c, query, args) {
 			return p, sessionError(op, ErrCount)
 		}
@@ -225,4 +250,54 @@ func (TiDBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequ
 	}
 	p.Digest, err = planHash(p.Version, p.Spec, p.Shape, p.HighKey)
 	return p, err
+}
+
+// Query in handle order with no date predicate. LIMIT bounds returned rows
+// even when every date is new. Keep the original plan deadline and EXPLAIN.
+func countISOPrefix(ctx context.Context, c *sql.Conn, p *TiDBPlan, limit int, capRows int64) error {
+	stmt, args, err := tidbSelect(*p, nil, int64(limit), false, true)
+	if err != nil || !tidbExplain(ctx, c, stmt, args) {
+		return sessionError(ctx, ErrCount)
+	}
+	rows, err := c.QueryContext(ctx, stmt, args...)
+	if err != nil {
+		return sessionError(ctx, ErrCount)
+	}
+	defer rows.Close()
+	var last [][]byte
+	var matches int64
+	for n := 0; rows.Next(); n++ {
+		var date sql.NullString
+		cur, err := tidbScan(rows, p.Plan, &date)
+		if err != nil || n >= limit {
+			return ErrCount
+		}
+		if last != nil {
+			if cmp, ok := tidbCompare(p.Plan, last, cur.Key); !ok || cmp >= 0 {
+				return ErrCount
+			}
+		}
+		if cmp, ok := tidbCompare(p.Plan, cur.Key, p.HighKey); !ok || cmp > 0 {
+			return ErrCount
+		}
+		last = cur.Key
+		eligible, err := tidbEligibleDate(date, p.Plan)
+		if err != nil {
+			return err
+		}
+		if eligible {
+			matches++
+		}
+	}
+	if rows.Err() != nil || rows.Close() != nil || ctx.Err() != nil {
+		return sessionError(ctx, ErrCount)
+	}
+	p.Count.Rows = min(matches, capRows+1)
+	p.Count.State = "at_least"
+	if last != nil && matches <= capRows {
+		if cmp, ok := tidbCompare(p.Plan, last, p.HighKey); ok && cmp == 0 {
+			p.Count.State = "exact"
+		}
+	}
+	return nil
 }

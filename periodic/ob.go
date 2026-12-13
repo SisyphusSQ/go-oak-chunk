@@ -48,10 +48,13 @@ type OBHooks struct {
 // result cannot be resumed merely because old writer sessions have disappeared.
 type OBResult struct {
 	Result
-	Cursors    map[string]Cursor
-	NextNumber int
-	Frozen     bool
-	Pending    []Batch
+	// StructureStage describes only Last when its phase is structure.
+	// It is diagnostic only; disposition and recovery still use Phase.
+	StructureStage string
+	Cursors        map[string]Cursor
+	NextNumber     int
+	Frozen         bool
+	Pending        []Batch
 	// Deferred records known commits after an unresolved earlier number.
 	// Their cursors are evidence for reconciliation, never resume tokens.
 	Deferred []Receipt

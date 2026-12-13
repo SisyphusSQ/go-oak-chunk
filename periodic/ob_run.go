@@ -56,19 +56,19 @@ func obMatch(a, b OBPlan) bool {
 	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
 }
 
-func obRecheck(ctx context.Context, q mysqlQuery, w Session, p OBPlan) (OBPlan, error) {
+func obRecheck(ctx context.Context, q mysqlQuery, w Session, p OBPlan) (OBPlan, string, error) {
 	got, err := obInspect(ctx, q, w.Target, w.Worker)
 	if err != nil || got != w {
-		return OBPlan{}, sessionError(ctx, ErrIdentity)
+		return OBPlan{}, "ob_batch_identity", sessionError(ctx, ErrIdentity)
 	}
 	fresh, err := obCatalog(ctx, q, p.Spec)
 	if err != nil {
-		return OBPlan{}, sessionError(ctx, err)
+		return OBPlan{}, "ob_batch_catalog", sessionError(ctx, err)
 	}
 	if !obMatch(fresh, p) {
-		return OBPlan{}, ErrStructure
+		return OBPlan{}, "ob_batch_drift", ErrStructure
 	}
-	return fresh, nil
+	return fresh, "", nil
 }
 
 func obResume(req OBRequest) (map[string]Cursor, error) {
@@ -121,7 +121,7 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 		}
 		seen[c], ids[w.ConnectionID], workers[w.Worker] = true, true, true
 		op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
-		p, err := obRecheck(op, c, w, req.Plan)
+		p, _, err := obRecheck(op, c, w, req.Plan)
 		if err == nil {
 			err = op.Err()
 		}
@@ -165,16 +165,17 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 }
 
 type obJob struct {
-	part   string
-	conn   *sql.Conn
-	writer Session
-	limit  int
-	page   []Cursor
-	batch  Batch
-	n      int64
-	effect Effect
-	phase  string
-	err    error
+	structureStage string
+	part           string
+	conn           *sql.Conn
+	writer         Session
+	limit          int
+	page           []Cursor
+	batch          Batch
+	n              int64
+	effect         Effect
+	phase          string
+	err            error
 }
 
 // Reserve before starting a read. A partition occurs at most once in a wave.
@@ -423,19 +424,23 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}()
 	j.phase = "structure"
 	if err = pinPage(ctx, tx, r.req.Plan.Plan); err != nil {
+		j.structureStage = "ob_batch_pin"
 		return err
 	}
-	if _, err = obRecheck(ctx, tx, j.writer, r.req.Plan); err != nil {
+	if _, j.structureStage, err = obRecheck(ctx, tx, j.writer, r.req.Plan); err != nil {
 		return err
 	}
 	body, args, err := obDelete(r.req.Plan, j.part, j.page, r.req.Window)
 	if err != nil {
+		j.structureStage = "ob_batch_build"
 		return err
 	}
 	if err = r.control.checkTime(ctx); err != nil {
+		j.structureStage = "ob_batch_time"
 		return err
 	}
 	if blocked.Load() {
+		j.structureStage = "ob_batch_peer_stop"
 		return ErrBeforeStatement
 	}
 	j.phase, j.effect = "execute", Unknown
@@ -534,6 +539,7 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 		if failure == nil || j.effect == Unknown && out.Effect != Unknown {
 			out.Last, out.LastReceipt = &j.batch, receipt
 			out.Phase, out.Effect, out.Ack = j.phase, j.effect, ack
+			out.StructureStage = j.structureStage
 			failure = j.err
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)

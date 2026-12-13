@@ -95,7 +95,7 @@ func tidbCompare(p Plan, a, b [][]byte) (int, bool) {
 
 // For ISO dates walk physical handles, even when none of the scanned rows
 // qualify. Validate dates again under lock before admitting any DELETE.
-func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count bool) (string, []any, error) {
+func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count, withDate bool) (string, []any, error) {
 	base := p.Plan
 	high, err := tidbValues(base, p.HighKey)
 	if err != nil {
@@ -104,6 +104,9 @@ func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count bool) (string, []a
 	cols := tidbColumns(base, "")
 	key, marks := tidbTuple(base, cols), tidbBinds(base)
 	selectCols := "/*+ MAX_EXECUTION_TIME(3000) */ " + cols
+	if withDate {
+		selectCols += ", " + quoted(base.Time.Name)
+	}
 	if count {
 		selectCols = "1"
 	}
@@ -177,7 +180,15 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 	}
 	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 	defer cancel()
-	stmt, args, err := tidbSelect(p, after, int64(limit), false)
+	r.scanOnly = false
+	readLimit := limit
+	if r.scanRows > 0 {
+		readLimit = r.scanRows
+		if r.dense {
+			readLimit = min(limit, readLimit)
+		}
+	}
+	stmt, args, err := tidbSelect(p, after, int64(readLimit), false, r.scanRows > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -193,8 +204,13 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 	seen := map[string]bool{}
 	prev := after
 	for rows.Next() {
-		cur, err := tidbScan(rows, p.Plan)
-		if err != nil || len(page) >= limit {
+		var date sql.NullString
+		var extra []any
+		if r.scanRows > 0 {
+			extra = []any{&date}
+		}
+		cur, err := tidbScan(rows, p.Plan, extra...)
+		if err != nil || len(seen) >= readLimit {
 			return nil, ErrCandidate
 		}
 		token, err := planHash(cur.Key)
@@ -210,11 +226,31 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 		if cmp, ok := tidbCompare(p.Plan, cur.Key, p.HighKey); ok && cmp > 0 {
 			return nil, ErrCandidate
 		}
+		prev = &cur
+		if r.scanRows > 0 {
+			ok, err := tidbEligibleDate(date, p.Plan)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			// Advance only through the last admitted candidate. Any tail
+			// belongs to the next read, even when the row budget expires.
+			if len(page) == limit {
+				continue
+			}
+		}
 		page = append(page, cur)
-		prev = &page[len(page)-1]
 	}
 	if rows.Err() != nil || rows.Close() != nil || op.Err() != nil {
 		return nil, sessionError(op, ErrCandidate)
+	}
+	// Avoid repeatedly fetching a large overlapping tail on dense ranges.
+	r.dense = len(page) == limit
+	if r.scanRows > 0 && len(page) == 0 && len(seen) > 0 {
+		r.scanOnly = true
+		return []Cursor{*prev}, nil
 	}
 	return page, nil
 }
@@ -272,14 +308,11 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) ([]Cursor,
 		}
 		delete(expected, token)
 		if iso {
-			if !date.Valid {
-				continue
-			}
-			t, err := tidbParseISO(date.String)
+			ok, err := tidbEligibleDate(date, p)
 			if err != nil {
 				return nil, err
 			}
-			if !t.Before(p.Spec.CutoffUTC.UTC().Truncate(24 * time.Hour)) {
+			if !ok {
 				continue
 			}
 		}
@@ -316,4 +349,15 @@ func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Wi
 		return 0, ErrTiDBWrite
 	}
 	return affected, nil
+}
+
+func tidbEligibleDate(date sql.NullString, p Plan) (bool, error) {
+	if !date.Valid {
+		return false, nil
+	}
+	t, err := tidbParseISO(date.String)
+	if err != nil {
+		return false, err
+	}
+	return t.Before(p.Spec.CutoffUTC.UTC().Truncate(24 * time.Hour)), nil
 }
