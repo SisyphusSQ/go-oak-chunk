@@ -20,7 +20,7 @@ const (
 	obIdentitySQL = "SELECT VERSION(),effective_tenant_id(),CURRENT_USER(),DATABASE(),CONNECTION_ID(),@@session.foreign_key_checks,@@SESSION.sql_mode"
 	obLimitsSQL   = "SELECT @@time_zone,@@ob_query_timeout,@@ob_trx_timeout,@@ob_trx_idle_timeout,@@ob_trx_lock_timeout,@@autocommit"
 	obTableIDSQL  = "SELECT IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
-	obStopSQL     = "SELECT COUNT(CASE WHEN ID=? THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END) FROM oceanbase.GV$OB_PROCESSLIST WHERE ID IN (?,CONNECTION_ID())"
+	obStopSQL     = "SELECT COUNT(CASE WHEN ID=? OR (PROXY_SESSID=? AND PROXY_SESSID<>0) THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END),MIN(CASE WHEN ID=CONNECTION_ID() THEN PROXY_SESSID END) FROM oceanbase.GV$OB_PROCESSLIST WHERE ID IN (?,CONNECTION_ID()) OR (PROXY_SESSID=? AND PROXY_SESSID<>0)"
 )
 
 var obRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-OceanBase(_CE)?-v4\.[23]\.[0-9]+(\.[0-9]+)?$`)
@@ -110,7 +110,19 @@ func (OBEngine) Acquire(ctx context.Context, c *sql.Conn, t Target, worker strin
 	}
 	op, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return obInspect(op, c, t, worker)
+	w, err := obInspect(op, c, t, worker)
+	if err != nil {
+		return Session{}, err
+	}
+	route, err := ReadOBRoute(op, c)
+	if err != nil {
+		return Session{}, err
+	}
+	if route.Backend != w.ConnectionID {
+		return Session{}, ErrIdentity
+	}
+	w.OBRoute, w.obConn = route, c
+	return w, nil
 }
 
 // VerifyStopped checks all prior writer sessions against the tenant-wide view
@@ -125,12 +137,16 @@ func (OBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (Pr
 	op, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	ids := map[uint64]bool{}
+	proxies := map[uint64]bool{}
+	workers := map[string]bool{}
 	t := prior.Writers[0].Target
 	for _, w := range prior.Writers {
-		if w.Target != t || t.TableID == "" || t.AccountDigest == "" || w.LockName != "" || w.Worker == "" || w.ConnectionID == 0 || ids[w.ConnectionID] {
+		if workers[w.Worker] || w.obConn == c || w.OBRoute.Proxy != 0 && proxies[w.OBRoute.Proxy] || w.OBRoute.Backend != w.ConnectionID || w.Target != t || t.TableID == "" || t.AccountDigest == "" || w.LockName != "" || w.Worker == "" || w.ConnectionID == 0 || ids[w.ConnectionID] {
 			return proof, ErrStopProof
 		}
 		ids[w.ConnectionID] = true
+		proxies[w.OBRoute.Proxy] = true
+		workers[w.Worker] = true
 	}
 	before, err := obInspect(op, c, t, "observer")
 	if err != nil || ids[before.ConnectionID] {
@@ -138,12 +154,15 @@ func (OBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (Pr
 	}
 	state := "stopped"
 	for _, w := range prior.Writers {
+		var observerProxy uint64
 		var seen, self, warnings int
 		e := Evidence{Session: w, State: "inconclusive", Basis: "visibility"}
-		if c.QueryRowContext(op, obStopSQL, w.ConnectionID, w.ConnectionID).Scan(&seen, &self) == nil && self == 1 && seen >= 0 && c.QueryRowContext(op, "SHOW COUNT(*) WARNINGS").Scan(&warnings) == nil && warnings == 0 {
-			if seen == 0 {
+		if c.QueryRowContext(op, obStopSQL, w.ConnectionID, w.OBRoute.Proxy, w.ConnectionID, w.OBRoute.Proxy).Scan(&seen, &self, &observerProxy) == nil && observerProxy == 0 && self == 1 && seen >= 0 && c.QueryRowContext(op, "SHOW COUNT(*) WARNINGS").Scan(&warnings) == nil && warnings == 0 {
+			// A disconnected proxy may reconnect or retain unobservable backends.
+			// Without an external client fence, absence alone is insufficient.
+			if seen == 0 && w.OBRoute.Proxy == 0 {
 				e.State, e.Basis = "stopped", "tenant_session_absent"
-			} else if seen == 1 {
+			} else if seen > 0 {
 				e.State, e.Basis = "active", "tenant_session_present"
 			}
 		}

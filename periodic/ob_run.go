@@ -56,7 +56,7 @@ func obMatch(a, b OBPlan) bool {
 	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
 }
 
-func obRecheck(ctx context.Context, q mysqlQuery, w Session, p OBPlan) (OBPlan, string, error) {
+func obRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan, string, error) {
 	got, err := obInspect(ctx, q, w.Target, w.Worker)
 	if err != nil {
 		var detail *obIdentityFailure
@@ -65,9 +65,14 @@ func obRecheck(ctx context.Context, q mysqlQuery, w Session, p OBPlan) (OBPlan, 
 		}
 		return OBPlan{}, "ob_batch_identity", err
 	}
-	if got != w {
+	route, routeErr := ReadOBRoute(ctx, q)
+	if errors.Is(routeErr, ErrRollback) {
+		return OBPlan{}, "ob_writer_mismatch", routeErr
+	}
+	if routeErr != nil || route.Backend != got.ConnectionID || !w.OBRoute.Matches(route) || got.Target != w.Target || got.Worker != w.Worker {
 		return OBPlan{}, "ob_writer_mismatch", sessionError(ctx, ErrIdentity)
 	}
+	w.ConnectionID, w.OBRoute = got.ConnectionID, route
 	fresh, err := obCatalog(ctx, q, p.Spec)
 	if err != nil {
 		return OBPlan{}, "ob_batch_catalog", sessionError(ctx, err)
@@ -120,15 +125,20 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 	}
 	ids := map[uint64]bool{}
 	workers := map[string]bool{}
+	proxies := map[uint64]bool{}
 	seen := map[*sql.Conn]bool{}
 	for i, c := range conns {
 		w := req.Writers[i]
+		if w.obConn != c || w.ConnectionID != w.OBRoute.Backend || (w.OBRoute.Proxy != 0 && proxies[w.OBRoute.Proxy]) {
+			return nil, ErrIdentity
+		}
+		proxies[w.OBRoute.Proxy] = true
 		if c == nil || seen[c] || w.Target != req.Plan.Spec.Target || w.LockName != "" || w.ConnectionID == 0 || ids[w.ConnectionID] || strings.TrimSpace(w.Worker) == "" || workers[w.Worker] {
 			return nil, ErrIdentity
 		}
 		seen[c], ids[w.ConnectionID], workers[w.Worker] = true, true, true
 		op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
-		p, _, err := obRecheck(op, c, w, req.Plan)
+		p, _, err := obRecheck(op, c, &w, req.Plan)
 		if err == nil {
 			err = op.Err()
 		}
@@ -172,6 +182,9 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 }
 
 type obJob struct {
+	waveIDs        map[uint64]bool
+	tx             *sql.Tx
+	guardEntered   bool
 	peerStopped    bool
 	structureStage string
 	part           string
@@ -331,8 +344,10 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) error {
 	var blocked atomic.Bool
 	var wg sync.WaitGroup
+	waveIDs := map[uint64]bool{}
 	for i := range jobs {
 		j := &jobs[i]
+		j.waveIDs = waveIDs
 		if blocked.Load() {
 			break
 		}
@@ -354,6 +369,9 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 		j.err = r.obAdmit(op, j, &blocked)
 		if j.err != nil {
+			if j.tx != nil && j.tx.Rollback() != nil {
+				j.err = errors.Join(j.err, ErrRollback)
+			}
 			cancel()
 			blocked.Store(true)
 			break
@@ -399,6 +417,36 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		j.peerStopped = true
 		return ErrBeforeStatement
 	}
+	j.phase = "begin"
+	tx, err := j.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return sessionError(ctx, ErrWrite)
+	}
+	j.tx = tx
+	j.phase = "structure"
+	if err = pinPage(ctx, tx, r.req.Plan.Plan); err != nil {
+		j.structureStage = "ob_batch_pin"
+		return err
+	}
+	if _, j.structureStage, err = obRecheck(ctx, tx, &j.writer, r.req.Plan); err != nil {
+		return err
+	}
+	// Only the serial admission loop accesses waveIDs. Never authorize two
+	// slots claiming the same pinned backend, even if their proxy IDs differ.
+	if j.waveIDs != nil {
+		if j.waveIDs[j.writer.ConnectionID] {
+			j.structureStage = "ob_writer_mismatch"
+			return ErrIdentity
+		}
+		j.waveIDs[j.writer.ConnectionID] = true
+	}
+	j.batch.Writer = j.writer
+	if blocked.Load() {
+		j.peerStopped = true
+		j.structureStage = "ob_batch_peer_stop"
+		return ErrBeforeStatement
+	}
+	j.guardEntered = true
 	// Until callback entry there cannot be a reservation for this job.
 	j.phase = "guard"
 	permit, err := r.hooks.BeforeStatement(ctx, copyBatch(j.batch))
@@ -412,18 +460,8 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
-	j.phase = "begin"
-	if blocked.Load() {
-		j.peerStopped = true
-		return ErrBeforeStatement
-	}
-	if err = r.control.checkTime(ctx); err != nil {
-		return err
-	}
-	tx, err := j.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return sessionError(ctx, ErrWrite)
-	}
+	tx := j.tx
+	j.phase = "structure"
 	defer func() {
 		if j.effect == NoWrite {
 			if rb := tx.Rollback(); rb != nil {
@@ -433,14 +471,6 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 			_ = tx.Rollback()
 		}
 	}()
-	j.phase = "structure"
-	if err = pinPage(ctx, tx, r.req.Plan.Plan); err != nil {
-		j.structureStage = "ob_batch_pin"
-		return err
-	}
-	if _, j.structureStage, err = obRecheck(ctx, tx, j.writer, r.req.Plan); err != nil {
-		return err
-	}
 	body, args, err := obDelete(r.req.Plan, j.part, j.page, r.req.Window)
 	if err != nil {
 		j.structureStage = "ob_batch_build"
@@ -453,6 +483,20 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if blocked.Load() {
 		j.peerStopped = true
 		j.structureStage = "ob_batch_peer_stop"
+		return ErrBeforeStatement
+	}
+	// Revalidate after the potentially slow durable registration.
+	route, routeErr := ReadOBRoute(ctx, tx)
+	if routeErr != nil || route != j.batch.Writer.OBRoute {
+		j.phase = "structure"
+		j.structureStage = "ob_writer_mismatch"
+		return ErrIdentity
+	}
+	if err = r.control.checkTime(ctx); err != nil {
+		return err
+	}
+	if blocked.Load() {
+		j.peerStopped = true
 		return ErrBeforeStatement
 	}
 	j.phase, j.effect = "execute", Unknown
@@ -543,9 +587,9 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 				if out.Dispositions == nil {
 					out.Dispositions = make(map[int]OBDisposition)
 				}
-				out.Dispositions[j.batch.Number] = OBDisposition{Effect: j.effect, Ack: ack, Phase: j.phase}
+				out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: !j.guardEntered, Effect: j.effect, Ack: ack, Phase: j.phase}
 			}
-			if j.effect == Unknown || ack == Unconfirmed {
+			if j.effect == Unknown || ack == Unconfirmed || errors.Is(j.err, ErrRollback) {
 				out.Frozen = true
 			}
 		}

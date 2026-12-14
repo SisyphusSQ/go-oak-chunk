@@ -69,9 +69,10 @@ type OBResult struct {
 }
 
 type OBDisposition struct {
-	Effect Effect
-	Ack    Ack
-	Phase  string
+	BeforeGuard bool
+	Effect      Effect
+	Ack         Ack
+	Phase       string
 }
 
 type obDeferredKey struct{}
