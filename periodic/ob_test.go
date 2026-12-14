@@ -17,6 +17,7 @@ import (
 )
 
 type obFixture struct {
+	proxy                         bool
 	onPin                         func()
 	t                             *testing.T
 	engine                        OBEngine
@@ -31,12 +32,13 @@ type obFixture struct {
 }
 
 func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
-	var inTx bool
+	var inTx, pinned bool
+	var probes int
 	s := &mysqlScript{}
-	s.begin = func() error { inTx = true; return nil }
+	s.begin = func() error { inTx = true; pinned = false; return nil }
 	s.rollback = func() error {
 		inTx = false
-		if f.fault == "rollback" {
+		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback") {
 			return errors.New("rollback failed")
 		}
 		return nil
@@ -85,7 +87,38 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		switch {
 		case strings.HasPrefix(q, "SHOW VARIABLES"):
 			return row("ob_compatibility_mode", "MYSQL")
+		case q == obRouteSQL:
+			if f.fault == "outside" && !inTx {
+				return nil, errors.New("unpinned warning probe")
+			}
+			backend := id
+			if pinned {
+				probes++
+				switch f.fault {
+				case "collision":
+					return row(backend, 2, id+100)
+				case "missing":
+					return row(backend, 1, nil)
+				case "proxy_drift":
+					return row(backend, 1, id+200)
+				case "late_drift":
+					if probes > 1 {
+						return row(backend+10, 1, id+100)
+					}
+				}
+			}
+			if pinned && f.fault == "switch" {
+				backend += 10
+			}
+			proxy := int64(0)
+			if id < 99 && f.proxy {
+				proxy = id + 100
+			}
+			return row(backend, 1, proxy)
 		case q == obIdentitySQL:
+			if pinned && f.fault == "switch" {
+				return row("5.7.25-OceanBase_CE-v4.3.5.6", int64(1002), "test@%", "app", id+10, int64(1), "")
+			}
 			tenant := int64(1002)
 			if f.fault == "tenant" {
 				tenant++
@@ -159,6 +192,10 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(1)
 		case strings.HasSuffix(q, "LIMIT 0 FOR UPDATE"):
+			pinned = true
+			if f.fault == "pin_rollback" {
+				return nil, ErrIdentity
+			}
 			if f.onPin != nil {
 				f.onPin()
 			}
@@ -192,14 +229,29 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row("2026-01-01 00:00:00.123456", key)
 		case q == obStopSQL:
+			switch f.fault {
+			case "observer_null":
+				return row(0, 1, nil)
+			case "observer_duplicate":
+				return row(0, 2, 0)
+			}
+			if f.fault == "observer_reused" {
+				return row(0, 1, 101)
+			}
+			if f.fault == "residual" && args[1].Value == uint64(101) && args[3].Value == uint64(101) {
+				return row(2, 1, 0)
+			}
 			if f.fault == "invisible" {
-				return row(0, 0)
+				return row(0, 0, 0)
 			}
 			if f.fault == "active" && args[0].Value == uint64(2) {
-				return row(1, 1)
+				return row(1, 1, 0)
 			}
-			return row(0, 1)
+			return row(0, 1, 0)
 		case q == "SHOW COUNT(*) WARNINGS":
+			if f.fault == "observer_warning" || pinned && (f.fault == "warning" || f.fault == "late_warning" && probes > 1) {
+				return row(1)
+			}
 			return row(0)
 		}
 		f.t.Errorf("unexpected query %s", q)
@@ -384,7 +436,8 @@ func TestOBProofAndStop(t *testing.T) {
 	prior := Prior{Binding: f.req.Binding, Writers: f.req.Writers}
 	ctx := context.Background()
 	observer := f.obConn(100, true)
-	for _, tc := range []struct{ fault, state string }{{"", "stopped"}, {"active", "active"}, {"invisible", "inconclusive"}} {
+	for _, tc := range []struct{ fault, state string }{{"", "stopped"}, {"active", "active"}, {"invisible", "inconclusive"},
+		{"observer_null", "inconclusive"}, {"observer_duplicate", "inconclusive"}, {"observer_warning", "inconclusive"}} {
 		f.fault = tc.fault
 		p, err := f.engine.VerifyStopped(ctx, observer, prior)
 		if p.State != tc.state || len(p.Evidence) != 2 || (err != nil) != (tc.state == "inconclusive") {
@@ -506,7 +559,11 @@ func TestOBStructurePeerStop(t *testing.T) {
 	var blocked atomic.Bool
 	f.onPin = func() { blocked.Store(true) }
 	jobs[0].effect = NoWrite // Set by obDispatch before opening the transaction.
-	err = r.obWrite(ctx, &jobs[0], &blocked)
+	jobs[0].batch.Number = 1
+	err = r.obAdmit(ctx, &jobs[0], &blocked)
+	if jobs[0].tx != nil {
+		_ = jobs[0].tx.Rollback()
+	}
 	if !errors.Is(err, ErrBeforeStatement) || jobs[0].structureStage != "ob_batch_peer_stop" || jobs[0].phase != "structure" || f.writes.Load() != 0 {
 		t.Fatal(err, jobs[0].structureStage)
 	}
@@ -601,5 +658,117 @@ func TestOBIdentityDiagnostics(t *testing.T) {
 		if !errors.Is(err, ErrIdentity) || strings.Contains(err.Error(), "private") || out.StructureStage != tc.stage || out.StructureErrorNumber != tc.code || out.StructureBatch != 1 || out.Frozen || f.writes.Load() != 0 {
 			t.Fatal(tc, err, out)
 		}
+	}
+}
+
+func obProxyTest(t *testing.T) *obFixture {
+	f := obTest(t, true)
+	f.proxy = true
+	for i, c := range f.conns {
+		w, e := f.engine.Acquire(context.Background(), c, f.req.Plan.Spec.Target, fmt.Sprint(i+1))
+		if e != nil {
+			t.Fatal(e)
+		}
+		f.req.Writers[i] = w
+	}
+	return f
+}
+func TestOBRouteSwitch(t *testing.T) {
+	f := obProxyTest(t)
+	guard := f.hooks.BeforeStatement
+	f.hooks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) {
+		if b.Writer.ConnectionID < 11 || b.Writer.OBRoute.Backend != b.Writer.ConnectionID {
+			t.Error("unpinned registration")
+		}
+		return guard(ctx, b)
+	}
+	f.fault = "switch"
+	run, err := f.engine.NewRun(context.Background(), f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := run.Run(context.Background())
+	if err != nil || f.writes.Load() == 0 {
+		t.Fatal(out.StructureStage, err)
+	}
+}
+func TestOBLegacyAbsence(t *testing.T) {
+	f := obTest(t, true)
+	for i := range f.req.Writers {
+		f.req.Writers[i].OBRoute = OBRoute{}
+	}
+	p, err := f.engine.VerifyStopped(context.Background(), f.obConn(100, true), Prior{Binding: f.req.Binding, Writers: f.req.Writers})
+	if err == nil || p.State == "stopped" {
+		t.Fatal(p.State)
+	}
+}
+
+func TestOBRouteFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, fault := range []string{"missing", "collision", "proxy_drift", "late_drift", "warning", "late_warning"} {
+		t.Run(fault, func(t *testing.T) {
+			f := obProxyTest(t)
+			f.fault = fault
+			guarded := false
+			guard := f.hooks.BeforeStatement
+			f.hooks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) { guarded = true; return guard(ctx, b) }
+			runner, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := runner.Run(ctx)
+			if !errors.Is(err, ErrIdentity) || f.writes.Load() != 0 || guarded != (fault == "late_drift" || fault == "late_warning") || out.Dispositions[1].BeforeGuard == guarded {
+				t.Fatal(fault, err, guarded, out.Dispositions)
+			}
+		})
+	}
+	f := obProxyTest(t)
+	f.conns[0] = f.obConn(1, true)
+	if _, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks); !errors.Is(err, ErrIdentity) {
+		t.Fatal("replacement connection accepted")
+	}
+	f = obProxyTest(t)
+	f.req.Writers[1].OBRoute.Proxy = f.req.Writers[0].OBRoute.Proxy
+	if _, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks); !errors.Is(err, ErrIdentity) {
+		t.Fatal("duplicate proxy accepted")
+	}
+}
+func TestOBProxyStopRequiresFence(t *testing.T) {
+	f := obProxyTest(t)
+	prior := Prior{Binding: f.req.Binding, Writers: f.req.Writers}
+	observer := f.obConn(100, true)
+	for _, fault := range []string{"residual", "invisible", "absent"} {
+		f.fault = fault
+		p, err := f.engine.VerifyStopped(context.Background(), observer, prior)
+		if fault == "residual" {
+			if err != nil || p.State != "active" {
+				t.Fatal(p.State, err)
+			}
+		} else if !errors.Is(err, ErrStopProof) || p.State != "inconclusive" {
+			t.Fatal(fault, p.State, err)
+		}
+	}
+}
+
+func TestOBStopObserverAndRoutePin(t *testing.T) {
+	f := obTest(t, true)
+	ctx := context.Background()
+	f.fault = "observer_reused"
+	p, err := f.engine.VerifyStopped(ctx, f.obConn(100, true), Prior{Binding: f.req.Binding, Writers: f.req.Writers})
+	if !errors.Is(err, ErrStopProof) || p.State != "inconclusive" {
+		t.Errorf("proxy observer proved %s", p.State)
+	}
+	f.fault = "outside"
+	if _, err := ReadOBRoute(ctx, f.conns[0]); err != nil {
+		t.Error("route warning probe unpinned")
+	}
+	f.fault = "pin_rollback"
+	run, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := run.Run(ctx)
+	if !errors.Is(err, ErrRollback) || !out.Frozen || f.writes.Load() != 0 {
+		t.Errorf("rollback failure frozen=%t err=%v", out.Frozen, err)
 	}
 }

@@ -20,6 +20,8 @@ const (
 
 type Target struct{ Resource, ServerUUID, Schema, Table, TableID, AccountDigest string }
 type Session struct {
+	OBRoute          OBRoute
+	obConn           *sql.Conn
 	Target           Target
 	ConnectionID     uint64
 	LockName, Worker string
