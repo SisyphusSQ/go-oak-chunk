@@ -170,18 +170,18 @@ func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit in
 		return nil, ErrCandidate
 	}
 	pk, ts := quoted(p.PK[0].Name), quoted(p.Spec.TimeColumn)
-	clause, filters, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	clause, filters, err := p.boundFilters()
 	if err != nil {
 		return nil, err
 	}
 	query := "SELECT " + pk + ", " + ts + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + ts + " < ?" + clause
-	args := append([]any{pageTime(p.Spec.CutoffUTC)}, filters...)
+	args := append([]any{p.wall(p.Spec.CutoffUTC)}, filters...)
 	if after != nil {
 		if err := validateCursor(p, *after); err != nil {
 			return nil, err
 		}
 		key, _ := pageKey(p.PK[0], after.Key[0])
-		t := pageTime(after.TimeUTC)
+		t := p.wall(after.TimeUTC)
 		query += " AND (" + ts + " > ? OR (" + ts + " = ? AND " + pk + " > ?))"
 		args = append(args, t, t, key)
 	}
@@ -205,7 +205,7 @@ func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit in
 		if len(page) == limit || rows.Scan(&key, &stamp) != nil || seen[string(key)] {
 			return nil, ErrCandidate
 		}
-		t, err := pageTimestamp(stamp)
+		t, err := p.readClock(stamp)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +287,7 @@ func pageWindowBound(t time.Time) string {
 }
 
 func deletePage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window) (int64, error) {
-	clause, filters, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	clause, filters, err := p.boundFilters()
 	if err != nil {
 		return 0, err
 	}
@@ -296,7 +296,7 @@ func deletePage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window
 		return 0, err
 	}
 	query := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Spec.TimeColumn) + " < ?" + clause + " AND " + in
-	args := append([]any{pageTime(p.Spec.CutoffUTC)}, filters...)
+	args := append([]any{p.wall(p.Spec.CutoffUTC)}, filters...)
 	args = append(args, keys...)
 	if !w.Unlimited {
 		if w.Start.IsZero() || !w.Start.Before(w.End) {

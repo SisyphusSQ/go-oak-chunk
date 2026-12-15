@@ -34,7 +34,7 @@ func inspectIdentity(ctx context.Context, q mysqlQuery, target Target) (Session,
 		return Session{}, sessionError(ctx, ErrIdentity)
 	}
 	at := strings.LastIndexByte(account, '@')
-	if uuid != target.ServerUUID || at <= 0 || at == len(account)-1 || schema != target.Schema || id == 0 || zone != "+00:00" || autocommit != 1 {
+	if uuid != target.ServerUUID || at <= 0 || at == len(account)-1 || schema != target.Schema || id == 0 || !target.acceptsZone(zone) || autocommit != 1 {
 		return Session{}, ErrIdentity
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(account)))

@@ -6,7 +6,7 @@ Use `periodic.TiDBEngine{}` with strategy `periodic.TiDBTuple` on a dedicated ca
 
 The controller pins the cluster route, authenticated account and schema. `Target.Resource` must identify the approved cluster. Set `Target.ServerUUID` to `periodic.TiDBClusterIdentity`. This constant identifies the dialect only. The SDK checks the TiDB capability, version, physical table ID, current account digest, schema, connection ID and session settings. It cannot authenticate an external route or renew a controller lease.
 
-Provide an idle connection with UTC (+00:00), autocommit enabled, a 100 MiB query memory quota and OOM cancellation. The account must have visibility of the required catalog and inbound relationships. The SDK rejects unknown metadata. It never sets session variables, takes an advisory lock, reconnects or closes the borrowed connection. The controller must hold a platform lease covering the target and fence the old epoch before transferring ownership.
+Provide an idle connection with the approved session time zone, autocommit enabled, a 100 MiB query memory quota and OOM cancellation. Empty `Target.TimeRule` requires UTC (+00:00). Beijing rules require +08:00. The account must have visibility of the required catalog and inbound relationships. The SDK rejects unknown metadata. It never sets session variables, takes an advisory lock, reconnects or closes the borrowed connection. The controller must hold a platform lease covering the target and fence the old epoch before transferring ownership.
 
 ## Example
 
@@ -58,8 +58,46 @@ func Prepare(ctx context.Context, writer *sql.Conn, req periodic.TiDBRequest,
 
 Clustered handles use the full ordered primary key. Nonclustered tables use the hidden `_tidb_rowid`. User-defined columns shadowing this handle are rejected. Tuple bounds and ordering use the server's indexed collation. The cursor stores ordered key bytes, batch number and confirmed watermark. Its timestamp stays zero. Each page requires an ordered TiDB scan with a limit. The controller should still bound duration because a selective filter can scan many rows.
 
-DATETIME and TIMESTAMP use an exclusive whole-second UTC cutoff. DATE and binary-collated CHAR or VARCHAR ISO dates use the start of the UTC cutoff day. The ISO path samples up to eight physical rows, then pages handles without a timestamp filter. It checks non-null dates under lock, accepting calendar dates and optional hour/minute, seconds and up to six fractional digits with a space or T separator. Invalid values stop execution. The preflight count is a predicate sample, not full format verification. A page with no eligible rows still receives a zero-row checkpoint. Leave `RequireFullBatch` false to allow such progress. The final DELETE rechecks cutoff, structured filters, locked keys and window.
+DATETIME and TIMESTAMP use an exclusive whole-second cutoff. TIMESTAMP follows the session time zone. For DATETIME, `Beijing` selects Beijing wall time and `BeijingUTCDatetime` selects UTC wall time. `BeijingCalendar` refuses an ambiguous DATETIME. DATE and binary-collated CHAR or VARCHAR ISO dates use the start of the cutoff day in the approved calendar. The stored cutoff instant remains UTC.
+
+By default the ISO path samples up to eight physical rows, then pages handles without a timestamp filter. It checks non-null dates under lock, accepting calendar dates and optional hour/minute, seconds and up to six fractional digits with a space or T separator. Encountering an invalid value stops execution. Leave `RequireFullBatch` false to allow zero-row progress. The final DELETE rechecks cutoff, structured filters, locked keys and window.
+
+## Paced ISO scans
+
+For a single integer clustered primary key and an ISO date column, opt in at preview time. This example uses the budgets tested on a disposable TiDB 8.5.2 instance. Choose limits appropriate for the approved target and load.
+
+```go
+spec.TiDBScan = &periodic.TiDBScan{
+    GroupIndex: "auto", AllowPrimary: true,
+    MaxGroups: 16, ProbeTimeout: 5 * time.Second,
+    PageRows: 5000, RowsPerSec: 10000, RequestsPerSec: 50,
+}
+plan, err := (periodic.TiDBEngine{}).Plan(ctx, read, spec,
+    periodic.CountRequest{Cap: 1, Timeout: 10 * time.Second})
+```
+
+- Use an empty `GroupIndex` for primary scanning, including tasks that must inspect every non-null ISO value. A grouped scan can miss invalid values outside its index ranges. Sampling cannot establish full-column validity.
+- `"auto"` discovers a visible nonunique ascending BTREE on four complete VARCHAR columns ordered by group, date and two suffixes. The supported collations are `utf8mb4_bin`, `utf8_bin` and `ascii_bin`. The pinned session must also demonstrate PAD SPACE equality and binary ordering for each distinct collation. This check covers trailing ASCII spaces, case and tabs. The SDK repeats it with structural checks, preserves the original parameter and checkpoint bytes and trims trailing ASCII spaces only for local comparison and EXPLAIN matching. A failed comparison or NULL result makes the index ineligible before binding and stops a bound run. The implicit final sort key is the clustered handle. A specific index name restricts selection to that index. Grouped admission requires no additional filters.
+- Preview fixes `HighKey` once, jumps between groups with ordered single-row seeks and stops at the first group beyond `MaxGroups`. NULL forms a separate group before non-null values, including the empty string. Each group page uses the same ordered index range for counting and execution. The first and subsequent pages require a limited EXPLAIN plan with an ordered range on the selected index. Continuations must start at the full prior key, even when many rows share a date. Additional sorts, TopN, full scans and incomplete cursor bounds fail admission.
+- Only `AllowPrimary` permits pre-bind fallback for `index_ineligible`, `group_limit` or `index_plan`. Inspect `plan.Fallback` and `plan.Index`. Session, permission, query and timeout failures stop preview. A primary preview evaluates a bounded physical prefix, including filter flags when present. `PlanWithISOPrefix` may further reduce this prefix. A capped count is a lower bound. `at_least=0` still scans. Only an empty table or an exact grouped zero from this run can finish immediately.
+- Group discovery and page counts are separate reads. `exact=0` means all discovered ranges returned no eligible rows within this run's ceiling. The statements have no common snapshot. A concurrent insert, group move or date backfill can fall behind an earlier read, even below `HighKey`. Execution rechecks identity and structure and skips the candidate scan for this result. Start a new preview from the beginning on the next scheduled run to cover these changes. Never reuse a zero count across runs.
+- Persist the entire plan. Its digest binds the chosen strategy, schema, physical index, high key, cutoff, scan settings and count result. Keep `ScanStats` for observation only. A nil `Spec.TiDBScan` preserves legacy digests and the request-level `ISOScanRows` behavior. When opted in, `PageRows` controls the primary read page and caps grouped pages. The deletion batch and remaining row budget independently bound admitted candidates.
+- Grouped checkpoints store six non-empty byte slices. The phase and ordinal (`row/N` or `end/N`) precede group, date, two suffixes and the decimal handle. A zero tag means NULL, a one tag precedes non-null bytes, and the end marker uses zero for absent fields and handle. Store these bytes unchanged. A group ends only after an empty page and a durable zero-row receipt. Reaching the maximum handle in a grouped page can still leave smaller handles at later dates or suffixes. Each candidate batch locks primary keys and rechecks the group and date. Index or access-plan drift during a run stops execution. A new run checks backfills behind the last checkpoint and above the previous high key.
+- Scan pacing counts sample, high-key, seek, count and candidate requests, including EXPLAIN and empty pages. It runs outside transactions and respects cancellation and the enclosing deadline. A slow request increases spacing up to eightfold. Fast data reads reduce the penalty gradually. A timeout stops the operation. The first page can be read immediately. The independent deletion throttle still applies. `plan.ScanStats` and the optional synchronous `TiDBHooks.OnScan` report cumulative scan statistics for preview and execution respectively. Rows are logical results returned to the SDK. Storage keys examined, schema and identity checks, locks, callbacks and writes are outside these scan counters.
+
+### Sizing the preview deadline
+
+For 16 distinct non-null groups in a nullable column with no eligible rows, the fixture uses 36 requests for discovery (a NULL miss, 16 hits and a final miss, each with EXPLAIN), 32 for group pages and two for sampling and the high key. At 50 requests per second, the limiter model gives the following elapsed times. Request latency includes preparation and all network round trips for a logical request.
+
+| Per request | Group discovery | All 70 scan requests |
+| --- | --- | --- |
+| 1 ms | 0.72 s | 1.381 s |
+| 60 ms | 2.16 s | 4.2 s |
+| 100 ms | 3.6 s | 7 s |
+| 140 ms | 5.04 s | 9.8 s |
+
+The last row exceeds the five-second probe deadline. It shows the modeled cost without cancellation. A real timeout stops preview. The example allows ten seconds for the complete preview, including session, catalog and collation checks. The five-second discovery budget shares that deadline. Each paced preview request has a separate limit of at most three seconds. Earlier caller deadlines and connection timeouts still apply. Measure actual request latency before choosing limits.
 
 ## Offline regression
 
-Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
+Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.

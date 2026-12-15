@@ -18,7 +18,10 @@ const (
 	OBPartition  Strategy = "ob.partition.v1"  // reserved
 )
 
-type Target struct{ Resource, ServerUUID, Schema, Table, TableID, AccountDigest string }
+type Target struct {
+	Resource, ServerUUID, Schema, Table, TableID, AccountDigest string
+	TimeRule                                                    string `json:",omitempty"`
+}
 type Session struct {
 	OBRoute          OBRoute
 	obConn           *sql.Conn
@@ -39,6 +42,7 @@ type Spec struct {
 	TimeColumn       string
 	CutoffUTC        time.Time
 	Filters          []Filter
+	TiDBScan         *TiDBScan `json:",omitempty"`
 }
 type CountRequest struct {
 	Cap     int64

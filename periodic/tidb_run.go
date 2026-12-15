@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 var _ TiDBAPI = TiDBEngine{}
 
 type tidbRun struct {
+	limiter      *tidbLimiter
 	scanRows     int
 	scanOnly     bool
 	dense        bool
@@ -78,7 +80,27 @@ func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan
 	if err != nil {
 		return TiDBPlan{}, err
 	}
-	if p.Shape != expected.Shape {
+	fresh := TiDBPlan{Plan: p, Fallback: expected.Fallback}
+	if len(expected.GroupColumns) > 0 {
+		cfg := p.Spec.TiDBScan
+		if cfg == nil || cfg.GroupIndex == "" || cfg.GroupIndex != "auto" && cfg.GroupIndex != expected.Index || expected.Fallback != "" {
+			return TiDBPlan{}, ErrPlan
+		}
+		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index)
+		if err != nil {
+			return TiDBPlan{}, err
+		}
+		if !ok || !slices.Equal(fresh.GroupColumns, expected.GroupColumns) {
+			return TiDBPlan{}, ErrStructure
+		}
+	} else if cfg := p.Spec.TiDBScan; cfg != nil {
+		if !singleISOHandle(p) || cfg.GroupIndex != "" && (!cfg.AllowPrimary || expected.Fallback == "") {
+			return TiDBPlan{}, ErrPlan
+		}
+	} else if expected.Fallback != "" {
+		return TiDBPlan{}, ErrPlan
+	}
+	if fresh.Shape != expected.Shape {
 		return TiDBPlan{}, ErrStructure
 	}
 	high := copyCursor(Cursor{Key: expected.HighKey}).Key
@@ -87,12 +109,12 @@ func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan
 			return TiDBPlan{}, ErrPlan
 		}
 	}
-	p.Digest, err = planHash(p.Version, p.Spec, p.Shape, high)
-	if err != nil || !matchesPlan(p, expected.Plan) {
+	fresh.HighKey, fresh.Count = high, expected.Count
+	fresh.Digest, err = fresh.digest()
+	if err != nil || !matchesPlan(fresh.Plan, expected.Plan) {
 		return TiDBPlan{}, ErrPlan
 	}
-	p.Count = expected.Count
-	return TiDBPlan{Plan: p, HighKey: high}, nil
+	return fresh, nil
 }
 
 func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
@@ -113,10 +135,13 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	}
 	if req.Resume != nil {
 		checkpoint := copyCursor(*req.Resume)
-		if _, err := tidbValues(p.Plan, checkpoint.Key); err != nil {
+		if len(p.GroupColumns) > 0 {
+			if _, err := p.decodePosition(checkpoint); err != nil || p.Count.State == "exact" && p.Count.Rows == 0 {
+				return nil, ErrCursor
+			}
+		} else if _, err := tidbValues(p.Plan, checkpoint.Key); err != nil {
 			return nil, err
-		}
-		if cmp, ok := tidbCompare(p.Plan, checkpoint.Key, p.HighKey); ok && cmp > 0 {
+		} else if cmp, ok := tidbCompare(p.Plan, checkpoint.Key, p.HighKey); ok && cmp > 0 {
 			return nil, ErrCursor
 		}
 		req.Resume = &checkpoint
@@ -139,11 +164,27 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	scanRows := 0
 	if singleISOHandle(p.Plan) {
 		scanRows = req.ISOScanRows
+		if cfg := p.Spec.TiDBScan; cfg != nil {
+			scanRows = cfg.PageRows
+		}
 	}
-	return &tidbRun{scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+	l := newTiDBLimiter(p.Spec.TiDBScan, req.Remaining.Statement, h.OnScan)
+	return &tidbRun{limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
 }
 
-func (r *tidbRun) Run(ctx context.Context) (Result, error) { return r.run(ctx, r.read, r.write) }
+func (r *tidbRun) Run(ctx context.Context) (Result, error) {
+	start := time.Now()
+	out, err := r.run(ctx, r.read, r.write)
+	// The shared loop uses one deadline for duration and window. Attribute
+	// a scan or pacing wait interrupted by the window to its actual fence.
+	w, d := r.req.Window, r.req.Remaining.Duration
+	if r.limiter != nil && out.Reason == oak.ControlledTimeout && (out.Phase == "select" || out.Phase == "") &&
+		!w.Unlimited && !time.Now().Before(w.End) && ctx.Err() == nil && (d == nil || !start.Add(*d).Before(w.End)) {
+		out.Reason = oak.ControlledGuardDenied
+		err = ErrWindow
+	}
+	return out, err
+}
 
 // A single transaction per batch. The controller must reconcile failed
 // registration and any uncertain result. No error authorizes local replay.
@@ -183,7 +224,11 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		}
 	}()
 	out.Phase = "lock"
-	eligible, err := tidbLock(op, tx, r.plan.Plan, page)
+	keys, scope, err := r.plan.lockScope(page)
+	if err != nil {
+		return err
+	}
+	eligible, err := tidbLock(op, tx, r.plan.Plan, keys, scope)
 	if err != nil {
 		return err
 	}
@@ -193,7 +238,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	var n int64
 	if len(eligible) > 0 {
 		out.Phase, out.Effect = "execute", Unknown
-		n, err = tidbDelete(op, tx, r.plan.Plan, eligible, r.req.Window)
+		n, err = tidbDelete(op, tx, r.plan.Plan, eligible, r.req.Window, scope)
 		if err != nil {
 			return err
 		}

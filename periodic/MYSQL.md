@@ -5,7 +5,7 @@
 ## 最短调用路径
 
 1. 调用方从授权配置取得可信实例 UUID、资源标识、库表和固定 UTC 整秒截止。Plan 借用只读连接。持久化 Plan，核对策略、上限和采样结果，审批后才将 Plan.Digest 绑定到本次 run。不能在执行时临时把收到的任意摘要当作批准值。
-2. 独占一条已选库、无活动事务、没有临时表遮蔽、autocommit=1、时区 +00:00 的写连接。调用 Acquire 并持久化返回的完整 Session（含物理 TableID、AccountDigest、ConnectionID 和 LockName）。已有同连接目标锁时不要递归加锁，可传已核实的同结构 Session，由 NewRun 再查锁。
+2. 独占一条已选库、无活动事务、没有临时表遮蔽、autocommit=1、时区符合[计划规则](README.md#执行时区)的写连接。调用 Acquire 并持久化返回的完整 Session（含物理 TableID、AccountDigest、ConnectionID 和 LockName）。已有同连接目标锁时不要递归加锁，可传已核实的同结构 Session，由 NewRun 再查锁。
 3. 按以下示例创建单次 Runner。准备和延迟检查都在目标事务外。BeforeStatement 在目标事务内锁定候选后调用一次，调用方在元库复核审批、租约、门禁样本时效、余额与证据，完成登记和授权。仅在事务明确成功时返回 `periodic.StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil`。不在目标事务内重采样。回调不能复用写连接。
 4. 调用 `result, err := runner.Run(ctx)`。即使 err 非空也检查 Effect、Ack、LastReceipt 和 DurableCursor。先记录异常、确认事务已经结束，再用独立的收尾上下文调用 Release。未知提交、锁操作不明或 ErrRollback 时隔离物理连接并对账，不能简单将连接放回池中。
 

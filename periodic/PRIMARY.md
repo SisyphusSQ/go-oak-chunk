@@ -5,7 +5,7 @@ Use `periodic.PrimaryEngine{}` only for an explicitly approved `periodic.MySQLPr
 ## Planning and execution
 
 1. Resolve the UTC cutoff once. Call `engine.Plan(ctx, read, spec, periodic.CountRequest{Cap: 10000, Timeout: 3*time.Second})`. The planner checks the authenticated account and physical table, metadata visibility, trigger and foreign key safety, PK and filter types. Counts stop at cap+1 and run in bounded key intervals under one total deadline. Never approve an unavailable count.
-2. Persist and approve the returned plan. Acquire the target lock on a dedicated UTC writer using `engine.Acquire(ctx, writer, plan.Spec.Target, lockName)`. Bind the returned session, plan digest, lease epoch, run, unit, window and remaining DELETE allowances exactly as for the time-index engine. Persist the writer identity before starting. A preflight count is an observation, not a reservation.
+2. Persist and approve the returned plan. Acquire the target lock on a dedicated writer in the [approved session time zone](README.md#执行时区) using `engine.Acquire(ctx, writer, plan.Spec.Target, lockName)`. Bind the returned session, plan digest, lease epoch, run, unit, window and remaining DELETE allowances exactly as for the time-index engine. Persist the writer identity before starting. A preflight count is an observation, not a reservation.
 3. Supply the run-scoped lag guard, preparation and write fence through `MySQLHooks`. The controller owns durable storage. Both `Save` and the combined receipt operation must be synchronous and compare the previous checkpoint and active lease. The controller must never use the writer connection inside a callback.
 
 ```go

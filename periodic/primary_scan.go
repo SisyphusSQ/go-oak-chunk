@@ -97,11 +97,11 @@ func primaryBounds(p Plan, e PrimaryEvent) ([]any, error) {
 }
 
 func primaryPredicate(p Plan) (string, []any, error) {
-	where, args, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	where, args, err := p.boundFilters()
 	if err != nil {
 		return "", nil, err
 	}
-	return quoted(p.Time.Name) + " < ?" + where, append([]any{pageTime(p.Spec.CutoffUTC)}, args...), nil
+	return quoted(p.Time.Name) + " < ?" + where, append([]any{p.wall(p.Spec.CutoffUTC)}, args...), nil
 }
 
 const primaryBetween = " WHERE `id` >= ? AND `id` <= ?"
@@ -188,7 +188,7 @@ func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, l
 		if ts == nil {
 			continue
 		}
-		stamp, err := pageTimestamp(ts)
+		stamp, err := p.readClock(ts)
 		if err != nil {
 			return nil, err
 		}

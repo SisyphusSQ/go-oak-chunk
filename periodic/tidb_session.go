@@ -62,7 +62,7 @@ func tidbIdentity(ctx context.Context, q mysqlQuery, t Target) (Session, string,
 	var auto, quota int
 	err := q.QueryRowContext(ctx, tidbIdentitySQL).Scan(&cluster, &account, &schema, &connection, &zone, &version, &auto, &quota)
 	user, host, ok := strings.Cut(account, "@")
-	if err != nil || !ok || user == "" || host == "" || strings.ContainsAny(account, "'\\") || strings.Contains(host, "@") || cluster != t.ServerUUID || schema != t.Schema || connection == 0 || zone != "+00:00" || !tidbRelease.MatchString(version) || auto != 1 || quota != 100<<20 {
+	if err != nil || !ok || user == "" || host == "" || strings.ContainsAny(account, "'\\") || strings.Contains(host, "@") || cluster != t.ServerUUID || schema != t.Schema || connection == 0 || !t.acceptsZone(zone) || !tidbRelease.MatchString(version) || auto != 1 || quota != 100<<20 {
 		return Session{}, "", sessionError(ctx, ErrIdentity)
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(account)))

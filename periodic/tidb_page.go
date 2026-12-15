@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"slices"
 	"strings"
-	"time"
 )
 
 func tidbColumns(p Plan, suffix string) string {
@@ -121,7 +120,7 @@ func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count, withDate bool) (s
 		args = append(args, k...)
 	}
 	if count || !tidbISO(base) {
-		where, filters, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+		where, filters, err := p.boundFilters()
 		if err != nil {
 			return "", nil, err
 		}
@@ -175,12 +174,26 @@ func tidbExplain(ctx context.Context, q mysqlQuery, stmt string, args []any) boo
 
 func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor, error) {
 	p := r.plan
+	if r.limiter != nil && after == nil && (p.HighKey == nil || len(p.GroupColumns) > 0 && p.Count.State == "exact" && p.Count.Rows == 0) {
+		// A controller can hold a prepared runner before calling Run.
+		// Revalidate identity and shape before relying on a preview alone.
+		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+		defer cancel()
+		_, err := tidbRecheck(op, r.conn, r.req.Writer, p)
+		return nil, err
+	}
 	if p.HighKey == nil || after != nil && slices.EqualFunc(after.Key, p.HighKey, bytes.Equal) {
 		return nil, nil
 	}
-	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
-	defer cancel()
 	r.scanOnly = false
+	if len(p.GroupColumns) > 0 {
+		return r.readGroup(ctx, after, limit)
+	}
+	if r.limiter == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.req.Remaining.Statement)
+		defer cancel()
+	}
 	readLimit := limit
 	if r.scanRows > 0 {
 		readLimit = r.scanRows
@@ -192,9 +205,26 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 	if err != nil {
 		return nil, err
 	}
-	if !tidbExplain(op, r.conn, stmt, args) {
-		return nil, sessionError(op, ErrCandidate)
+	if err = r.limiter.do(ctx, true, func(op context.Context) (int, error) {
+		if !tidbExplain(op, r.conn, stmt, args) {
+			return 0, sessionError(op, ErrCandidate)
+		}
+		return 0, nil
+	}); err != nil {
+		return nil, err
 	}
+	var page []Cursor
+	err = r.limiter.do(ctx, false, func(op context.Context) (int, error) {
+		n := 0
+		var readErr error
+		page, readErr = r.readHandles(op, stmt, args, after, readLimit, limit, &n)
+		return n, readErr
+	})
+	return page, err
+}
+
+func (r *tidbRun) readHandles(op context.Context, stmt string, args []any, after *Cursor, readLimit, limit int, n *int) ([]Cursor, error) {
+	p := r.plan
 	rows, err := r.conn.QueryContext(op, stmt, args...)
 	if err != nil {
 		return nil, sessionError(op, ErrCandidate)
@@ -218,6 +248,7 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 			return nil, ErrCandidate
 		}
 		seen[token] = true
+		*n = len(seen)
 		if prev != nil {
 			if cmp, ok := tidbCompare(p.Plan, prev.Key, cur.Key); ok && cmp >= 0 {
 				return nil, ErrCandidate
@@ -271,7 +302,30 @@ func tidbIn(p Plan, page []Cursor) (string, []any, error) {
 	return tidbTuple(p, tidbColumns(p, "")) + " IN (" + binds + strings.Repeat(", "+binds, len(page)-1) + ")", args, nil
 }
 
-func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) ([]Cursor, error) {
+type tidbScope struct {
+	clause string
+	args   []any
+}
+
+func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
+	if len(p.GroupColumns) == 0 {
+		return page, tidbScope{}, nil
+	}
+	keys := make([]Cursor, len(page))
+	var group sql.NullString
+	for i, c := range page {
+		pos, err := p.decodePosition(c)
+		if err != nil || pos.id == nil || i > 0 && pos.fields[0] != group {
+			return nil, tidbScope{}, ErrCandidate
+		}
+		group = pos.fields[0]
+		keys[i].Key = [][]byte{pos.id}
+	}
+	pred, args := groupComparison(p.Prefix[0], group, false)
+	return keys, tidbScope{" AND " + pred, args}, nil
+}
+
+func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidbScope) ([]Cursor, error) {
 	in, args, err := tidbIn(p, page)
 	if err != nil {
 		return nil, err
@@ -281,7 +335,18 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) ([]Cursor,
 	if iso {
 		cols += ", " + quoted(p.Time.Name)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+cols+" FROM "+pageTable(p)+" WHERE "+in+" LIMIT ? FOR UPDATE", append(args, len(page)+1)...)
+	table := pageTable(p)
+	if p.Spec.TiDBScan != nil {
+		table += " FORCE INDEX (`PRIMARY`)"
+		clause, filters, err := p.boundFilters()
+		if err != nil {
+			return nil, err
+		}
+		in += clause + scope.clause
+		args = append(args, filters...)
+		args = append(args, scope.args...)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT "+cols+" FROM "+table+" WHERE "+in+" LIMIT ? FOR UPDATE", append(args, len(page)+1)...)
 	if err != nil {
 		return nil, sessionError(ctx, ErrCandidate)
 	}
@@ -324,17 +389,18 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) ([]Cursor,
 	return eligible, nil
 }
 
-func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Window) (int64, error) {
+func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Window, scope tidbScope) (int64, error) {
 	in, keys, err := tidbIn(p, eligible)
 	if err != nil {
 		return 0, err
 	}
-	clause, filter, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	clause, filter, err := p.boundFilters()
 	if err != nil {
 		return 0, err
 	}
-	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Time.Name) + " < ?" + clause + " AND " + in
+	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Time.Name) + " < ?" + clause + scope.clause + " AND " + in
 	args := append([]any{tidbCutoff(p)}, filter...)
+	args = append(args, scope.args...)
 	args = append(args, keys...)
 	if !w.Unlimited {
 		stmt += " AND UTC_TIMESTAMP(6) >= ? AND UTC_TIMESTAMP(6) < ?"
@@ -359,5 +425,5 @@ func tidbEligibleDate(date sql.NullString, p Plan) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return t.Before(p.Spec.CutoffUTC.UTC().Truncate(24 * time.Hour)), nil
+	return t.Before(p.dateBoundary()), nil
 }

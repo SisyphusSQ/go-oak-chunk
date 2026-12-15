@@ -23,7 +23,7 @@ const tidbColumnsSQL = `SELECT c.COLUMN_NAME,c.COLUMN_TYPE,COALESCE(c.COLLATION_
  WHERE c.TABLE_SCHEMA=? AND c.TABLE_NAME=? AND (s.SEQ_IN_INDEX IS NOT NULL OR c.COLUMN_NAME IN ('_tidb_rowid',?`
 
 func tidbValidSpec(s Spec) bool {
-	if s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) || s.CutoffUTC.Nanosecond() != 0 {
+	if !s.TiDBScan.valid() || s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) || s.CutoffUTC.Nanosecond() != 0 {
 		return false
 	}
 	_, _, err := filterSQL(s.Filters, s.TimeColumn)
@@ -37,9 +37,9 @@ func tidbISO(p Plan) bool {
 
 func tidbCutoff(p Plan) string {
 	if tidbISO(p) || planBaseType(p.Time.SQLType) == "date" {
-		return p.Spec.CutoffUTC.UTC().Format(time.DateOnly)
+		return p.dateBoundary().Format(time.DateOnly)
 	}
-	return pageTime(p.Spec.CutoffUTC)
+	return p.wall(p.Spec.CutoffUTC)
 }
 
 func tidbValidTime(c Column) bool {
@@ -92,6 +92,10 @@ func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan,
 	}
 	clustered := kind == "CLUSTERED"
 	args := []any{t.Schema, t.Table, clustered, t.Schema, t.Table, s.TimeColumn}
+	if s.TiDBScan != nil {
+		cfg := *s.TiDBScan
+		s.TiDBScan = &cfg
+	}
 	s.CutoffUTC = s.CutoffUTC.UTC()
 	s.Filters = slices.Clone(s.Filters)
 	for i, f := range s.Filters {
@@ -137,6 +141,9 @@ func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan,
 		p.PK = []Column{{Name: p.Index, SQLType: "bigint"}}
 	}
 	p.Time = cols[strings.ToLower(s.TimeColumn)].Column
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return Plan{}, ErrStructure
+	}
 	if len(p.PK) == 0 || len(p.PK) > 16 || !tidbValidTime(p.Time) {
 		return Plan{}, ErrStructure
 	}
@@ -150,27 +157,40 @@ func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan,
 	return p, err
 }
 
-func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) error {
+func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) (int, error) {
+	n := 0
 	col := quoted(p.Time.Name)
 	query := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + col + " FROM (SELECT " + col + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, "") + " LIMIT 8) AS sample WHERE " + col + " IS NOT NULL"
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
-		return sessionError(ctx, ErrStructure)
+		return n, sessionError(ctx, ErrStructure)
 	}
 	defer rows.Close()
-	for n := 0; rows.Next(); n++ {
+	for ; rows.Next(); n++ {
 		var value string
 		if rows.Scan(&value) != nil || n >= 8 {
-			return ErrStructure
+			return n, ErrStructure
 		}
 		if _, err := tidbParseISO(value); err != nil {
-			return err
+			return n, err
 		}
 	}
 	if rows.Err() != nil || rows.Close() != nil {
-		return sessionError(ctx, ErrStructure)
+		return n, sessionError(ctx, ErrStructure)
 	}
-	return nil
+	return n, nil
+}
+
+func tidbHigh(ctx context.Context, q mysqlQuery, base Plan) ([][]byte, error) {
+	highSQL := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + tidbColumns(base, "") + " FROM " + tidbSource(base) + " ORDER BY " + tidbColumns(base, " DESC") + " LIMIT 1"
+	high, err := tidbScan(q.QueryRowContext(ctx, highSQL), base)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, sessionError(ctx, ErrCandidate)
+	}
+	return high.Key, nil
 }
 
 // Plan samples ISO columns, freezes the upper handle and runs a bounded
@@ -208,22 +228,23 @@ func planTiDB(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, pref
 	if err != nil {
 		return TiDBPlan{}, err
 	}
+	if base.Spec.TiDBScan != nil {
+		return planTiDBScan(op, c, base, count, prefix)
+	}
 	if tidbISO(base) {
-		if err = tidbSampleISO(op, c, base); err != nil {
+		if _, err = tidbSampleISO(op, c, base); err != nil {
 			return TiDBPlan{}, err
 		}
 	}
 	p := TiDBPlan{Plan: base}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	highSQL := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + tidbColumns(base, "") + " FROM " + tidbSource(base) + " ORDER BY " + tidbColumns(base, " DESC") + " LIMIT 1"
-	high, err := tidbScan(c.QueryRowContext(op, highSQL), base)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return p, sessionError(op, ErrCandidate)
+	p.HighKey, err = tidbHigh(op, c, base)
+	if err != nil {
+		return p, err
 	}
-	if err == nil {
-		p.HighKey = high.Key
+	if p.HighKey != nil {
 		if prefix > 0 && singleISOHandle(base) && len(s.Filters) == 0 {
-			if err := countISOPrefix(op, c, &p, prefix, count.Cap); err != nil {
+			if err := countISOPrefix(op, c, &p, prefix, count.Cap, nil); err != nil {
 				return p, err
 			}
 			p.Digest, err = planHash(p.Version, p.Spec, p.Shape, p.HighKey)
@@ -254,50 +275,84 @@ func planTiDB(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, pref
 
 // Query in handle order with no date predicate. LIMIT bounds returned rows
 // even when every date is new. Keep the original plan deadline and EXPLAIN.
-func countISOPrefix(ctx context.Context, c *sql.Conn, p *TiDBPlan, limit int, capRows int64) error {
+func countISOPrefix(ctx context.Context, c *sql.Conn, p *TiDBPlan, limit int, capRows int64, l *tidbLimiter) error {
 	stmt, args, err := tidbSelect(*p, nil, int64(limit), false, true)
-	if err != nil || !tidbExplain(ctx, c, stmt, args) {
-		return sessionError(ctx, ErrCount)
+	if err != nil {
+		return ErrCount
 	}
+	if len(p.Spec.Filters) > 0 {
+		clause, filter, err := p.boundFilters()
+		if err != nil {
+			return err
+		}
+		// Evaluate filters as a projected flag to bound physical rows even
+		// for sparse predicates. Preserve SQL collation and NULL semantics.
+		stmt = strings.Replace(stmt, " FROM ", ", (TRUE"+clause+") FROM ", 1)
+		args = append(filter, args...)
+	}
+	if err = l.do(ctx, true, func(op context.Context) (int, error) {
+		if !tidbExplain(op, c, stmt, args) {
+			return 0, sessionError(op, ErrCount)
+		}
+		return 0, nil
+	}); err != nil {
+		return err
+	}
+	return l.do(ctx, false, func(op context.Context) (int, error) {
+		return scanISOPrefix(op, c, p, limit, capRows, stmt, args)
+	})
+}
+
+func scanISOPrefix(ctx context.Context, c *sql.Conn, p *TiDBPlan, limit int, capRows int64, stmt string, args []any) (int, error) {
+	n := 0
 	rows, err := c.QueryContext(ctx, stmt, args...)
 	if err != nil {
-		return sessionError(ctx, ErrCount)
+		return n, sessionError(ctx, ErrCount)
 	}
 	defer rows.Close()
 	var last [][]byte
 	var matches int64
-	for n := 0; rows.Next(); n++ {
+	for ; rows.Next(); n++ {
 		var date sql.NullString
-		cur, err := tidbScan(rows, p.Plan, &date)
+		matchesFilter := sql.NullBool{Valid: true, Bool: true}
+		extra := []any{&date}
+		if len(p.Spec.Filters) > 0 {
+			extra = append(extra, &matchesFilter)
+		}
+		cur, err := tidbScan(rows, p.Plan, extra...)
 		if err != nil || n >= limit {
-			return ErrCount
+			return n, ErrCount
 		}
 		if last != nil {
 			if cmp, ok := tidbCompare(p.Plan, last, cur.Key); !ok || cmp >= 0 {
-				return ErrCount
+				return n, ErrCount
 			}
 		}
 		if cmp, ok := tidbCompare(p.Plan, cur.Key, p.HighKey); !ok || cmp > 0 {
-			return ErrCount
+			return n, ErrCount
 		}
 		last = cur.Key
 		eligible, err := tidbEligibleDate(date, p.Plan)
 		if err != nil {
-			return err
+			return n, err
 		}
-		if eligible {
+		if eligible && matchesFilter.Valid && matchesFilter.Bool {
 			matches++
 		}
 	}
 	if rows.Err() != nil || rows.Close() != nil || ctx.Err() != nil {
-		return sessionError(ctx, ErrCount)
+		return n, sessionError(ctx, ErrCount)
 	}
 	p.Count.Rows = min(matches, capRows+1)
 	p.Count.State = "at_least"
+	if p.Spec.TiDBScan != nil && matches >= capRows {
+		p.Count.Rows = capRows
+		return n, nil
+	}
 	if last != nil && matches <= capRows {
 		if cmp, ok := tidbCompare(p.Plan, last, p.HighKey); ok && cmp == 0 {
 			p.Count.State = "exact"
 		}
 	}
-	return nil
+	return n, nil
 }

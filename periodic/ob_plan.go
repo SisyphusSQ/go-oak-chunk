@@ -93,6 +93,9 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		return OBPlan{}, ErrStructure
 	}
 	p.Time = clock.Column
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return OBPlan{}, ErrStructure
+	}
 	for _, f := range s.Filters {
 		c, ok := cols[f.Field]
 		if !ok || generated(c) || !validFilterColumn(f, c.Column, s.TimeColumn) {
@@ -240,9 +243,9 @@ func (OBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountReques
 			continue
 		}
 		left := count.Cap + 1 - total
-		where, values, _ := filterSQL(s.Filters, s.TimeColumn)
+		where, values, _ := p.boundFilters()
 		sqlBody := "COUNT(*) FROM (SELECT /*+ PARALLEL(1) */ 1 FROM " + obSource(p, part) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + quoted(p.Time.Name) + " < ?" + where + " LIMIT ?) AS candidates"
-		params := append(append([]any{pageTime(s.CutoffUTC)}, values...), left)
+		params := append(append([]any{p.wall(s.CutoffUTC)}, values...), left)
 		var n int64
 		if obExplain(op, c, p, sqlBody, params, true) != nil || c.QueryRowContext(op, obReadSQL(op, sqlBody), params...).Scan(&n) != nil || n < 0 || n > left {
 			p.Digest = ""

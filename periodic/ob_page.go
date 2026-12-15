@@ -134,7 +134,7 @@ func obKeys(p OBPlan, c Cursor) ([]any, error) {
 	vals := make([]any, len(c.Key))
 	for i, col := range p.PK {
 		if col.Name == p.Time.Name {
-			if string(c.Key[i]) != pageTime(c.TimeUTC) {
+			if string(c.Key[i]) != p.wall(c.TimeUTC) {
 				return nil, ErrCursor
 			}
 			vals[i] = string(c.Key[i])
@@ -153,11 +153,11 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 	if limit < 1 || len(p.PK) == 0 || p.Spec.Strategy == OBPartition && p.Tablets[part] <= 0 || p.Spec.Strategy == OBPrimary && part != "" {
 		return "", nil, ErrCursor
 	}
-	where, args, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	where, args, err := p.boundFilters()
 	if err != nil {
 		return "", nil, err
 	}
-	args = append([]any{pageTime(p.Spec.CutoffUTC)}, args...)
+	args = append([]any{p.wall(p.Spec.CutoffUTC)}, args...)
 	clock := quoted(p.Time.Name)
 	names := []string{clock}
 	var prior []any
@@ -172,7 +172,7 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 	}
 	tuple := []any{}
 	if after != nil && part != "" {
-		tuple = append(tuple, pageTime(after.TimeUTC))
+		tuple = append(tuple, p.wall(after.TimeUTC))
 	}
 	for i, col := range p.PK {
 		if col.Name != p.Time.Name {
@@ -237,13 +237,13 @@ func obReadPage(ctx context.Context, c *sql.Conn, p OBPlan, part string, after *
 		if len(page) >= limit || rows.Scan(dest...) != nil {
 			return nil, ErrCandidate
 		}
-		row.TimeUTC, err = pageTimestamp(stamp)
+		row.TimeUTC, err = p.readClock(stamp)
 		if err != nil {
 			return nil, err
 		}
 		for i, col := range p.PK {
 			if col.Name == p.Time.Name {
-				row.Key[i] = []byte(pageTime(row.TimeUTC))
+				row.Key[i] = []byte(p.wall(row.TimeUTC))
 			}
 		}
 		if _, err := obKeys(p, row); err != nil || after != nil && !obAdvances(p, *after, row) {
@@ -267,11 +267,11 @@ func obDelete(p OBPlan, part string, page []Cursor, w Window) (string, []any, er
 	if len(page) == 0 || len(page) > 1000 || len(p.PK) == 0 {
 		return "", nil, ErrCandidate
 	}
-	where, args, err := filterSQL(p.Spec.Filters, p.Time.Name)
+	where, args, err := p.boundFilters()
 	if err != nil {
 		return "", nil, err
 	}
-	args = append([]any{pageTime(p.Spec.CutoffUTC)}, args...)
+	args = append([]any{p.wall(p.Spec.CutoffUTC)}, args...)
 	names := make([]string, len(p.PK))
 	for i, c := range p.PK {
 		names[i] = quoted(c.Name)
