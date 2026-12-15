@@ -107,6 +107,9 @@ func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
 	}
 	p := Plan{Spec: s, Version: string(MySQLPrimary), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: "PRIMARY"}
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return Plan{}, ErrStructure
+	}
 	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, pk.Name, p.Index, indexes[p.Index])
 	if err != nil {
 		return Plan{}, err

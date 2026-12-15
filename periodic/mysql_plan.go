@@ -47,6 +47,9 @@ func mysqlIntegerBits(sqlType string) int {
 // Only operators below are SQL tokens. Values, including the fixed UTC
 // upper bound, always travel as parameters. Avoid the driver's local time zone.
 func filterSQL(filters []Filter, timeColumn string) (string, []any, error) {
+	return buildFilterSQL(filters, timeColumn, time.UTC)
+}
+func buildFilterSQL(filters []Filter, timeColumn string, zone *time.Location) (string, []any, error) {
 	if len(filters) > 10 {
 		return "", nil, ErrPlan
 	}
@@ -87,7 +90,7 @@ func filterSQL(filters []Filter, timeColumn string) (string, []any, error) {
 				if f.ValueType != "string" || f.Op != "<" || err != nil || ts.Year() < 1000 || ts.Format("2006-01-02T15:04:05Z") != v {
 					return "", nil, ErrPlan
 				}
-				args = append(args, ts.Format(time.DateTime))
+				args = append(args, ts.In(zone).Format(time.DateTime))
 			case f.ValueType == "string":
 				args = append(args, v)
 			case f.ValueType == "integer" && planInteger.MatchString(v):
@@ -177,12 +180,12 @@ func (MySQLEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count Co
 
 func boundedCount(ctx context.Context, q mysqlQuery, p Plan, cap int64) (Count, error) {
 	c := Count{State: "unavailable", At: time.Now().UTC()}
-	where, args, err := filterSQL(p.Spec.Filters, p.Spec.TimeColumn)
+	where, args, err := p.boundFilters()
 	if err != nil {
 		return c, ErrCount
 	}
 	inner := "SELECT 1 FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + quoted(p.Time.Name) + " < ?" + where + " LIMIT ?"
-	args = append(append([]any{p.Spec.CutoffUTC.Format(time.DateTime)}, args...), cap+1)
+	args = append(append([]any{p.wall(p.Spec.CutoffUTC)}, args...), cap+1)
 	if _, err := explainPage(ctx, q, p.Index, inner, args); err != nil {
 		return c, ErrCount
 	}
@@ -459,6 +462,9 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
 	}
 	p := Plan{Spec: s, Version: string(MySQLTime), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: index, Prefix: prefix}
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return Plan{}, ErrStructure
+	}
 	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, pk.Name, index, indexes[index])
 	if err != nil {
 		return Plan{}, err

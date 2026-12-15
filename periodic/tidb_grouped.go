@@ -1,0 +1,388 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// A grouped checkpoint is either the final admitted row of a page or an
+// exhausted group. Its ordinal also fences newly appearing groups on resume.
+// Component tags distinguish SQL NULL from an empty string in every encoding.
+type tidbPosition struct {
+	ordinal int
+	fields  [4]sql.NullString // group, date, first suffix, second suffix
+	id      []byte
+}
+
+func (pos tidbPosition) cursor() Cursor {
+	phase := "row/"
+	if pos.id == nil {
+		phase = "end/"
+	}
+	key := [][]byte{[]byte(phase + strconv.Itoa(pos.ordinal))}
+	for _, field := range pos.fields {
+		v := []byte{0}
+		if field.Valid {
+			v = append([]byte{1}, field.String...)
+		}
+		key = append(key, v)
+	}
+	if pos.id == nil {
+		key = append(key, []byte{0})
+	} else {
+		key = append(key, pos.id)
+	}
+	return Cursor{Key: key}
+}
+
+func validGroupValue(c TiDBGroupColumn, v sql.NullString) bool {
+	if !v.Valid {
+		return c.Nullable
+	}
+	if v.String == "" {
+		return true
+	}
+	_, err := pageKey(c.Column, []byte(v.String))
+	return err == nil
+}
+
+func (p TiDBPlan) decodePosition(c Cursor) (tidbPosition, error) {
+	var pos tidbPosition
+	if len(c.Key) != 6 || len(p.GroupColumns) != 4 {
+		return pos, ErrCursor
+	}
+	phase, num, _ := strings.Cut(string(c.Key[0]), "/")
+	n, err := strconv.Atoi(num)
+	if err != nil || n < 1 || n > p.Spec.TiDBScan.MaxGroups || strconv.Itoa(n) != num {
+		return pos, ErrCursor
+	}
+	pos.ordinal = n
+	for i, col := range p.GroupColumns {
+		part := c.Key[i+1]
+		if len(part) == 0 || part[0] > 1 || part[0] == 0 && len(part) != 1 {
+			return pos, ErrCursor
+		}
+		v := sql.NullString{String: string(part[1:]), Valid: part[0] == 1}
+		if phase == "end" && i > 0 {
+			if v.Valid {
+				return pos, ErrCursor
+			}
+		} else if !validGroupValue(col, v) {
+			return pos, ErrCursor
+		}
+		pos.fields[i] = v
+	}
+	if !pos.fields[0].Valid && n != 1 {
+		return pos, ErrCursor
+	}
+	if phase == "end" && string(c.Key[5]) == "\x00" {
+		return pos, nil
+	}
+	if phase != "row" {
+		return pos, ErrCursor
+	}
+	pos.id = c.Key[5]
+	if _, err = tidbValues(p.Plan, [][]byte{pos.id}); err != nil {
+		return pos, ErrCursor
+	}
+	if cmp, ok := tidbCompare(p.Plan, [][]byte{pos.id}, p.HighKey); !ok || cmp > 0 {
+		return pos, ErrCursor
+	}
+	if valid, err := tidbEligibleDate(pos.fields[1], p.Plan); err != nil || !valid {
+		return pos, ErrCursor
+	}
+	return pos, nil
+}
+
+type tidbGroupQuery struct {
+	stmt  string
+	args  []any
+	lower string // expected first EXPLAIN range, including its open/closed bound
+}
+
+func (p TiDBPlan) groupSource() string {
+	return pageTable(p.Plan) + " FORCE INDEX (" + quoted(p.Index) + ")"
+}
+
+// Group admission and every structural recheck require the same binary
+// PAD SPACE semantics. Preserve raw bytes in SQL parameters and receipts.
+func tidbOrderKey(v sql.NullString) string {
+	return strings.TrimRight(v.String, " ")
+}
+
+func tidbRangeValue(v sql.NullString) string {
+	if !v.Valid {
+		return "NULL"
+	}
+	return strconv.Quote(tidbOrderKey(v))
+}
+
+func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition) (*tidbPosition, error) {
+	col := quoted(p.Prefix[0])
+	pos := tidbPosition{ordinal: 1}
+	if prev != nil {
+		pos.ordinal = prev.ordinal + 1
+	}
+	// IS NOT NULL alone can become IndexFullScan in TiDB. Empty string is
+	// the least non-null value for the admitted varchar collations.
+	for null := prev == nil && p.GroupColumns[0].Nullable; ; null = false {
+		pred, lower, args := " >= ?", `["",`, []any{""}
+		if null {
+			pred, lower, args = " IS NULL", "[NULL,", nil
+		} else if prev != nil && prev.fields[0].Valid {
+			pred, lower, args = " > ?", "("+tidbRangeValue(prev.fields[0])+",", []any{prev.fields[0].String}
+		}
+		query := tidbGroupQuery{"SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + col + " FROM " + p.groupSource() + " WHERE " + col + pred + " ORDER BY " + col + " LIMIT 1", args, lower}
+		if err := query.explain(ctx, q, l, p); err != nil {
+			return nil, err
+		}
+		found := false
+		err := l.do(ctx, false, func(op context.Context) (int, error) {
+			var value sql.NullString
+			err := q.QueryRowContext(op, query.stmt, query.args...).Scan(&value)
+			if err == sql.ErrNoRows {
+				return 0, nil
+			}
+			if err != nil || value.Valid == null || !validGroupValue(p.GroupColumns[0], value) {
+				return 0, sessionError(op, ErrCandidate)
+			}
+			if prev != nil && prev.fields[0].Valid && tidbOrderKey(value) <= tidbOrderKey(prev.fields[0]) {
+				return 1, ErrCandidate
+			}
+			pos.fields[0], found = value, true
+			l.stats.Groups++
+			return 1, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			if pos.ordinal > l.config.MaxGroups {
+				return nil, errTiDBGroups
+			}
+			return &pos, nil
+		}
+		if !null {
+			return nil, nil
+		}
+	}
+}
+
+func groupComparison(column string, value sql.NullString, greater bool) (string, []any) {
+	if !value.Valid {
+		if greater {
+			return quoted(column) + " IS NOT NULL", nil
+		}
+		return quoted(column) + " IS NULL", nil
+	}
+	op := " = ?"
+	if greater {
+		op = " > ?"
+	}
+	return quoted(column) + op, []any{value.String}
+}
+
+func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error) {
+	high, err := tidbValues(p.Plan, p.HighKey)
+	if err != nil {
+		return tidbGroupQuery{}, err
+	}
+	id := quoted(p.PK[0].Name)
+	order := quoted(p.Prefix[1]) + ", " + quoted(p.Prefix[2]) + ", " + quoted(p.Prefix[3]) + ", " + id
+	cutoff := quoted(p.Time.Name) + " < ?"
+	group, args := groupComparison(p.Prefix[0], pos.fields[0], false)
+	pred := group + " AND " + cutoff
+	groupBound := tidbRangeValue(pos.fields[0])
+	lower := "[" + groupBound + " -inf," + groupBound + " " + strconv.Quote(tidbCutoff(p.Plan)) + ")"
+	args = append(args, tidbCutoff(p.Plan))
+	if pos.id != nil {
+		// Keep the entire equality prefix inside *each* OR branch. Factoring
+		// it out can leave a date-only range and a residual cursor filter.
+		// Equality to an already validated cursor date implies dt < cutoff.
+		var branches []string
+		args = nil
+		var bound []string
+		for i := 1; i <= 4; i++ {
+			var terms []string
+			for j := 0; j < i; j++ {
+				eq, values := groupComparison(p.Prefix[j], pos.fields[j], false)
+				terms = append(terms, eq)
+				args = append(args, values...)
+			}
+			if i == 4 {
+				v, err := pageKey(p.PK[0], pos.id)
+				if err != nil {
+					return tidbGroupQuery{}, err
+				}
+				terms = append(terms, id+" > ?")
+				args = append(args, v)
+			} else {
+				gt, values := groupComparison(p.Prefix[i], pos.fields[i], true)
+				terms = append(terms, gt)
+				args = append(args, values...)
+				if i == 1 {
+					terms = append(terms, cutoff)
+					args = append(args, tidbCutoff(p.Plan))
+				}
+			}
+			branches = append(branches, "("+strings.Join(terms, " AND ")+")")
+			bound = append(bound, tidbRangeValue(pos.fields[i-1]))
+		}
+		pred = "(" + strings.Join(branches, " OR ") + ")"
+		lower = "(" + strings.Join(bound, " ") + " " + string(pos.id) + ","
+	}
+	stmt := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + order + " FROM " + p.groupSource() + " WHERE " + pred + " AND " + id + " <= ? ORDER BY " + order + " LIMIT ?"
+	return tidbGroupQuery{stmt, append(args, high[0], int64(limit)), lower}, nil
+}
+
+func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan) error {
+	return l.do(ctx, true, func(op context.Context) (int, error) {
+		rows, err := q.QueryContext(op, "EXPLAIN "+s.stmt, s.args...)
+		if err != nil {
+			return 0, sessionError(op, ErrCandidate)
+		}
+		defer rows.Close()
+		cols, err := rows.Columns()
+		id, access, info := slices.Index(cols, "id"), slices.Index(cols, "access object"), slices.Index(cols, "operator info")
+		if err != nil || id < 0 || access < 0 || info < 0 {
+			return 0, ErrCandidate
+		}
+		dest := make([]any, len(cols))
+		v := make([]sql.NullString, len(cols))
+		for i := range v {
+			dest[i] = &v[i]
+		}
+		expected := "table:" + p.Spec.Target.Table + ", index:" + p.Index + "(" + strings.Join(p.Prefix, ", ") + ")"
+		scans, limits := 0, 0
+		valid := true
+		for n := 0; rows.Next(); n++ {
+			if n >= 32 || rows.Scan(dest...) != nil {
+				return 0, ErrCandidate
+			}
+			name := strings.TrimLeft(v[id].String, " ┌├└─│")
+			opName, _, _ := strings.Cut(name, "_")
+			switch opName {
+			case "IndexReader", "Projection", "Selection":
+			case "Limit":
+				limits++
+			case "IndexRangeScan":
+				scans++
+				desc := v[info].String
+				order := strings.LastIndex(desc, ", keep order:")
+				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") || strings.Contains(desc[order:], ", desc") {
+					valid = false
+				}
+			default:
+				valid = false
+			}
+		}
+		if rows.Err() != nil || rows.Close() != nil {
+			return 0, sessionError(op, ErrCandidate)
+		}
+		if !valid || scans != 1 || limits == 0 {
+			return 0, errTiDBIndexPlan
+		}
+		return 0, nil
+	})
+}
+
+func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int) ([]Cursor, error) {
+	query, err := p.groupQuery(pos, limit)
+	if err != nil {
+		return nil, err
+	}
+	if err = query.explain(ctx, q, l, p); err != nil {
+		return nil, err
+	}
+	var page []Cursor
+	err = l.do(ctx, false, func(op context.Context) (int, error) {
+		rows, err := q.QueryContext(op, query.stmt, query.args...)
+		if err != nil {
+			return 0, sessionError(op, ErrCandidate)
+		}
+		defer rows.Close()
+		seen := make(map[string]bool)
+		prev := pos
+		for rows.Next() {
+			cur := pos
+			cur.id = nil
+			if rows.Scan(&cur.fields[1], &cur.fields[2], &cur.fields[3], &cur.id) != nil || len(page) >= limit || seen[string(cur.id)] {
+				return len(page), ErrCandidate
+			}
+			seen[string(cur.id)] = true
+			if ok, err := tidbEligibleDate(cur.fields[1], p.Plan); err != nil {
+				return len(page), err
+			} else if !ok {
+				return len(page), ErrCandidate
+			}
+			key := cur.cursor()
+			if _, err := p.decodePosition(key); err != nil || !p.advances(prev, cur) {
+				return len(page), ErrCandidate
+			}
+			page = append(page, key)
+			prev = cur
+		}
+		if rows.Err() != nil || rows.Close() != nil {
+			return len(page), sessionError(op, ErrCandidate)
+		}
+		return len(page), nil
+	})
+	return page, err
+}
+
+// The database supplies collation-aware successors. Check decoded rows
+// independently against NULL-first, binary PAD SPACE order and the handle.
+func (p TiDBPlan) advances(prev, cur tidbPosition) bool {
+	if prev.id == nil {
+		return true
+	}
+	for i := 1; i < 4; i++ {
+		a, b := prev.fields[i], cur.fields[i]
+		if a.Valid != b.Valid {
+			return !a.Valid
+		}
+		left, right := tidbOrderKey(a), tidbOrderKey(b)
+		if left != right {
+			return left < right
+		}
+	}
+	cmp, ok := tidbCompare(p.Plan, [][]byte{prev.id}, [][]byte{cur.id})
+	return ok && cmp < 0
+}
+
+func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cursor, error) {
+	p := r.plan
+	var pos *tidbPosition
+	if after != nil {
+		current, err := p.decodePosition(*after)
+		if err != nil {
+			return nil, err
+		}
+		pos = &current
+	}
+	if pos == nil || pos.id == nil {
+		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos)
+		if err != nil {
+			return nil, err
+		}
+		if next == nil {
+			op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+			defer cancel()
+			_, err = tidbRecheck(op, r.conn, r.req.Writer, p)
+			return nil, err
+		}
+		pos = next
+	}
+	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows))
+	if err != nil || len(page) > 0 {
+		return page, err
+	}
+	// Group exhaustion advances only via an authorized zero-row receipt.
+	r.scanOnly = true
+	ended := tidbPosition{ordinal: pos.ordinal}
+	ended.fields[0] = pos.fields[0]
+	return []Cursor{ended.cursor()}, nil
+}

@@ -52,7 +52,7 @@ func Execute(ctx context.Context, writers []*sql.Conn, req periodic.OBRequest, l
 }
 ```
 
-The caller preconfigures UTC (`+00:00`), autocommit and foreign keys enabled, query/transaction/idle timeouts between 1 and 3,000,000 microseconds, and lock timeout between 1 and 1,000,000 microseconds. The SDK never changes these settings. Driver transport deadlines must also bound transaction completion. A failed identity, timeout or rollback check requires isolating the connection before pool reuse.
+The caller preconfigures the [approved session time zone](README.md#执行时区) (`+00:00` for legacy plans or `+08:00` for Beijing plans), autocommit and foreign keys enabled, query/transaction/idle timeouts between 1 and 3,000,000 microseconds, and lock timeout between 1 and 1,000,000 microseconds. The SDK never changes these settings. Driver transport deadlines must also bound transaction completion. A failed identity, timeout or rollback check requires isolating the connection before pool reuse.
 
 Catalog checks require visibility of the user tenant, physical table locations, indexed columns, global SELECT and trigger privileges, inbound references and delete triggers. The partition path also needs local index metadata and unique tablet identities. Unavailable evidence, subpartitions, nonlocal indexes or an unproven ordered candidate plan stop execution. A bounded precheck still consumes the cost of inspecting every partition. Large layouts may exceed the statement budget because metadata is rechecked inside every write transaction.
 

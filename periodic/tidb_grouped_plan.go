@@ -1,0 +1,277 @@
+package periodic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// The physical index ID detects a drop/recreate even with identical DDL.
+// Restrict the first implementation to ascending, nonunique, covering
+// varchar indexes whose implicit final key is the integer handle.
+const tidbGroupSQL = `SELECT s.INDEX_NAME,i.INDEX_ID,s.SEQ_IN_INDEX,s.NON_UNIQUE,s.INDEX_TYPE,
+ s.COLLATION,s.IS_VISIBLE,s.SUB_PART,c.COLUMN_NAME,c.COLUMN_TYPE,c.COLLATION_NAME,
+ c.CHARACTER_OCTET_LENGTH,c.IS_NULLABLE,c.EXTRA
+ FROM information_schema.STATISTICS s
+ JOIN information_schema.TIDB_INDEXES i ON i.TABLE_SCHEMA=s.TABLE_SCHEMA
+ AND i.TABLE_NAME=s.TABLE_NAME AND i.KEY_NAME=s.INDEX_NAME AND i.SEQ_IN_INDEX=s.SEQ_IN_INDEX
+ LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA=s.TABLE_SCHEMA
+ AND c.TABLE_NAME=s.TABLE_NAME AND c.COLUMN_NAME=s.COLUMN_NAME
+ WHERE s.TABLE_SCHEMA=? AND s.TABLE_NAME=? AND s.INDEX_NAME<>'PRIMARY'
+ ORDER BY s.INDEX_NAME,s.SEQ_IN_INDEX`
+
+type tidbGroupIndex struct {
+	name    string
+	id      int64
+	columns []TiDBGroupColumn
+	invalid bool
+}
+
+// Check the actual comparison semantics on the pinned session. A collation
+// name alone cannot establish whether the cluster ignores trailing spaces.
+// Only fixed identifiers may enter this SQL. Hex 6109 is "a" plus a tab.
+func tidbGroupOrderCheck(collation string) string {
+	switch collation {
+	case "utf8mb4_bin", "utf8_bin", "ascii_bin":
+	default:
+		return ""
+	}
+	return fmt.Sprintf(`(COLLATION(_%[1]s'a' COLLATE %[2]s) = '%[2]s'
+ AND _%[1]s'' COLLATE %[2]s = _%[1]s' '
+ AND _%[1]s'a' COLLATE %[2]s = _%[1]s'a  '
+ AND _%[1]s'A' COLLATE %[2]s < _%[1]s'a'
+ AND _%[1]s'a' COLLATE %[2]s < _%[1]s 0x6109
+ AND _%[1]s 0x6109 COLLATE %[2]s < _%[1]s'a!')`, strings.TrimSuffix(collation, "_bin"), collation)
+}
+
+func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string) (bool, error) {
+	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
+		return false, nil
+	}
+	t := p.Spec.Target
+	rows, err := q.QueryContext(ctx, tidbGroupSQL, t.Schema, t.Table)
+	if err != nil {
+		return false, sessionError(ctx, ErrStructure)
+	}
+	defer rows.Close()
+	var indexes []*tidbGroupIndex
+	for rows.Next() {
+		var name, kind, visible string
+		var order, field, typ, collation, nullable, extra sql.NullString
+		var id int64
+		var seq, nonunique int
+		var prefix, width sql.NullInt64
+		if rows.Scan(&name, &id, &seq, &nonunique, &kind, &order, &visible, &prefix, &field, &typ, &collation, &width, &nullable, &extra) != nil {
+			return false, ErrStructure
+		}
+		if index != "auto" && index != name {
+			continue
+		}
+		if len(indexes) == 0 || indexes[len(indexes)-1].name != name {
+			indexes = append(indexes, &tidbGroupIndex{name: name, id: id})
+		}
+		idx := indexes[len(indexes)-1]
+		col := TiDBGroupColumn{Column: Column{Name: field.String, SQLType: typ.String, Collation: collation.String, MaxBytes: int(width.Int64)}, Nullable: nullable.String == "YES"}
+		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != 1 || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
+			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || planBaseType(col.SQLType) != "varchar" ||
+			col.MaxBytes <= 0 || col.MaxBytes > 3072 ||
+			(nullable.String != "YES" && nullable.String != "NO") || !extra.Valid || extra.String != "" {
+			idx.invalid = true
+		}
+		idx.columns = append(idx.columns, col)
+	}
+	if rows.Err() != nil || rows.Close() != nil {
+		return false, sessionError(ctx, ErrStructure)
+	}
+	for _, idx := range indexes {
+		if idx.invalid || len(idx.columns) != 4 || idx.columns[1].Column != p.Time {
+			continue
+		}
+		names := make([]string, 0, 4)
+		var checks []string
+		for _, c := range idx.columns {
+			check := tidbGroupOrderCheck(c.Collation)
+			if check == "" {
+				break
+			}
+			if !slices.Contains(checks, check) {
+				checks = append(checks, check)
+			}
+			if !slices.Contains(names, c.Name) {
+				names = append(names, c.Name)
+			}
+		}
+		if len(names) != 4 {
+			continue
+		}
+		var verified sql.NullInt64
+		if q.QueryRowContext(ctx, "SELECT "+strings.Join(checks, " AND ")).Scan(&verified) != nil {
+			return false, sessionError(ctx, ErrStructure)
+		}
+		if !verified.Valid || verified.Int64 != 1 {
+			return false, nil
+		}
+		p.Index, p.Prefix, p.GroupColumns = idx.name, names, idx.columns
+		p.Shape, err = planHash(p.Shape, "tidb.grouped.v1", idx.name, idx.id, idx.columns)
+		return true, err
+	}
+	return false, nil
+}
+
+func (p TiDBPlan) digest() (string, error) {
+	if p.Spec.TiDBScan == nil {
+		return planHash(p.Version, p.Spec, p.Shape, p.HighKey)
+	}
+	return planHash(p.Version, p.Spec, p.Shape, p.HighKey, p.Index, p.Prefix, p.GroupColumns, p.Fallback, p.Count.State, p.Count.Rows)
+}
+
+var errTiDBIndexPlan = errors.New("periodic: ordered TiDB index range unavailable")
+var errTiDBGroups = errors.New("periodic: TiDB group limit exceeded")
+
+// Probe the complete group cardinality before counting, even if the first
+// group alone meets the cap. Only eligibility failures allow a pre-bind
+// fallback. A query failure, identity error or timeout always ends preview.
+func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, prefix int) error {
+	cfg := p.Spec.TiDBScan
+	if cfg.GroupIndex != "" {
+		candidate := *p
+		ok, err := tidbGroupMetadata(ctx, c, &candidate, cfg.GroupIndex)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			p.Fallback = "index_ineligible"
+		} else {
+			err = candidate.countGroups(ctx, c, l, capRows)
+			switch {
+			case err == nil:
+				*p = candidate
+				return nil
+			case errors.Is(err, errTiDBGroups):
+				p.Fallback = "group_limit"
+			case errors.Is(err, errTiDBIndexPlan):
+				p.Fallback = "index_plan"
+			default:
+				return err
+			}
+		}
+		if !cfg.AllowPrimary {
+			return ErrPlan
+		}
+	}
+	if p.HighKey == nil {
+		p.Count.State = "exact"
+		return nil
+	}
+	if prefix == 0 {
+		prefix = cfg.PageRows
+	}
+	return countISOPrefix(ctx, c, p, min(prefix, cfg.PageRows), capRows, l)
+}
+
+func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64) error {
+	if p.HighKey == nil {
+		p.Count.State = "exact"
+		return nil
+	}
+	probe, cancel := context.WithTimeout(ctx, p.Spec.TiDBScan.ProbeTimeout)
+	defer cancel()
+	var groups []tidbPosition
+	var previous *tidbPosition
+	for {
+		pos, err := p.nextGroup(probe, q, l, previous)
+		if err != nil {
+			return err
+		}
+		if pos == nil {
+			break
+		}
+		groups = append(groups, *pos)
+		previous = pos
+	}
+	if probe.Err() != nil {
+		return probe.Err()
+	}
+	cancel()
+	checkedSuccessor := false
+	for _, pos := range groups {
+		for {
+			limit := int(min(int64(l.config.PageRows), capRows-p.Count.Rows))
+			page, err := p.groupPage(ctx, q, l, pos, limit)
+			if err != nil {
+				return err
+			}
+			if len(page) == 0 {
+				break
+			}
+			p.Count.Rows += int64(len(page))
+			pos, err = p.decodePosition(page[len(page)-1])
+			if err != nil {
+				return err
+			}
+			// A cap of one can otherwise bind a first-page-only plan.
+			// Test a real successor before allowing the first write.
+			if !checkedSuccessor && (p.Count.Rows == capRows || len(page) < limit) {
+				continuation, err := p.groupQuery(pos, l.config.PageRows)
+				if err != nil {
+					return err
+				}
+				if err = continuation.explain(ctx, q, l, *p); err != nil {
+					return err
+				}
+			}
+			checkedSuccessor = true
+			if p.Count.Rows == capRows {
+				p.Count.State = "at_least"
+				return nil
+			}
+			if len(page) < limit {
+				break
+			}
+		}
+	}
+	p.Count.State = "exact"
+	return nil
+}
+
+func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountRequest, prefix int) (TiDBPlan, error) {
+	if !singleISOHandle(base) {
+		return TiDBPlan{}, ErrPlan
+	}
+	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
+	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
+	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
+	err := l.do(ctx, false, func(op context.Context) (int, error) {
+		return tidbSampleISO(op, c, base)
+	})
+	if err != nil {
+		return p, err
+	}
+	err = l.do(ctx, false, func(op context.Context) (int, error) {
+		high, err := tidbHigh(op, c, base)
+		if err != nil {
+			return 0, err
+		}
+		p.HighKey = high
+		if high == nil {
+			return 0, nil
+		}
+		return 1, nil
+	})
+	if err == nil {
+		err = p.chooseScan(ctx, c, l, count.Cap, prefix)
+	}
+	if err != nil || ctx.Err() != nil {
+		p.Count.State = "unavailable"
+		if err == nil || errors.Is(err, ErrCandidate) {
+			err = sessionError(ctx, ErrCount)
+		}
+		return p, err
+	}
+	p.Digest, err = p.digest()
+	return p, err
+}
