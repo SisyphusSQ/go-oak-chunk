@@ -66,10 +66,17 @@ func obRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan,
 		return OBPlan{}, "ob_batch_identity", err
 	}
 	route, routeErr := ReadOBRoute(ctx, q)
-	if errors.Is(routeErr, ErrRollback) {
-		return OBPlan{}, "ob_writer_mismatch", routeErr
+	if routeErr != nil {
+		return OBPlan{}, "ob_route_read", routeErr
 	}
-	if routeErr != nil || route.Backend != got.ConnectionID || !w.OBRoute.Matches(route) || got.Target != w.Target || got.Worker != w.Worker {
+	switch {
+	case route.Backend != got.ConnectionID:
+		return OBPlan{}, "ob_backend_mismatch", sessionError(ctx, ErrIdentity)
+	case route.Proxy != w.OBRoute.Proxy:
+		return OBPlan{}, "ob_proxy_changed", sessionError(ctx, ErrIdentity)
+	case !w.OBRoute.Matches(route):
+		return OBPlan{}, "ob_backend_changed", sessionError(ctx, ErrIdentity)
+	case got.Target != w.Target || got.Worker != w.Worker:
 		return OBPlan{}, "ob_writer_mismatch", sessionError(ctx, ErrIdentity)
 	}
 	w.ConnectionID, w.OBRoute = got.ConnectionID, route
@@ -138,7 +145,11 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 		}
 		seen[c], ids[w.ConnectionID], workers[w.Worker] = true, true, true
 		op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
-		p, _, err := obRecheck(op, c, &w, req.Plan)
+		p, stage, err := obRecheck(op, c, &w, req.Plan)
+		var detail *obIdentityFailure
+		if stage != "" && errors.Is(err, ErrIdentity) && !errors.As(err, &detail) {
+			err = &obIdentityFailure{stage: stage, cause: err}
+		}
 		if err == nil {
 			err = op.Err()
 		}
@@ -435,7 +446,7 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	// slots claiming the same pinned backend, even if their proxy IDs differ.
 	if j.waveIDs != nil {
 		if j.waveIDs[j.writer.ConnectionID] {
-			j.structureStage = "ob_writer_mismatch"
+			j.structureStage = "ob_backend_duplicate"
 			return ErrIdentity
 		}
 		j.waveIDs[j.writer.ConnectionID] = true
@@ -486,10 +497,13 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return ErrBeforeStatement
 	}
 	// Revalidate after the potentially slow durable registration.
-	route, routeErr := ReadOBRoute(ctx, tx)
-	if routeErr != nil || route != j.batch.Writer.OBRoute {
-		j.phase = "structure"
-		j.structureStage = "ob_writer_mismatch"
+	route, routeErr := readOBTxRoute(ctx, tx, "ob_tx_route_read")
+	if routeErr != nil {
+		j.phase, j.structureStage = "structure", "ob_tx_route_read"
+		return routeErr
+	}
+	if route != j.batch.Writer.OBRoute {
+		j.phase, j.structureStage = "structure", "ob_tx_route_changed"
 		return ErrIdentity
 	}
 	if err = r.control.checkTime(ctx); err != nil {
