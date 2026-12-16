@@ -124,7 +124,7 @@ func obTuple(n int) string { return "(?" + strings.Repeat(",?", n-1) + ")" }
 // The durable key is in PRIMARY ordinal order. A time column that is part of
 // the PK is selected only once and must agree with the checkpoint timestamp.
 func obKeys(p OBPlan, c Cursor) ([]any, error) {
-	if len(c.Key) != len(p.PK) || len(c.Key) == 0 || !validBound(c.TimeUTC) || !c.TimeUTC.Before(p.Spec.CutoffUTC) || p.Time.Precision < 0 || p.Time.Precision > 6 {
+	if c.TimeRule != "" || c.UnixTime != "" || len(c.Key) != len(p.PK) || len(c.Key) == 0 || !validBound(c.TimeUTC) || !c.TimeUTC.Before(p.Spec.CutoffUTC) || p.Time.Precision < 0 || p.Time.Precision > 6 {
 		return nil, ErrCursor
 	}
 	units := [...]int{1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3}

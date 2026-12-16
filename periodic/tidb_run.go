@@ -62,7 +62,7 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 		return ErrBudget
 	}
 	if c := req.Resume; c != nil {
-		if p.HighKey == nil || c.Version != p.Version || c.Digest != p.Digest || c.RunID != b.RunID || !c.TimeUTC.IsZero() || c.Partition != "" || c.Number < 1 || c.Number != req.NextNumber-1 || c.Confirmed != req.Confirmed {
+		if p.HighKey == nil || c.Version != p.Version || c.Digest != p.Digest || c.RunID != b.RunID || !c.TimeUTC.IsZero() || c.TimeRule != "" || c.UnixTime != "" || c.Partition != "" || c.Number < 1 || c.Number != req.NextNumber-1 || c.Confirmed != req.Confirmed {
 			return ErrCursor
 		}
 	} else if req.NextNumber != 1 || req.Confirmed != 0 {

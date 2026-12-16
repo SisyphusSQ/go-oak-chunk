@@ -84,7 +84,7 @@ func validateRequest(req MySQLRequest) error {
 
 func validateBindings(req MySQLRequest, strategy Strategy) error {
 	p, b, w, l := req.Plan, req.Binding, req.Window, req.Remaining
-	if p.Spec.Strategy != strategy || p.Digest == "" || p.Digest != b.ApprovedDigest || p.Version != string(strategy) ||
+	if p.Spec.Strategy != strategy || p.Digest == "" || p.Digest != b.ApprovedDigest || p.Version != p.Spec.mysqlVersion() ||
 		strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.RunID) == "" || strings.TrimSpace(b.UnitID) == "" || b.Epoch == 0 ||
 		(p.Count.State != "exact" && p.Count.State != "at_least") || p.Count.Rows < 0 || p.Count.At.IsZero() {
 		return ErrPlan

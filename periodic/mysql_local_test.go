@@ -172,6 +172,9 @@ func (s localServer) plan(t *testing.T, spec Spec, cap int64) Plan {
 func (s localServer) writer(t *testing.T, p Plan) (*sql.Conn, MySQLRequest) {
 	t.Helper()
 	c := s.connect(t, "root", s.target.Schema)
+	if p.Spec.Target.unixClock() {
+		localExec(t, c, "SET time_zone='+08:00'")
+	}
 	w, err := (MySQLEngine{}).Acquire(context.Background(), c, p.Spec.Target, "isolated:"+p.Spec.Target.Table)
 	if err != nil {
 		t.Fatal(err)

@@ -93,6 +93,16 @@ func validateCursor(p Plan, c Cursor) error {
 	if len(p.PK) != 1 || len(c.Key) != 1 || p.Time.Precision < 0 || p.Time.Precision > 6 {
 		return ErrCursor
 	}
+	if p.Spec.Target.unixClock() {
+		if _, err := p.unixCursor(c); err != nil {
+			return err
+		}
+		_, err := pageKey(p.PK[0], c.Key[0])
+		return err
+	}
+	if c.TimeRule != "" || c.UnixTime != "" {
+		return ErrCursor
+	}
 	_, offset := c.TimeUTC.Zone()
 	unit := [...]int{1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3}
 	if offset != 0 || c.TimeUTC.Year() < 1000 || c.TimeUTC.Year() > 9999 || c.TimeUTC.Nanosecond()%unit[p.Time.Precision] != 0 || !c.TimeUTC.Before(p.Spec.CutoffUTC) {
@@ -105,6 +115,13 @@ func validateCursor(p Plan, c Cursor) error {
 // Text comparisons belong to MySQL: byte order is not the column collation.
 // The strict SQL predicate and ORDER BY use the same PK column unmodified.
 func pageAdvances(pk Column, prev, next Cursor) bool {
+	if next.UnixTime != prev.UnixTime {
+		// Both values are validated canonical decimals.
+		if len(next.UnixTime) != len(prev.UnixTime) {
+			return len(next.UnixTime) > len(prev.UnixTime)
+		}
+		return next.UnixTime > prev.UnixTime
+	}
 	if !next.TimeUTC.Equal(prev.TimeUTC) {
 		return next.TimeUTC.After(prev.TimeUTC)
 	}
@@ -170,18 +187,18 @@ func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit in
 		return nil, ErrCandidate
 	}
 	pk, ts := quoted(p.PK[0].Name), quoted(p.Spec.TimeColumn)
-	clause, filters, err := p.boundFilters()
+	clause, args, err := p.mysqlPredicate()
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + pk + ", " + ts + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + ts + " < ?" + clause
-	args := append([]any{p.wall(p.Spec.CutoffUTC)}, filters...)
+	query := "SELECT " + pk + ", " + ts + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + clause
+
 	if after != nil {
 		if err := validateCursor(p, *after); err != nil {
 			return nil, err
 		}
 		key, _ := pageKey(p.PK[0], after.Key[0])
-		t := p.wall(after.TimeUTC)
+		t := p.mysqlAfter(*after)
 		query += " AND (" + ts + " > ? OR (" + ts + " = ? AND " + pk + " > ?))"
 		args = append(args, t, t, key)
 	}
@@ -205,12 +222,11 @@ func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit in
 		if len(page) == limit || rows.Scan(&key, &stamp) != nil || seen[string(key)] {
 			return nil, ErrCandidate
 		}
-		t, err := p.readClock(stamp)
+		c, err := p.mysqlCandidate(key, stamp)
 		if err != nil {
 			return nil, err
 		}
-		c := Cursor{TimeUTC: t, Key: [][]byte{key}}
-		if validateCursor(p, c) != nil || prev != nil && !pageAdvances(p.PK[0], *prev, c) {
+		if prev != nil && !pageAdvances(p.PK[0], *prev, c) {
 			return nil, ErrCandidate
 		}
 		seen[string(key)] = true
@@ -287,7 +303,7 @@ func pageWindowBound(t time.Time) string {
 }
 
 func deletePage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window) (int64, error) {
-	clause, filters, err := p.boundFilters()
+	clause, args, err := p.mysqlPredicate()
 	if err != nil {
 		return 0, err
 	}
@@ -295,8 +311,8 @@ func deletePage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window
 	if err != nil {
 		return 0, err
 	}
-	query := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Spec.TimeColumn) + " < ?" + clause + " AND " + in
-	args := append([]any{p.wall(p.Spec.CutoffUTC)}, filters...)
+	query := "DELETE FROM " + pageTable(p) + " WHERE " + clause + " AND " + in
+
 	args = append(args, keys...)
 	if !w.Unlimited {
 		if w.Start.IsZero() || !w.Start.Before(w.End) {
