@@ -36,6 +36,13 @@ func (e *obIdentityFailure) Error() string { return e.cause.Error() }
 func (e *obIdentityFailure) Unwrap() error { return e.cause }
 func obIdentityError(ctx context.Context, stage string, err error) error {
 	e := &obIdentityFailure{stage: stage, cause: sessionError(ctx, ErrIdentity)}
+	// A driver can report a deadline or cancellation before ctx.Err()
+	// changes. Keep only known sentinels, never the raw driver message.
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, ErrRollback, ErrCommitUnknown} {
+		if errors.Is(err, cause) && !errors.Is(e.cause, cause) {
+			e.cause = errors.Join(e.cause, cause)
+		}
+	}
 	var server *driver.MySQLError
 	if errors.As(err, &server) {
 		e.number = server.Number
@@ -119,7 +126,7 @@ func (OBEngine) Acquire(ctx context.Context, c *sql.Conn, t Target, worker strin
 		return Session{}, err
 	}
 	if route.Backend != w.ConnectionID {
-		return Session{}, ErrIdentity
+		return Session{}, obIdentityError(op, "ob_backend_mismatch", nil)
 	}
 	w.OBRoute, w.obConn = route, c
 	return w, nil
@@ -178,4 +185,15 @@ func (OBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (Pr
 	}
 	proof.State = state
 	return proof, nil
+}
+
+// InitializationIdentityFailure reports sanitized diagnostics for Acquire or NewRun.
+// confirmed refers only to the identity rejection and route probe rollback.
+// The caller must independently establish a fresh run, no Run call and closure.
+func (OBEngine) InitializationIdentityFailure(err error) (stage string, number uint16, confirmed bool) {
+	var detail *obIdentityFailure
+	if !errors.As(err, &detail) {
+		return "", 0, false
+	}
+	return detail.stage, detail.number, errors.Is(err, ErrIdentity) && !errors.Is(err, ErrRollback) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrCommitUnknown)
 }

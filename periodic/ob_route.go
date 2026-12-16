@@ -59,30 +59,33 @@ func ReadOBRoute(ctx context.Context, q interface {
 		if v == nil {
 			return OBRoute{}, ErrIdentity
 		}
-		tx, err := v.BeginTx(ctx, nil)
-		if err != nil {
-			return OBRoute{}, ErrIdentity
+		// Keep the named err visible to the rollback defer in this case.
+		tx, beginErr := v.BeginTx(ctx, nil)
+		if beginErr != nil {
+			return OBRoute{}, obIdentityError(ctx, "ob_route_read", beginErr)
 		}
 		defer func() {
 			if rb := tx.Rollback(); rb != nil {
-				route, err = OBRoute{}, errors.Join(ErrRollback, ErrIdentity)
+				route, err = OBRoute{}, errors.Join(ErrRollback, ErrIdentity, err)
 			}
 		}()
-		return readOBTxRoute(ctx, tx)
+		return readOBTxRoute(ctx, tx, "ob_route_read")
 	case *sql.Tx:
 		if v != nil {
-			return readOBTxRoute(ctx, v)
+			return readOBTxRoute(ctx, v, "ob_route_read")
 		}
 	}
 	return OBRoute{}, ErrIdentity
 }
 
-func readOBTxRoute(ctx context.Context, q *sql.Tx) (OBRoute, error) {
+func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error) {
 	var route OBRoute
 	var count, warnings int
-	if q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &route.Proxy) != nil || count != 1 || route.Backend == 0 ||
-		q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings) != nil || warnings != 0 {
-		return OBRoute{}, ErrIdentity
+	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &route.Proxy); err != nil || count != 1 || route.Backend == 0 {
+		return OBRoute{}, obIdentityError(ctx, stage, err)
+	}
+	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil || warnings != 0 {
+		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
 	return route, nil
 }
