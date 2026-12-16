@@ -63,3 +63,36 @@ func TestUnixContract(t *testing.T) {
 		}
 	}
 }
+
+func TestUnixSpecRejectsUnknownRuleAndNonpositiveBounds(t *testing.T) {
+	for _, strategy := range []Strategy{MySQLTime, MySQLPrimary, OBPartition, OBPrimary, TiDBTuple} {
+		spec := pageFixture().Spec
+		spec.Strategy = strategy
+		spec.Filters = nil
+		valid := func() bool {
+			if strategy == TiDBTuple {
+				return tidbValidSpec(spec)
+			}
+			return validateSpecFor(spec, strategy) == nil
+		}
+		if !valid() {
+			t.Fatalf("invalid baseline for %s", strategy)
+		}
+		spec.Target.TimeRule = "unix-nanoseconds-v1"
+		if valid() {
+			t.Errorf("%s accepted an unknown rule", strategy)
+		}
+		if strategy != MySQLTime && strategy != MySQLPrimary {
+			continue
+		}
+		for _, rule := range []string{UnixSeconds, UnixMilliseconds} {
+			spec.Target.TimeRule = rule
+			for _, sec := range []int64{-1, 0, 1} {
+				spec.CutoffUTC = time.Unix(sec, 0).UTC()
+				if valid() != (sec > 0) {
+					t.Errorf("%s %s invalid bound validation: %d", strategy, rule, sec)
+				}
+			}
+		}
+	}
+}

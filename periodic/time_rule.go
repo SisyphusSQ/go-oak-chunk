@@ -14,15 +14,19 @@ const (
 
 var beijingZone = time.FixedZone("Asia/Shanghai", 8*3600)
 
-func (t Target) acceptsZone(zone string) bool {
+func (t Target) temporalZone() string {
 	switch t.TimeRule {
 	case "":
-		return zone == "+00:00"
+		return "+00:00"
 	case Beijing, BeijingUTCDatetime, BeijingCalendar:
-		return zone == "+08:00"
+		return "+08:00"
 	default:
-		return false
+		return ""
 	}
+}
+
+func (t Target) acceptsZone(zone string) bool {
+	return zone != "" && zone == t.temporalZone()
 }
 
 // DATETIME can hold a business UTC wall value even on a +08:00 connection.

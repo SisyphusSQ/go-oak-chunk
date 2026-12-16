@@ -149,7 +149,7 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 		return ErrPlan
 	}
 	if spec.Target.unixClock() {
-		if strategy != MySQLTime && strategy != MySQLPrimary || spec.TiDBScan != nil {
+		if strategy != MySQLTime && strategy != MySQLPrimary || spec.TiDBScan != nil || spec.unixCutoff() <= 0 {
 			return ErrPlan
 		}
 		for _, f := range spec.Filters {
@@ -157,6 +157,8 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 				return ErrPlan
 			}
 		}
+	} else if spec.Target.temporalZone() == "" {
+		return ErrPlan
 	}
 	_, _, err := filterSQL(spec.Filters, spec.TimeColumn)
 	return err

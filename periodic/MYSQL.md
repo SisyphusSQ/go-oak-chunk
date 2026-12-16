@@ -80,7 +80,7 @@ go test -count=1 -tags goc_mysql_local -run '^TestIsolatedMySQL$' -v ./periodic
 
 ### BIGINT Unix 时间
 
-仅 MySQLTime 和 MySQLPrimary 可配置 `spec.Target.TimeRule = periodic.UnixSeconds` 或 `periodic.UnixMilliseconds`。会话仍须为 +08:00。调用者冻结 UTC 时刻并显式声明单位，不能根据行值推断。仅接受非生成 BIGINT，不允许叠加对同一列的日期过滤。所有计数、读取和删除均使用 `ts > 0 AND ts < ?`，参数为 int64 的 Unix() 或 UnixMilli()。0、负数、NULL 以及边界值保留。
+仅 MySQLTime 和 MySQLPrimary 可配置 `spec.Target.TimeRule = periodic.UnixSeconds` 或 `periodic.UnixMilliseconds`。会话仍须为 +08:00。调用者冻结 UTC 时刻并显式声明单位，不能根据行值推断。仅接受非生成 BIGINT，不允许叠加对同一列的日期过滤。所有计数、读取和删除均使用 `ts > 0 AND ts < ?`，参数为 int64 的 Unix() 或 UnixMilli()。规划时拒绝未知时间规则和非正 Unix 截止值。0、负数、NULL 以及边界值保留。
 
 时间索引计划与游标版本为 `mysql.time.unix.v1`。Cursor.TimeRule 与计划相同，UnixTime 为无前导零的正十进制字符串，TimeUTC 为零值。按时间数值和主键续读。持久化时仅存一种时间表示，并原子保存回执、游标、运行及目标身份。主键扫描仍只在 PrimaryCursor 中记录主键进度，计划摘要覆盖完整 Target 和截止时刻。旧版时间游标保持原版本。变更单位必须重新审批、规划，不能复用旧游标。
 
