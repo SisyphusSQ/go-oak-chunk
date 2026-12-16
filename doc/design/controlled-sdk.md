@@ -133,3 +133,11 @@ location, InnoDB integer-primary-key admission, partial-delete rollback,
 statement timeout versus guard denial, confirmed rollback versus unknown commit,
 bound SQL, signed/unsigned ids, synchronous guard/receipt errors, replay
 rejection, Stop/Wait and sanitized panic handling. Real MySQL acceptance is separate.
+
+### OceanBase 写入前的身份校验
+
+`OBResult.StructureStage` 区分首次路由读取失败（`ob_route_read`）、后端与会话不一致（`ob_backend_mismatch`）、代理变化（`ob_proxy_changed`）、直连后端变化（`ob_backend_changed`）、同一轮并发写入复用后端（`ob_backend_duplicate`）以及登记后事务路由读取失败或变化（`ob_tx_route_read`、`ob_tx_route_changed`）。旧版的 `ob_writer_mismatch` 仍可能出现在历史记录中。路由读取仅保留驱动错误编号。以上失败均拒绝本批写入，不能据此判断其他批次是否提交。
+
+对于从第 1 批开始的新运行，调用方应等待 Run 和 Wait 结束，核对 NextNumber、Pending、Dispositions、回执和持久化登记。仅当唯一分配的首批在登记前拒绝、无写入、无回滚异常、无未决结果且所有连接已安全关闭时，才可据此结束本轮失败。不得将该判据用于接管旧运行。
+
+初始化时，`OBEngine.InitializationIdentityFailure(err)` 仅用于解释 Acquire 或 NewRun 返回的错误，返回安全阶段、驱动编号及身份拒绝是否已确认。路由探测回滚异常必须保留 ErrRollback，取消、超时和结果未知均不能作为已确认的拒绝。调用方还须独立验证本次为新运行、未调用 Run、未登记批次、无提交或待核结果、连接已安全关闭。已成功 Acquire 后由调用方拒绝登记路由的情形由调用方单独判断。旧版 SDK 缺少该方法时，初始化失败保持待核对。

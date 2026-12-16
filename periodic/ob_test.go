@@ -35,9 +35,26 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 	var inTx, pinned bool
 	var probes int
 	s := &mysqlScript{}
-	s.begin = func() error { inTx = true; pinned = false; return nil }
+	s.begin = func() error {
+		switch f.fault {
+		case "probe_begin":
+			return &mysql.MySQLError{Number: 4012, Message: "private begin"}
+		case "probe_deadline":
+			return fmt.Errorf("private deadline: %w", context.DeadlineExceeded)
+		case "probe_cancel":
+			return context.Canceled
+		case "probe_unknown":
+			return errors.Join(ErrRollback, ErrCommitUnknown)
+		}
+		inTx = true
+		pinned = false
+		return nil
+	}
 	s.rollback = func() error {
 		inTx = false
+		if f.fault == "probe_rollback" || f.fault == "probe_both" {
+			return errors.New("private rollback error")
+		}
 		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback") {
 			return errors.New("rollback failed")
 		}
@@ -88,6 +105,15 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		case strings.HasPrefix(q, "SHOW VARIABLES"):
 			return row("ob_compatibility_mode", "MYSQL")
 		case q == obRouteSQL:
+			if f.fault == "acquire_mismatch" {
+				return row(id+1, 1, id+100)
+			}
+			if f.fault == "probe_both" {
+				return nil, &mysql.MySQLError{Number: 4012, Message: "private route"}
+			}
+			if f.fault == "init_proxy" {
+				return row(id, 1, id+200)
+			}
 			if f.fault == "outside" && !inTx {
 				return nil, errors.New("unpinned warning probe")
 			}
@@ -95,6 +121,16 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			if pinned {
 				probes++
 				switch f.fault {
+				case "duplicate_backend":
+					return row(int64(11), 1, id+100)
+				case "late_timeout":
+					if probes > 1 {
+						return nil, &mysql.MySQLError{Number: 4012, Message: "private timeout"}
+					}
+				case "route_timeout":
+					return nil, &mysql.MySQLError{Number: 4012, Message: "private route text"}
+				case "backend_mismatch":
+					return row(backend+1, 1, id+100)
 				case "collision":
 					return row(backend, 2, id+100)
 				case "missing":
@@ -116,6 +152,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(backend, 1, proxy)
 		case q == obIdentitySQL:
+			if pinned && f.fault == "duplicate_backend" {
+				return row("5.7.25-OceanBase_CE-v4.3.5.6", int64(1002), "test@%", "app", int64(11), int64(1), "")
+			}
 			if pinned && f.fault == "switch" {
 				return row("5.7.25-OceanBase_CE-v4.3.5.6", int64(1002), "test@%", "app", id+10, int64(1), "")
 			}
@@ -705,7 +744,7 @@ func TestOBLegacyAbsence(t *testing.T) {
 
 func TestOBRouteFailures(t *testing.T) {
 	ctx := context.Background()
-	for _, fault := range []string{"missing", "collision", "proxy_drift", "late_drift", "warning", "late_warning"} {
+	for _, fault := range []string{"late_timeout", "route_timeout", "backend_mismatch", "missing", "collision", "proxy_drift", "late_drift", "warning", "late_warning"} {
 		t.Run(fault, func(t *testing.T) {
 			f := obProxyTest(t)
 			f.fault = fault
@@ -717,7 +756,14 @@ func TestOBRouteFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, err := runner.Run(ctx)
-			if !errors.Is(err, ErrIdentity) || f.writes.Load() != 0 || guarded != (fault == "late_drift" || fault == "late_warning") || out.Dispositions[1].BeforeGuard == guarded {
+			if (fault == "route_timeout" || fault == "late_timeout") && (out.StructureErrorNumber != 4012 || strings.Contains(err.Error(), "private")) {
+				t.Fatalf("unsafe diagnostic %d %v", out.StructureErrorNumber, err)
+			}
+			want := map[string]string{"late_timeout": "ob_tx_route_read", "route_timeout": "ob_route_read", "backend_mismatch": "ob_backend_mismatch", "missing": "ob_route_read", "collision": "ob_route_read", "proxy_drift": "ob_proxy_changed", "late_drift": "ob_tx_route_changed", "warning": "ob_route_read", "late_warning": "ob_tx_route_read"}
+			if out.StructureStage != want[fault] {
+				t.Errorf("stage %s want %s", out.StructureStage, want[fault])
+			}
+			if !errors.Is(err, ErrIdentity) || f.writes.Load() != 0 || guarded != (fault == "late_drift" || fault == "late_warning" || fault == "late_timeout") || out.Dispositions[1].BeforeGuard == guarded {
 				t.Fatal(fault, err, guarded, out.Dispositions)
 			}
 		})
@@ -770,5 +816,78 @@ func TestOBStopObserverAndRoutePin(t *testing.T) {
 	out, err := run.Run(ctx)
 	if !errors.Is(err, ErrRollback) || !out.Frozen || f.writes.Load() != 0 {
 		t.Errorf("rollback failure frozen=%t err=%v", out.Frozen, err)
+	}
+}
+
+func TestOBProbeRollbackEvidence(t *testing.T) {
+	for _, fault := range []string{"probe_rollback", "probe_both"} {
+		f := obProxyTest(t)
+		f.fault = fault
+		route, err := ReadOBRoute(context.Background(), f.conns[0])
+		if route != (OBRoute{}) || !errors.Is(err, ErrRollback) || !errors.Is(err, ErrIdentity) || strings.Contains(err.Error(), "private") {
+			t.Errorf("%s route=%v err=%v", fault, route, err)
+		}
+		if _, err = f.engine.Acquire(context.Background(), f.conns[0], f.req.Plan.Spec.Target, "1"); !errors.Is(err, ErrRollback) {
+			t.Errorf("acquire %v", err)
+		}
+		if _, err = f.engine.NewRun(context.Background(), f.conns, f.req, f.hooks); !errors.Is(err, ErrRollback) {
+			t.Errorf("new run %v", err)
+		}
+	}
+}
+
+func TestOBBackendStage(t *testing.T) {
+	for _, fault := range []string{"switch", "duplicate_backend"} {
+		f := obTest(t, true)
+		want := "ob_backend_changed"
+		if fault == "duplicate_backend" {
+			f = obProxyTest(t)
+			want = "ob_backend_duplicate"
+		}
+		f.fault = fault
+		run, err := f.engine.NewRun(context.Background(), f.conns, f.req, f.hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := run.Run(context.Background())
+		if !errors.Is(err, ErrIdentity) || out.StructureStage != want || f.writes.Load() > 1 {
+			t.Fatal(fault, out.StructureStage, err)
+		}
+	}
+}
+
+func TestOBInitializationIdentityFailure(t *testing.T) {
+	for _, fault := range []string{"init_proxy", "probe_rollback", "probe_both"} {
+		f := obProxyTest(t)
+		f.fault = fault
+		runner, err := f.engine.NewRun(context.Background(), f.conns, f.req, f.hooks)
+		stage, number, confirmed := f.engine.InitializationIdentityFailure(err)
+		if runner != nil || err == nil || confirmed != (fault == "init_proxy") || confirmed && stage != "ob_proxy_changed" || fault == "probe_both" && number != 4012 || f.writes.Load() != 0 {
+			t.Fatal(fault, stage, number, confirmed, err)
+		}
+	}
+}
+
+func TestOBAcquireIdentityDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		fault, stage string
+		number       uint16
+		cause        error
+	}{
+		{"acquire_mismatch", "ob_backend_mismatch", 0, nil},
+		{"probe_begin", "ob_route_read", 4012, nil},
+		{"probe_deadline", "ob_route_read", 0, context.DeadlineExceeded},
+		{"probe_cancel", "ob_route_read", 0, context.Canceled},
+		{"probe_unknown", "ob_route_read", 0, ErrCommitUnknown},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			f := obProxyTest(t)
+			f.fault = tc.fault
+			_, err := f.engine.Acquire(context.Background(), f.conns[0], f.req.Plan.Spec.Target, "1")
+			stage, n, confirmed := f.engine.InitializationIdentityFailure(err)
+			if !errors.Is(err, ErrIdentity) || stage != tc.stage || n != tc.number || confirmed != (tc.cause == nil) || tc.cause != nil && !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private") || f.writes.Load() != 0 {
+				t.Fatal(stage, n, confirmed, err)
+			}
+		})
 	}
 }
