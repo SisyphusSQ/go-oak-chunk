@@ -1,3 +1,10 @@
+### v3.11.0(20261216)
+
+#### feat
+
+1. `MySQLTime` 和 `MySQLPrimary` 周期清理支持显式声明 BIGINT Unix 秒/毫秒时间规则（`unix-seconds-v1`、`unix-milliseconds-v1`），仅接受非生成 BIGINT 列，统一使用正数区间 `ts > 0 AND ts < ?`，保留 0、负数、NULL 及边界值。
+2. 时间索引计划与游标新增 `mysql.time.unix.v1` 版本（`UnixTime` 为无前导零正十进制字符串，`TimeUTC` 为零值），规划时拒绝未知时间规则与非正 Unix 截止值；旧版时间游标保持兼容。
+
 ### v3.10.1(20261216)
 
 #### fix
