@@ -72,7 +72,9 @@ type Cursor struct {
 	Number                            int
 	Confirmed                         int64
 	Version, RunID, Digest, Partition string
-	TimeUTC                           time.Time
+	TimeUTC                           time.Time `json:",omitzero"`
+	TimeRule                          string    `json:",omitempty"`
+	UnixTime                          string    `json:",omitempty"`
 	Key                               [][]byte
 }
 type Window struct {

@@ -23,7 +23,7 @@ const tidbColumnsSQL = `SELECT c.COLUMN_NAME,c.COLUMN_TYPE,COALESCE(c.COLLATION_
  WHERE c.TABLE_SCHEMA=? AND c.TABLE_NAME=? AND (s.SEQ_IN_INDEX IS NOT NULL OR c.COLUMN_NAME IN ('_tidb_rowid',?`
 
 func tidbValidSpec(s Spec) bool {
-	if !s.TiDBScan.valid() || s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) || s.CutoffUTC.Nanosecond() != 0 {
+	if s.Target.unixClock() || !s.TiDBScan.valid() || s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) || s.CutoffUTC.Nanosecond() != 0 {
 		return false
 	}
 	_, _, err := filterSQL(s.Filters, s.TimeColumn)

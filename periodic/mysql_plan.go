@@ -145,8 +145,18 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 	if spec.Strategy != strategy || !sessionIdentifier.MatchString(spec.TimeColumn) ||
 		!sessionIdentifier.MatchString(spec.Target.Schema) || !sessionIdentifier.MatchString(spec.Target.Table) ||
 		!utf8.ValidString(spec.Target.Resource) || !utf8.ValidString(spec.Target.ServerUUID) ||
-		off != 0 || spec.CutoffUTC.Nanosecond() != 0 || spec.CutoffUTC.Year() < 1000 || spec.CutoffUTC.Year() > 9999 {
+		off != 0 || !spec.validFraction() || spec.CutoffUTC.Year() < 1000 || spec.CutoffUTC.Year() > 9999 {
 		return ErrPlan
+	}
+	if spec.Target.unixClock() {
+		if strategy != MySQLTime && strategy != MySQLPrimary || spec.TiDBScan != nil {
+			return ErrPlan
+		}
+		for _, f := range spec.Filters {
+			if strings.EqualFold(f.Field, spec.TimeColumn) {
+				return ErrPlan
+			}
+		}
 	}
 	_, _, err := filterSQL(spec.Filters, spec.TimeColumn)
 	return err
@@ -180,12 +190,12 @@ func (MySQLEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count Co
 
 func boundedCount(ctx context.Context, q mysqlQuery, p Plan, cap int64) (Count, error) {
 	c := Count{State: "unavailable", At: time.Now().UTC()}
-	where, args, err := p.boundFilters()
+	where, args, err := p.mysqlPredicate()
 	if err != nil {
 		return c, ErrCount
 	}
-	inner := "SELECT 1 FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + quoted(p.Time.Name) + " < ?" + where + " LIMIT ?"
-	args = append(append([]any{p.wall(p.Spec.CutoffUTC)}, args...), cap+1)
+	inner := "SELECT 1 FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + where + " LIMIT ?"
+	args = append(args, cap+1)
 	if _, err := explainPage(ctx, q, p.Index, inner, args); err != nil {
 		return c, ErrCount
 	}
@@ -305,10 +315,16 @@ func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColu
 		}
 		if strings.EqualFold(name, s.TimeColumn) {
 			base := planBaseType(c.SQLType)
-			if (base != "datetime" && base != "timestamp") || !precision.Valid || precision.Int64 < 0 || precision.Int64 > 6 {
+			if s.Target.unixClock() {
+				if base != "bigint" {
+					return nil, ErrStructure
+				}
+			} else if (base != "datetime" && base != "timestamp") || !precision.Valid || precision.Int64 < 0 || precision.Int64 > 6 {
 				return nil, ErrStructure
 			}
-			c.Precision = int(precision.Int64)
+			if !s.Target.unixClock() {
+				c.Precision = int(precision.Int64)
+			}
 		}
 		cols[name] = c
 	}
@@ -461,7 +477,7 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	for i := range s.Filters {
 		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
 	}
-	p := Plan{Spec: s, Version: string(MySQLTime), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: index, Prefix: prefix}
+	p := Plan{Spec: s, Version: s.mysqlVersion(), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: index, Prefix: prefix}
 	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
 		return Plan{}, ErrStructure
 	}

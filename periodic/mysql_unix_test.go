@@ -1,0 +1,65 @@
+package periodic
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestUnixContract(t *testing.T) {
+	for _, rule := range []string{UnixSeconds, UnixMilliseconds} {
+		p := pageFixture()
+		p.Spec.Target.TimeRule = rule
+		p.Spec.Filters = nil
+		p.Time = Column{Name: "ts", SQLType: "bigint(20)"}
+		cutoff := p.Spec.CutoffUTC.Unix()
+		if rule == UnixMilliseconds {
+			p.Spec.CutoffUTC = p.Spec.CutoffUTC.Add(123 * time.Millisecond)
+			cutoff = p.Spec.CutoffUTC.UnixMilli()
+		}
+		sql, args, err := primaryPredicate(p)
+		if err != nil || sql != "`ts` > 0 AND `ts` < ?" || len(args) != 1 || args[0] != cutoff || validateSpec(p.Spec) != nil {
+			t.Fatal(sql, args, err)
+		}
+		for _, v := range []any{nil, int64(0), int64(-1), cutoff, cutoff + 1, "1.2", "001", "+1", "-2", "18446744073709551615", time.Now()} {
+			if _, err = p.mysqlCandidate([]byte("1"), v); err == nil {
+				t.Fatal("bad timestamp accepted", v)
+			}
+		}
+		c, err := p.mysqlCandidate([]byte("9"), []byte(strconv.FormatInt(cutoff-1, 10)))
+		if err != nil || c.TimeRule != rule || c.UnixTime == "" || !c.TimeUTC.IsZero() || p.mysqlAfter(c) != cutoff-1 {
+			t.Fatal(c, err)
+		}
+		c = recoveryRoundTrip(t, c)
+		if validateCursor(p, c) != nil {
+			t.Fatal(c)
+		}
+		for _, bad := range []func(*Cursor){func(c *Cursor) { c.TimeRule = "" }, func(c *Cursor) { c.TimeUTC = time.Now() }, func(c *Cursor) { c.UnixTime = "" }} {
+			x := c
+			bad(&x)
+			if validateCursor(p, x) == nil {
+				t.Fatal(x)
+			}
+		}
+		a, _ := p.mysqlCandidate([]byte("9"), "9")
+		b, _ := p.mysqlCandidate([]byte("1"), "10")
+		if !pageAdvances(p.PK[0], a, b) || pageAdvances(p.PK[0], b, a) {
+			t.Fatal("decimal order")
+		}
+		s := p.Spec
+		s.Strategy = TiDBTuple
+		if tidbValidSpec(s) {
+			t.Fatal("TiDB accepted Unix")
+		}
+		s.Strategy = OBPartition
+		if obSpec(s) == nil {
+			t.Fatal("OB accepted Unix")
+		}
+		s = p.Spec
+		s.Filters = []Filter{{Field: strings.ToUpper(s.TimeColumn), Op: "IS NULL"}}
+		if validateSpec(s) == nil {
+			t.Fatal("second clock predicate accepted")
+		}
+	}
+}
