@@ -17,6 +17,14 @@ After locking the page, before DELETE and before COMMIT the engine requires the 
 
 Validate the actual ODP and OB versions with a disposable target before rollout. Check that the marker transitions from 0 to 1 and back to 0 after rollback or commit, with unchanged session isolation. Check the backend through a metadata read on the same transaction. Do not substitute the proxy ID for any of these checks.
 
+## Initializing registered OBProxy writers
+
+Controllers that already hold the exclusive ordered connections and have registered their routes can call `engine.NewBoundRun(ctx, conns, req, hooks)` in place of the separate `Acquire` and `NewRun` calls. Use the exact registered worker, target, backend and nonzero proxy ID for each input. Keep direct connections on the original API.
+
+The initializer checks up to two writers concurrently. Each uses its original isolation level for a transaction that performs only reads and always requests rollback. Each independently verifies the transaction marker, backend, proxy, identity, metadata and approved plan. A metadata error 4012 permits one retry after confirmed rollback within the original statement deadline. All started probes join before return. On success keep the returned sessions with their live connections. Per-batch checks still run.
+
+On failure pass the original error to `engine.InitializationRejection` before wrapping it. A positive result covers this initialization only. The controller must also prove a fresh live lease, no previous attempt or checkpoint, zero registered batches and physical discard of every borrowed connection. Unknown rollback, cancellation or lost connection cannot authorize the shortcut. Never use this evidence to close a historical run.
+
 ## Integration
 
 The controller owns endpoint selection, credentials, lease fencing, approvals, metadata transactions, deadlines across attempts and the connection pool. Use a trusted cluster pin as `Target.Resource`. A tenant number alone cannot identify a cluster. Use `ob-tenant:bound-target:<tenant-id>` for `Target.ServerUUID`. All sessions must use the same authorized account, database and target. A new plan can discover the physical table ID and account digest if omitted. Persist both in the approved plan.

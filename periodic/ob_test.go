@@ -20,6 +20,7 @@ type obFixture struct {
 	proxy                         bool
 	writers                       int
 	onPin                         func()
+	probe                         func(int64, string, bool) error
 	t                             *testing.T
 	engine                        OBEngine
 	req                           OBRequest
@@ -62,7 +63,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 	}
 	s.rollback = func() error {
 		inTx = false
-		if f.fault == "probe_rollback" || f.fault == "probe_both" {
+		if f.fault == "probe_rollback" || f.fault == "probe_both" || f.fault == "peer_rollback" && id == 2 {
 			return errors.New("private rollback error")
 		}
 		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback" || f.fault == "commit_drift_rollback") {
@@ -109,6 +110,11 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		return driver.RowsAffected(1), nil
 	}
 	s.query = func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		if f.probe != nil {
+			if err := f.probe(id, q, inTx); err != nil {
+				return nil, err
+			}
+		}
 		row := func(v ...driver.Value) (driver.Rows, error) {
 			return mysqlRows(strings.Repeat("x,", len(v)-1)+"x", v), nil
 		}
