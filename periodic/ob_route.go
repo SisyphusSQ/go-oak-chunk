@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // OBRoute is a correlation key, never a client incarnation. A zero proxy
@@ -94,4 +95,43 @@ func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error
 // must independently enforce that capability and the full target binding.
 func (r OBRoute) Matches(next OBRoute) bool {
 	return r.Backend != 0 && next.Backend != 0 && r.Proxy == next.Proxy && (r.Proxy != 0 || r.Backend == next.Backend)
+}
+
+// With ODP internal routing a table lookup may move to a participant,
+// while CONNECTION_ID() follows the last server session. For a proxy writer
+// make the existing isolation explicit for just the next transaction. The
+// MySQL driver sends SET TRANSACTION ISOLATION LEVEL before START TRANSACTION.
+// ODP routes a transaction with explicitly specified characteristics to
+// its coordinator. This is a routing request, never evidence of identity.
+const obTxStateSQL = "SELECT @@SESSION.tx_isolation,@@SESSION.ob_proxy_set_trx_executed,CONNECTION_ID()"
+
+func obTxState(ctx context.Context, q mysqlQuery, specified int, stage string) (sql.IsolationLevel, uint64, error) {
+	var name string
+	var flag int
+	var backend uint64
+	if err := q.QueryRowContext(ctx, obTxStateSQL).Scan(&name, &flag, &backend); err != nil || flag != specified || backend == 0 {
+		return 0, 0, obIdentityError(ctx, stage, err)
+	}
+	switch strings.ToUpper(name) {
+	case "READ-COMMITTED":
+		return sql.LevelReadCommitted, backend, nil
+	case "REPEATABLE-READ":
+		return sql.LevelRepeatableRead, backend, nil
+	case "SERIALIZABLE":
+		return sql.LevelSerializable, backend, nil
+	}
+	return 0, 0, obIdentityError(ctx, stage, nil)
+}
+
+// A successful BeginTx alone does not establish that the proxy honored
+// the request. Check the server marker and the isolation on the live tx.
+func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string) (uint64, error) {
+	level, id, err := obTxState(ctx, j.tx, 1, stage)
+	if err != nil {
+		return 0, err
+	}
+	if level != j.isolation || backend != 0 && id != backend {
+		return 0, obIdentityError(ctx, stage, nil)
+	}
+	return id, nil
 }
