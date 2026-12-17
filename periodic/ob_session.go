@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,13 +37,20 @@ type obIdentityFailure struct {
 func (e *obIdentityFailure) Error() string { return e.cause.Error() }
 func (e *obIdentityFailure) Unwrap() error { return e.cause }
 func obIdentityError(ctx context.Context, stage string, err error) error {
-	e := &obIdentityFailure{stage: stage, cause: sessionError(ctx, ErrIdentity)}
+	return obReadFailure(ctx, stage, ErrIdentity, err)
+}
+
+func obReadFailure(ctx context.Context, stage string, kind, err error) error {
+	e := &obIdentityFailure{stage: stage, cause: sessionError(ctx, kind)}
 	// A driver can report a deadline or cancellation before ctx.Err()
 	// changes. Keep only known sentinels, never the raw driver message.
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, ErrRollback, ErrCommitUnknown} {
 		if errors.Is(err, cause) && !errors.Is(e.cause, cause) {
 			e.cause = errors.Join(e.cause, cause)
 		}
+	}
+	if errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, driver.ErrInvalidConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		e.cause = errors.Join(e.cause, sql.ErrConnDone)
 	}
 	var server *driver.MySQLError
 	if errors.As(err, &server) {
@@ -195,5 +204,5 @@ func (OBEngine) InitializationIdentityFailure(err error) (stage string, number u
 	if !errors.As(err, &detail) {
 		return "", 0, false
 	}
-	return detail.stage, detail.number, errors.Is(err, ErrIdentity) && !errors.Is(err, ErrRollback) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrCommitUnknown)
+	return detail.stage, detail.number, errors.Is(err, ErrIdentity) && !errors.Is(err, sql.ErrConnDone) && !errors.Is(err, ErrRollback) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrCommitUnknown)
 }

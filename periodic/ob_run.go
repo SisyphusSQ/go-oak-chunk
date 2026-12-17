@@ -115,19 +115,23 @@ func obResume(req OBRequest) (map[string]Cursor, error) {
 	return result, nil
 }
 
-func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
+func validateOBStart(ctx context.Context, conns []*sql.Conn, req OBRequest, h OBHooks) error {
 	if ctx == nil || len(conns) == 0 || len(conns) > 8 || len(conns) != len(req.Writers) || len(conns) > len(req.Plan.Partitions) {
-		return nil, ErrIdentity
+		return ErrIdentity
 	}
 	switch {
 	case h.BeforeBatch == nil:
-		return nil, ErrBeforeBatch
+		return ErrBeforeBatch
 	case h.BeforeStatement == nil:
-		return nil, ErrBeforeStatement
+		return ErrBeforeStatement
 	case h.AfterCommit == nil:
-		return nil, ErrAfterCommit
+		return ErrAfterCommit
 	}
-	if err := obValidate(req); err != nil {
+	return obValidate(req)
+}
+
+func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
+	if err := validateOBStart(ctx, conns, req, h); err != nil {
 		return nil, err
 	}
 	ids := map[uint64]bool{}
@@ -160,6 +164,10 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 		p.Count = req.Plan.Count
 		req.Plan = p
 	}
+	return buildOBRun(conns, req, h)
+}
+
+func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 	cursors, err := obResume(req)
 	if err != nil {
 		return nil, err

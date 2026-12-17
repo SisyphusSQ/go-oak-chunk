@@ -48,7 +48,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	}
 	t := s.Target
 	var account string
-	if q.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account) != nil || fmt.Sprintf("%x", sha256.Sum256([]byte(account))) != t.AccountDigest {
+	if err := q.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account); err != nil {
+		return OBPlan{}, obReadFailure(ctx, "ob_init_account", ErrIdentity, err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(account))) != t.AccountDigest {
 		return OBPlan{}, ErrIdentity
 	}
 	user, host, ok := strings.Cut(account, "@")
@@ -57,7 +60,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	}
 	grantee := "'" + user + "'@'" + host + "'"
 	var visible, triggers, unsafe, access int
-	if q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe) != nil || visible != 1 || access != 1 || triggers != 0 || unsafe != 0 {
+	if err := q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe); err != nil {
+		return OBPlan{}, obReadFailure(ctx, "ob_init_safety", ErrStructure, err)
+	}
+	if visible != 1 || access != 1 || triggers != 0 || unsafe != 0 {
 		return OBPlan{}, ErrStructure
 	}
 	s.CutoffUTC = s.CutoffUTC.UTC()
@@ -68,7 +74,7 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	p := OBPlan{Plan: Plan{Spec: s, Version: string(s.Strategy), Index: "PRIMARY"}, Partitions: []string{""}}
 	rows, err := q.QueryContext(ctx, obColumnsSQL, t.Schema, t.Table)
 	if err != nil {
-		return OBPlan{}, ErrStructure
+		return OBPlan{}, obReadFailure(ctx, "ob_init_columns", ErrStructure, err)
 	}
 	defer rows.Close()
 	cols := map[string]planColumn{}
@@ -76,7 +82,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	for rows.Next() {
 		var c planColumn
 		var key string
-		if rows.Scan(&c.Name, &c.SQLType, &key, &c.Nullable, &c.Extra, &c.Collation, &c.MaxBytes, &c.Precision) != nil || len(cols) >= 4096 || c.Name == "" || cols[c.Name].Name != "" {
+		if err := rows.Scan(&c.Name, &c.SQLType, &key, &c.Nullable, &c.Extra, &c.Collation, &c.MaxBytes, &c.Precision); err != nil {
+			return OBPlan{}, obReadFailure(ctx, "ob_init_columns", ErrStructure, err)
+		}
+		if len(cols) >= 4096 || c.Name == "" || cols[c.Name].Name != "" {
 			return OBPlan{}, ErrStructure
 		}
 		cols[c.Name] = c
@@ -84,7 +93,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 			keys[c.Name] = true
 		}
 	}
-	if rows.Err() != nil || rows.Close() != nil || len(keys) == 0 || len(keys) > 64 {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return OBPlan{}, obReadFailure(ctx, "ob_init_columns", ErrStructure, err)
+	}
+	if len(keys) == 0 || len(keys) > 64 {
 		return OBPlan{}, ErrStructure
 	}
 	generated := func(c planColumn) bool { return strings.Contains(strings.ToUpper(c.Extra), " GENERATED") }
@@ -104,14 +116,17 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	}
 	rows, err = q.QueryContext(ctx, obPrimarySQL, t.Schema, t.Table)
 	if err != nil {
-		return OBPlan{}, ErrStructure
+		return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name, dir string
 		var ord int
 		var prefix sql.NullInt64
-		if rows.Scan(&ord, &name, &prefix, &dir) != nil || !sessionIdentifier.MatchString(name) || !keys[name] || ord != len(p.PK)+1 || prefix.Valid || dir != "A" {
+		if err := rows.Scan(&ord, &name, &prefix, &dir); err != nil {
+			return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+		}
+		if !sessionIdentifier.MatchString(name) || !keys[name] || ord != len(p.PK)+1 || prefix.Valid || dir != "A" {
 			return OBPlan{}, ErrStructure
 		}
 		c := cols[name]
@@ -121,7 +136,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		p.PK = append(p.PK, c.Column)
 		delete(keys, name)
 	}
-	if rows.Err() != nil || rows.Close() != nil || len(keys) > 0 {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+	}
+	if len(keys) > 0 {
 		return OBPlan{}, ErrStructure
 	}
 	var shape string
@@ -147,7 +165,7 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	t := p.Spec.Target
 	rows, err := q.QueryContext(ctx, obIndexSQL, t.Schema, t.TableID, t.Schema, t.Table)
 	if err != nil {
-		return "", ErrStructure
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 	}
 	defer rows.Close()
 	order := []string{p.Time.Name}
@@ -166,8 +184,8 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		var physical int64
 		var n int
 		var good sql.NullBool
-		if rows.Scan(&index, &n, &col, &physical, &good) != nil {
-			return "", ErrStructure
+		if err := rows.Scan(&index, &n, &col, &physical, &good); err != nil {
+			return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 		}
 		if index != name {
 			if valid {
@@ -180,13 +198,16 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		valid = valid && id == physical && n == len(fields)+1 && n <= len(order) && good.Valid && good.Bool && col.Valid && col.String == order[n-1]
 		fields = append(fields, col.String)
 	}
-	if rows.Err() != nil || rows.Close() != nil || !valid {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	if !valid {
 		return "", ErrStructure
 	}
 	p.Index, p.IndexID, p.Prefix = name, id, fields
 	rows, err = q.QueryContext(ctx, obTabletsSQL, t.TableID, t.Schema, t.Table)
 	if err != nil {
-		return "", ErrStructure
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
 	}
 	defer rows.Close()
 	p.Partitions = nil
@@ -197,7 +218,10 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		var part, method, expr string
 		var sub sql.NullString
 		var tablet, count int64
-		if rows.Scan(&part, &method, &expr, &sub, &tablet, &count) != nil || method == "" || expr == "" || sub.Valid || count != 1 || tablet < 1 || seen[tablet] || !sessionIdentifier.MatchString(part) || p.Tablets[part] != 0 || len(p.Partitions) >= 8192 {
+		if err := rows.Scan(&part, &method, &expr, &sub, &tablet, &count); err != nil {
+			return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+		}
+		if method == "" || expr == "" || sub.Valid || count != 1 || tablet < 1 || seen[tablet] || !sessionIdentifier.MatchString(part) || p.Tablets[part] != 0 || len(p.Partitions) >= 8192 {
 			return "", ErrStructure
 		}
 		next := method + "\x00" + expr
@@ -209,7 +233,10 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		p.Tablets[part] = tablet
 		p.Partitions = append(p.Partitions, part)
 	}
-	if rows.Err() != nil || rows.Close() != nil || len(p.Partitions) == 0 {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if len(p.Partitions) == 0 {
 		return "", ErrStructure
 	}
 	return shape, nil
