@@ -18,6 +18,7 @@ import (
 
 type obFixture struct {
 	proxy                         bool
+	writers                       int
 	onPin                         func()
 	t                             *testing.T
 	engine                        OBEngine
@@ -32,9 +33,18 @@ type obFixture struct {
 }
 
 func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
-	var inTx, pinned bool
+	var inTx, pinned, participant, executed bool
 	var probes int
 	s := &mysqlScript{}
+	var isolation driver.IsolationLevel
+	s.beginOpts = func(opts driver.TxOptions) error {
+		participant, executed, probes = false, false, 0
+		isolation = opts.Isolation
+		if opts.ReadOnly {
+			return errors.New("unexpected read-only")
+		}
+		return nil
+	}
 	s.begin = func() error {
 		switch f.fault {
 		case "probe_begin":
@@ -55,7 +65,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		if f.fault == "probe_rollback" || f.fault == "probe_both" {
 			return errors.New("private rollback error")
 		}
-		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback") {
+		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback" || f.fault == "commit_drift_rollback") {
 			return errors.New("rollback failed")
 		}
 		return nil
@@ -69,6 +79,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		return nil
 	}
 	s.exec = func(q string, args []driver.NamedValue) (driver.Result, error) {
+		executed = true
 		f.writes.Add(1)
 		if !inTx || !strings.Contains(q, "DELETE /*+ PARALLEL(1) */") || !strings.Contains(q, "`ts` < ? AND `tenant` = ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) >= ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) < ?") || args[1].Value != int64(5) {
 			f.t.Errorf("unsafe write %s", q)
@@ -104,6 +115,58 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		switch {
 		case strings.HasPrefix(q, "SHOW VARIABLES"):
 			return row("ob_compatibility_mode", "MYSQL")
+		case q == obTxStateSQL:
+			backend := id
+			if pinned && f.fault == "switch" {
+				backend += 10
+			}
+			if pinned && f.fault == "duplicate_backend" {
+				backend = 11
+			}
+			flag := 0
+			if inTx && isolation != 0 {
+				flag = 1
+			}
+			name := "READ-COMMITTED"
+			switch f.fault {
+			case "unknown_isolation":
+				name = "unknown"
+			case "changed_isolation":
+				if inTx {
+					name = "REPEATABLE-READ"
+				}
+			case "pending_transaction":
+				flag = 1
+			case "ignored_options":
+				flag = 0
+			case "commit_binding_lost":
+				if executed {
+					flag = 0
+				}
+			case "lost_binding":
+				if probes > 0 {
+					flag = 0
+				}
+			case "pin_backend_drift":
+				if inTx {
+					backend++
+				}
+			case "binding_error":
+				return nil, &mysql.MySQLError{Number: 4012, Message: "private binding"}
+			case "binding_missing":
+				return row(name, nil, backend)
+			case "repeatable":
+				name = "REPEATABLE-READ"
+			case "serial":
+				name = "SERIALIZABLE"
+			}
+			if inTx && f.fault != "changed_isolation" {
+				want := map[string]sql.IsolationLevel{"READ-COMMITTED": sql.LevelReadCommitted, "REPEATABLE-READ": sql.LevelRepeatableRead, "SERIALIZABLE": sql.LevelSerializable}[name]
+				if sql.IsolationLevel(isolation) != want {
+					f.t.Errorf("isolation=%d, expected %s", isolation, name)
+				}
+			}
+			return row(name, flag, backend)
 		case q == obRouteSQL:
 			if f.fault == "acquire_mismatch" {
 				return row(id+1, 1, id+100)
@@ -118,9 +181,20 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				return nil, errors.New("unpinned warning probe")
 			}
 			backend := id
+			if participant {
+				backend += 20
+			}
 			if pinned {
 				probes++
 				switch f.fault {
+				case "commit_drift", "commit_drift_rollback":
+					if executed {
+						return row(backend+1, 1, id+100)
+					}
+				case "commit_probe_error":
+					if executed {
+						return nil, &mysql.MySQLError{Number: 4012, Message: "private commit"}
+					}
 				case "duplicate_backend":
 					return row(int64(11), 1, id+100)
 				case "late_timeout":
@@ -177,6 +251,11 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1))
 		case q == obTableIDSQL:
+			// ODP can send a table lookup to a participant. CONNECTION_ID()
+			// then follows that server session, even on the same sql.Tx.
+			if pinned && (f.fault == "metadata_route" && isolation == 0 || f.fault == "ignored_pin") {
+				participant = true
+			}
 			if f.fault == "table" && inTx {
 				return row(int64(111))
 			}
@@ -207,7 +286,11 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			if f.fault == "tablet" && inTx {
 				tablet++
 			}
-			return mysqlRows("part,method,expr,sub,id,count", []driver.Value{"p0", "HASH", "id", nil, tablet, 1}, []driver.Value{"p1", "HASH", "id", nil, 95, 1}), nil
+			parts := [][]driver.Value{{"p0", "HASH", "id", nil, tablet, 1}, {"p1", "HASH", "id", nil, 95, 1}}
+			for i := len(parts); i < f.writers; i++ {
+				parts = append(parts, []driver.Value{fmt.Sprintf("p%d", i), "HASH", "id", nil, int64(94 + i), 1})
+			}
+			return mysqlRows("part,method,expr,sub,id,count", parts...), nil
 		case strings.HasPrefix(q, "EXPLAIN "):
 			op := "|ID|OPERATOR|NAME|EST.ROWS|EST.TIME(us)|\n"
 			n := 0
@@ -301,12 +384,19 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 
 func obTest(t *testing.T, partitioned bool) *obFixture {
 	t.Helper()
-	f := &obFixture{t: t}
+	if partitioned {
+		return obWriters(t, 2, false)
+	}
+	return obWriters(t, 1, false)
+}
+
+func obWriters(t *testing.T, n int, proxy bool) *obFixture {
+	t.Helper()
+	partitioned := n > 1
+	f := &obFixture{t: t, writers: n, proxy: proxy}
 	ctx := context.Background()
 	spec := Spec{Target: Target{Resource: "cluster", ServerUUID: "ob-tenant:bound-target:1002", Schema: "app", Table: "events"}, TimeColumn: "ts", Strategy: OBPrimary, CutoffUTC: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), Filters: []Filter{{Field: "tenant", Op: "=", ValueType: "integer", Values: []string{"5"}}}}
-	n := 1
 	if partitioned {
-		n = 2
 		spec.Strategy = OBPartition
 	}
 	p, err := f.engine.Plan(ctx, f.obConn(99, partitioned), spec, CountRequest{Cap: 1, Timeout: time.Second})
@@ -700,18 +790,65 @@ func TestOBIdentityDiagnostics(t *testing.T) {
 	}
 }
 
-func obProxyTest(t *testing.T) *obFixture {
-	f := obTest(t, true)
-	f.proxy = true
-	for i, c := range f.conns {
-		w, e := f.engine.Acquire(context.Background(), c, f.req.Plan.Spec.Target, fmt.Sprint(i+1))
-		if e != nil {
-			t.Fatal(e)
+func obProxyTest(t *testing.T) *obFixture { return obWriters(t, 2, true) }
+
+func TestOBMetadataRoute(t *testing.T) {
+	for _, n := range []int{1, 2, 8} {
+		for _, mode := range []string{"metadata_route", "repeatable", "serial"} {
+			t.Run(fmt.Sprintf("%d/%s", n, mode), func(t *testing.T) {
+				f := obWriters(t, n, true)
+				f.fault = mode
+				out, err := f.obRun()
+				want := int32(2 * len(f.conns))
+				if err != nil || len(out.Cursors) != n || out.ConfirmedRows != int64(want) || out.CommittedRows != int64(want) || len(f.receipts) != int(want) || f.writes.Load() != want || f.commits.Load() != want || out.Frozen {
+					t.Fatalf("stage=%s batch=%d rows=%d writes=%d err=%v", out.StructureStage, out.StructureBatch, out.CommittedRows, f.writes.Load(), err)
+				}
+			})
 		}
-		f.req.Writers[i] = w
 	}
-	return f
 }
+
+func TestOBProxyBindingRefusals(t *testing.T) {
+	for _, fault := range []string{"unknown_isolation", "changed_isolation", "pending_transaction", "ignored_options", "lost_binding", "binding_error", "binding_missing", "pin_backend_drift", "ignored_pin"} {
+		t.Run(fault, func(t *testing.T) {
+			f := obWriters(t, 1, true)
+			f.fault = fault
+			guarded := false
+			guard := f.hooks.BeforeStatement
+			f.hooks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) { guarded = true; return guard(ctx, b) }
+			out, err := f.obRun()
+			stage := "ob_tx_binding"
+			if fault == "pin_backend_drift" || fault == "ignored_pin" {
+				stage = "ob_backend_mismatch"
+			}
+			if !errors.Is(err, ErrIdentity) || out.StructureStage != stage || out.StructureBatch != 1 || guarded != (fault == "lost_binding") || out.Dispositions[1].BeforeGuard == guarded || out.Frozen || f.writes.Load() != 0 || f.commits.Load() != 0 || len(f.receipts) != 0 || strings.Contains(err.Error(), "private") {
+				t.Fatalf("guarded=%t stage=%s err=%v", guarded, out.StructureStage, err)
+			}
+			if fault == "binding_error" && out.StructureErrorNumber != 4012 {
+				t.Fatal("lost error number")
+			}
+		})
+	}
+}
+
+func TestOBProxyPrecommitRefusals(t *testing.T) {
+	for _, fault := range []string{"commit_drift", "commit_probe_error", "commit_drift_rollback", "commit_binding_lost"} {
+		t.Run(fault, func(t *testing.T) {
+			f := obWriters(t, 1, true)
+			f.fault = fault
+			out, err := f.obRun()
+			lost := fault == "commit_drift_rollback"
+			want := RolledBack
+			if lost {
+				want = Unknown
+			}
+			if err == nil || out.StructureStage != "ob_tx_commit_route" || out.Effect != want || out.Frozen != lost || errors.Is(err, ErrRollback) != lost || f.writes.Load() != 1 || f.commits.Load() != 0 || len(f.receipts) != 0 || out.ConfirmedRows != 0 || len(out.Cursors) != 0 || strings.Contains(err.Error(), "private") {
+				t.Fatalf("err=%v stage=%s effect=%v frozen=%t writes=%d", err, out.StructureStage, out.Effect, out.Frozen, f.writes.Load())
+			}
+		})
+	}
+}
+
 func TestOBRouteSwitch(t *testing.T) {
 	f := obProxyTest(t)
 	guard := f.hooks.BeforeStatement

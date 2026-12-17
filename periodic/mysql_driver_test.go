@@ -15,6 +15,7 @@ type mysqlScript struct {
 	query                   func(string, []driver.NamedValue) (driver.Rows, error)
 	exec                    func(string, []driver.NamedValue) (driver.Result, error)
 	begin, commit, rollback func() error
+	beginOpts               func(driver.TxOptions) error
 }
 
 func newScriptConn(t *testing.T, s *mysqlScript) *sql.Conn {
@@ -58,6 +59,19 @@ func (s *mysqlScript) ExecContext(ctx context.Context, q string, a []driver.Name
 		return nil, errors.New("unexpected exec")
 	}
 	return s.exec(q, a)
+}
+func (s *mysqlScript) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.beginOpts != nil {
+		if err := s.beginOpts(opts); err != nil {
+			return nil, err
+		}
+	} else if opts != (driver.TxOptions{}) {
+		return nil, errors.New("unexpected transaction options")
+	}
+	return s.Begin()
 }
 func (s *mysqlScript) Begin() (driver.Tx, error) {
 	if s.begin != nil {

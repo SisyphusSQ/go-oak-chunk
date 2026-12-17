@@ -9,6 +9,14 @@
 
 The SDK validates 4.2/4.3 OceanBase version strings and rejects unsupported shapes. Deployment compatibility still requires testing the actual server's catalog and EXPLAIN format. The local tests use scripted drivers only.
 
+## OBProxy writer transactions
+
+For a writer with a nonzero verified proxy ID the driver must support isolation-aware BeginTx. Before each batch the engine reads the session isolation and requires a clear `@@SESSION.ob_proxy_set_trx_executed`. It requests the same isolation (READ COMMITTED, REPEATABLE READ or SERIALIZABLE) with a one-transaction `SET TRANSACTION ISOLATION LEVEL` before `START TRANSACTION`. This asks ODP to use the coordinator for the transaction. It changes neither the session default nor proxy configuration. Direct writers retain their original transaction options.
+
+After locking the page, before DELETE and before COMMIT the engine requires the transaction marker, unchanged isolation and a consistent backend. The proxy ID alone cannot authorize a batch. All existing session, catalog, warning, uniqueness and durable registration checks still apply. An unsupported marker or ambiguous binding rejects the batch (`ob_tx_binding`). A failed check after DELETE (`ob_tx_commit_route`) requires rollback. No receipt or cursor is issued for that batch. An unconfirmed rollback freezes the run. Discard a connection after ambiguous transaction setup or teardown.
+
+Validate the actual ODP and OB versions with a disposable target before rollout. Check that the marker transitions from 0 to 1 and back to 0 after rollback or commit, with unchanged session isolation. Check the backend through a metadata read on the same transaction. Do not substitute the proxy ID for any of these checks.
+
 ## Integration
 
 The controller owns endpoint selection, credentials, lease fencing, approvals, metadata transactions, deadlines across attempts and the connection pool. Use a trusted cluster pin as `Target.Resource`. A tenant number alone cannot identify a cluster. Use `ob-tenant:bound-target:<tenant-id>` for `Target.ServerUUID`. All sessions must use the same authorized account, database and target. A new plan can discover the physical table ID and account digest if omitted. Persist both in the approved plan.

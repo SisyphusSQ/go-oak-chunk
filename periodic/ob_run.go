@@ -195,6 +195,7 @@ func (OBEngine) NewRun(ctx context.Context, conns []*sql.Conn, req OBRequest, h 
 type obJob struct {
 	waveIDs        map[uint64]bool
 	tx             *sql.Tx
+	isolation      sql.IsolationLevel
 	guardEntered   bool
 	peerStopped    bool
 	structureStage string
@@ -428,8 +429,25 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		j.peerStopped = true
 		return ErrBeforeStatement
 	}
+	var opts *sql.TxOptions
+	if j.writer.OBRoute.Proxy != 0 {
+		// Refuse an outstanding SET TRANSACTION instead of overwriting it.
+		j.isolation, _, err = obTxState(ctx, j.conn, 0, "ob_tx_binding")
+		if err != nil {
+			j.phase, j.structureStage = "structure", "ob_tx_binding"
+			return err
+		}
+		opts = &sql.TxOptions{Isolation: j.isolation}
+		if err = r.control.checkTime(ctx); err != nil {
+			return err
+		}
+		if blocked.Load() {
+			j.peerStopped = true
+			return ErrBeforeStatement
+		}
+	}
 	j.phase = "begin"
-	tx, err := j.conn.BeginTx(ctx, nil)
+	tx, err := j.conn.BeginTx(ctx, opts)
 	if err != nil {
 		return sessionError(ctx, ErrWrite)
 	}
@@ -439,8 +457,19 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		j.structureStage = "ob_batch_pin"
 		return err
 	}
+	var pinned uint64
+	if opts != nil {
+		if pinned, err = j.checkTxBinding(ctx, 0, "ob_tx_binding"); err != nil {
+			j.structureStage = "ob_tx_binding"
+			return err
+		}
+	}
 	if _, j.structureStage, err = obRecheck(ctx, tx, &j.writer, r.req.Plan); err != nil {
 		return err
+	}
+	if opts != nil && pinned != j.writer.ConnectionID {
+		j.structureStage = "ob_backend_mismatch"
+		return ErrIdentity
 	}
 	// Only the serial admission loop accesses waveIDs. Never authorize two
 	// slots claiming the same pinned backend, even if their proxy IDs differ.
@@ -497,6 +526,12 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return ErrBeforeStatement
 	}
 	// Revalidate after the potentially slow durable registration.
+	if j.batch.Writer.OBRoute.Proxy != 0 {
+		if _, err = j.checkTxBinding(ctx, j.batch.Writer.OBRoute.Backend, "ob_tx_binding"); err != nil {
+			j.structureStage = "ob_tx_binding"
+			return err
+		}
+	}
 	route, routeErr := readOBTxRoute(ctx, tx, "ob_tx_route_read")
 	if routeErr != nil {
 		j.phase, j.structureStage = "structure", "ob_tx_route_read"
@@ -526,6 +561,20 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	if err != nil && !errors.Is(err, ErrPartialBatch) {
 		err = sessionError(ctx, ErrWrite)
+	}
+	// A provider that reroutes the DELETE itself must not get a commit
+	// or a receipt. Keep phase execute so rollback uncertainty still freezes.
+	if err == nil && route.Proxy != 0 {
+		after, probeErr := readOBTxRoute(ctx, tx, "ob_tx_commit_route")
+		if probeErr == nil && after != route {
+			probeErr = ErrIdentity
+		}
+		if probeErr == nil {
+			_, probeErr = j.checkTxBinding(ctx, route.Backend, "ob_tx_commit_route")
+		}
+		if probeErr != nil {
+			j.structureStage, err = "ob_tx_commit_route", probeErr
+		}
 	}
 	if err == nil {
 		err = r.control.checkTime(ctx)
