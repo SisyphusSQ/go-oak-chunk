@@ -161,6 +161,10 @@ func checkOBWriter(ctx context.Context, c *sql.Conn, w *Session, plan OBPlan) (p
 	if err != nil {
 		return OBPlan{}, "ob_tx_binding", false, err
 	}
+	p, stage, err = obCatalogRecheck(ctx, c, w, plan)
+	if err != nil {
+		return OBPlan{}, stage, true, err
+	}
 	tx, err := c.BeginTx(ctx, &sql.TxOptions{Isolation: level})
 	if err != nil {
 		return OBPlan{}, "ob_init_begin", false, obIdentityError(ctx, "ob_init_begin", err)
@@ -181,16 +185,31 @@ func checkOBWriter(ctx context.Context, c *sql.Conn, w *Session, plan OBPlan) (p
 	if err != nil {
 		return OBPlan{}, "ob_tx_binding", false, err
 	}
-	p, stage, err = obRecheck(ctx, tx, w, plan)
+	firstRoute, err := readOBTxRoute(ctx, tx, "ob_route_read")
 	if err != nil {
-		if stage == "ob_proxy_changed" {
-			stage = "ob_registered_route"
-		}
-		return OBPlan{}, stage, false, err
+		return OBPlan{}, "ob_route_read", false, err
 	}
-	if w.ConnectionID != id {
+	if firstRoute.Proxy != w.OBRoute.Proxy {
+		return OBPlan{}, "ob_registered_route", false, ErrIdentity
+	}
+	if firstRoute.Backend != id {
 		return OBPlan{}, "ob_backend_mismatch", false, ErrIdentity
 	}
+	got, err := obInspectSession(ctx, tx, p.Spec.Target, w.Worker)
+	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			return OBPlan{}, detail.stage, false, err
+		}
+		return OBPlan{}, "ob_batch_identity", false, err
+	}
+	if got.Target != p.Spec.Target || got.Worker != w.Worker {
+		return OBPlan{}, "ob_writer_mismatch", false, ErrIdentity
+	}
+	if got.ConnectionID != id {
+		return OBPlan{}, "ob_backend_mismatch", false, ErrIdentity
+	}
+	w.ConnectionID, w.OBRoute = firstRoute.Backend, firstRoute
 	if _, err = j.checkTxBinding(ctx, id, "ob_tx_binding"); err != nil {
 		return OBPlan{}, "ob_tx_binding", false, err
 	}

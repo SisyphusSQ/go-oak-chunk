@@ -20,19 +20,21 @@ WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.TABLE_TYPE='BASE TABLE'
 AND UPPER(t.ENGINE) IN ('OCEANBASE','INNODB') ORDER BY c.ORDINAL_POSITION`
 	obPrimarySQL = `SELECT SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,COLLATION FROM information_schema.STATISTICS
 WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX`
-	obIndexSQL = `SELECT s.INDEX_NAME,s.SEQ_IN_INDEX,s.COLUMN_NAME,i.idx_id,
-(s.COMMENT='VALID' AND s.IS_VISIBLE='YES' AND s.INDEX_TYPE='BTREE' AND s.COLLATION='A' AND s.SUB_PART IS NULL)
-FROM information_schema.STATISTICS s
-INNER JOIN oceanbase.DBA_PART_INDEXES p ON s.INDEX_NAME=p.INDEX_NAME AND s.TABLE_SCHEMA=p.OWNER AND s.TABLE_NAME=p.TABLE_NAME
-INNER JOIN (SELECT INDEX_NAME,MIN(TABLE_ID) idx_id FROM oceanbase.DBA_OB_TABLE_LOCATIONS
-WHERE DATABASE_NAME=? AND TABLE_TYPE='INDEX' AND DATA_TABLE_ID=? GROUP BY INDEX_NAME HAVING COUNT(DISTINCT TABLE_ID)=1) i ON i.INDEX_NAME=s.INDEX_NAME
-WHERE s.TABLE_SCHEMA=? AND s.TABLE_NAME=? AND p.LOCALITY='LOCAL' ORDER BY s.INDEX_NAME,s.SEQ_IN_INDEX`
-	obTabletsSQL = `SELECT p.PARTITION_NAME,p.PARTITION_METHOD,p.PARTITION_EXPRESSION,p.SUBPARTITION_NAME,
-MIN(l.TABLET_ID),COUNT(DISTINCT l.TABLET_ID)
-FROM information_schema.PARTITIONS p LEFT JOIN oceanbase.DBA_OB_TABLE_LOCATIONS l
-ON p.TABLE_SCHEMA=l.DATABASE_NAME AND p.TABLE_NAME=l.TABLE_NAME AND p.PARTITION_NAME=l.PARTITION_NAME
-AND l.TABLE_TYPE='USER TABLE' AND l.TABLE_ID=? WHERE p.TABLE_SCHEMA=? AND p.TABLE_NAME=?
-GROUP BY p.PARTITION_NAME,p.PARTITION_METHOD,p.PARTITION_EXPRESSION,p.SUBPARTITION_NAME ORDER BY p.PARTITION_NAME`
+	obLocalIndexSQL = `SELECT INDEX_NAME FROM oceanbase.DBA_PART_INDEXES
+WHERE OWNER=? AND TABLE_NAME=? AND LOCALITY='LOCAL'`
+	obIndexIDSQL = `SELECT INDEX_NAME,MIN(TABLE_ID) idx_id,COUNT(DISTINCT TABLE_ID)
+FROM oceanbase.DBA_OB_TABLE_LOCATIONS
+WHERE DATABASE_NAME=? AND TABLE_TYPE='INDEX' AND DATA_TABLE_ID=? GROUP BY INDEX_NAME`
+	obIndexColsSQL = `SELECT INDEX_NAME,SEQ_IN_INDEX,COLUMN_NAME,
+(COMMENT='VALID' AND IS_VISIBLE='YES' AND INDEX_TYPE='BTREE' AND COLLATION='A' AND SUB_PART IS NULL)
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`
+	obPartitionsSQL = `SELECT PARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION,SUBPARTITION_NAME
+FROM information_schema.PARTITIONS
+WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_NAME`
+	obTabletLocsSQL = `SELECT PARTITION_NAME,MIN(TABLET_ID),COUNT(DISTINCT TABLET_ID)
+FROM oceanbase.DBA_OB_TABLE_LOCATIONS
+WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=? GROUP BY PARTITION_NAME`
 )
 
 func obSpec(s Spec) error {
@@ -42,29 +44,47 @@ func obSpec(s Spec) error {
 	return validateSpecFor(s, s.Strategy)
 }
 
+func obCheckSafety(ctx context.Context, q mysqlQuery, t Target) error {
+	var account string
+	if err := q.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account); err != nil {
+		return obReadFailure(ctx, "ob_init_account", ErrIdentity, err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(account))) != t.AccountDigest {
+		return ErrIdentity
+	}
+	user, host, ok := strings.Cut(account, "@")
+	if !ok || user == "" || host == "" || strings.ContainsAny(user+host, "'\x60\\\x00\r\n@") {
+		return ErrIdentity
+	}
+	grantee := "'" + user + "'@'" + host + "'"
+	var visible, triggers, unsafe, access int
+	if err := q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe); err != nil {
+		return obReadFailure(ctx, "ob_init_safety", ErrStructure, err)
+	}
+	if visible != 1 || access != 1 || triggers != 0 || unsafe != 0 {
+		return ErrStructure
+	}
+	return nil
+}
+
+func obCloseRows(ctx context.Context, stage string, rows *sql.Rows, kind, cause error) error {
+	cerr := rows.Close()
+	if cerr != nil {
+		return obReadFailure(ctx, stage, kind, errors.Join(cause, cerr))
+	}
+	if cause != nil {
+		return obReadFailure(ctx, stage, kind, cause)
+	}
+	return kind
+}
+
 func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	if err := obSpec(s); err != nil {
 		return OBPlan{}, err
 	}
 	t := s.Target
-	var account string
-	if err := q.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account); err != nil {
-		return OBPlan{}, obReadFailure(ctx, "ob_init_account", ErrIdentity, err)
-	}
-	if fmt.Sprintf("%x", sha256.Sum256([]byte(account))) != t.AccountDigest {
-		return OBPlan{}, ErrIdentity
-	}
-	user, host, ok := strings.Cut(account, "@")
-	if !ok || user == "" || host == "" || strings.ContainsAny(user+host, "'\x60\\\x00\r\n@") {
-		return OBPlan{}, ErrIdentity
-	}
-	grantee := "'" + user + "'@'" + host + "'"
-	var visible, triggers, unsafe, access int
-	if err := q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe); err != nil {
-		return OBPlan{}, obReadFailure(ctx, "ob_init_safety", ErrStructure, err)
-	}
-	if visible != 1 || access != 1 || triggers != 0 || unsafe != 0 {
-		return OBPlan{}, ErrStructure
+	if err := obCheckSafety(ctx, q, t); err != nil {
+		return OBPlan{}, err
 	}
 	s.CutoffUTC = s.CutoffUTC.UTC()
 	s.Filters = slices.Clone(s.Filters)
@@ -83,10 +103,10 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		var c planColumn
 		var key string
 		if err := rows.Scan(&c.Name, &c.SQLType, &key, &c.Nullable, &c.Extra, &c.Collation, &c.MaxBytes, &c.Precision); err != nil {
-			return OBPlan{}, obReadFailure(ctx, "ob_init_columns", ErrStructure, err)
+			return OBPlan{}, obCloseRows(ctx, "ob_init_columns", rows, ErrStructure, err)
 		}
 		if len(cols) >= 4096 || c.Name == "" || cols[c.Name].Name != "" {
-			return OBPlan{}, ErrStructure
+			return OBPlan{}, obCloseRows(ctx, "ob_init_columns", rows, ErrStructure, nil)
 		}
 		cols[c.Name] = c
 		if key == "PRI" {
@@ -124,14 +144,14 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		var ord int
 		var prefix sql.NullInt64
 		if err := rows.Scan(&ord, &name, &prefix, &dir); err != nil {
-			return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, err)
 		}
 		if !sessionIdentifier.MatchString(name) || !keys[name] || ord != len(p.PK)+1 || prefix.Valid || dir != "A" {
-			return OBPlan{}, ErrStructure
+			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
 		}
 		c := cols[name]
 		if c.Nullable != "NO" || generated(c) || name != s.TimeColumn && !planPK(c) {
-			return OBPlan{}, ErrStructure
+			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
 		}
 		p.PK = append(p.PK, c.Column)
 		delete(keys, name)
@@ -163,7 +183,46 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 
 func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error) {
 	t := p.Spec.Target
-	rows, err := q.QueryContext(ctx, obIndexSQL, t.Schema, t.TableID, t.Schema, t.Table)
+	localRows, err := q.QueryContext(ctx, obLocalIndexSQL, t.Schema, t.Table)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	defer localRows.Close()
+	localIdx := map[string]bool{}
+	for localRows.Next() {
+		var index string
+		if err := localRows.Scan(&index); err != nil {
+			return "", obCloseRows(ctx, "ob_init_index", localRows, ErrStructure, err)
+		}
+		if index != "" {
+			localIdx[index] = true
+		}
+	}
+	if err := errors.Join(localRows.Err(), localRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+
+	idRows, err := q.QueryContext(ctx, obIndexIDSQL, t.Schema, t.TableID)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	defer idRows.Close()
+	idxID := map[string]int64{}
+	for idRows.Next() {
+		var index string
+		var physical, count int64
+		if err := idRows.Scan(&index, &physical, &count); err != nil {
+			return "", obCloseRows(ctx, "ob_init_index", idRows, ErrStructure, err)
+		}
+		if count == 1 && physical > 0 && index != "" {
+			idxID[index] = physical
+		}
+	}
+	if err := errors.Join(idRows.Err(), idRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+
+	rows, err := q.QueryContext(ctx, obIndexColsSQL, t.Schema, t.Table)
 	if err != nil {
 		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 	}
@@ -181,11 +240,14 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	for rows.Next() {
 		var index string
 		var col sql.NullString
-		var physical int64
 		var n int
 		var good sql.NullBool
-		if err := rows.Scan(&index, &n, &col, &physical, &good); err != nil {
-			return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+		if err := rows.Scan(&index, &n, &col, &good); err != nil {
+			return "", obCloseRows(ctx, "ob_init_index", rows, ErrStructure, err)
+		}
+		physical := idxID[index]
+		if !localIdx[index] || physical <= 0 {
+			continue
 		}
 		if index != name {
 			if valid {
@@ -205,39 +267,75 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		return "", ErrStructure
 	}
 	p.Index, p.IndexID, p.Prefix = name, id, fields
-	rows, err = q.QueryContext(ctx, obTabletsSQL, t.TableID, t.Schema, t.Table)
+
+	partRows, err := q.QueryContext(ctx, obPartitionsSQL, t.Schema, t.Table)
 	if err != nil {
 		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
 	}
-	defer rows.Close()
+	defer partRows.Close()
 	p.Partitions = nil
 	p.Tablets = map[string]int64{}
-	seen := map[int64]bool{}
+	partSeen := map[string]bool{}
 	var shape string
-	for rows.Next() {
+	for partRows.Next() {
 		var part, method, expr string
 		var sub sql.NullString
-		var tablet, count int64
-		if err := rows.Scan(&part, &method, &expr, &sub, &tablet, &count); err != nil {
-			return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+		if err := partRows.Scan(&part, &method, &expr, &sub); err != nil {
+			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, err)
 		}
-		if method == "" || expr == "" || sub.Valid || count != 1 || tablet < 1 || seen[tablet] || !sessionIdentifier.MatchString(part) || p.Tablets[part] != 0 || len(p.Partitions) >= 8192 {
-			return "", ErrStructure
+		if method == "" || expr == "" || sub.Valid || !sessionIdentifier.MatchString(part) || partSeen[part] || len(p.Partitions) >= 8192 {
+			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, nil)
 		}
 		next := method + "\x00" + expr
 		if shape != "" && shape != next {
-			return "", ErrStructure
+			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, nil)
 		}
 		shape = next
-		seen[tablet] = true
-		p.Tablets[part] = tablet
+		partSeen[part] = true
 		p.Partitions = append(p.Partitions, part)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	if err := errors.Join(partRows.Err(), partRows.Close()); err != nil {
 		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
 	}
 	if len(p.Partitions) == 0 {
 		return "", ErrStructure
+	}
+
+	locRows, err := q.QueryContext(ctx, obTabletLocsSQL, t.Schema, t.Table, t.TableID)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	defer locRows.Close()
+	type tabletLoc struct {
+		id    int64
+		count int64
+	}
+	locs := map[string]tabletLoc{}
+	for locRows.Next() {
+		var part string
+		var tablet, count int64
+		if err := locRows.Scan(&part, &tablet, &count); err != nil {
+			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, err)
+		}
+		if _, dup := locs[part]; dup {
+			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, nil)
+		}
+		locs[part] = tabletLoc{id: tablet, count: count}
+	}
+	if err := errors.Join(locRows.Err(), locRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if len(locs) != len(p.Partitions) {
+		return "", ErrStructure
+	}
+	seen := map[int64]bool{}
+	for _, part := range p.Partitions {
+		loc, ok := locs[part]
+		if !ok || loc.count != 1 || loc.id < 1 || seen[loc.id] {
+			return "", ErrStructure
+		}
+		seen[loc.id] = true
+		p.Tablets[part] = loc.id
 	}
 	return shape, nil
 }

@@ -56,6 +56,32 @@ func obMatch(a, b OBPlan) bool {
 	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
 }
 
+func obCatalogRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan, string, error) {
+	got, err := obInspect(ctx, q, w.Target, w.Worker)
+	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) {
+			return OBPlan{}, detail.stage, err
+		}
+		return OBPlan{}, "ob_batch_identity", err
+	}
+	if got.Target != w.Target || got.Worker != w.Worker {
+		return OBPlan{}, "ob_writer_mismatch", sessionError(ctx, ErrIdentity)
+	}
+	fresh, err := obCatalog(ctx, q, p.Spec)
+	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			return OBPlan{}, detail.stage, sessionError(ctx, err)
+		}
+		return OBPlan{}, "ob_batch_catalog", sessionError(ctx, err)
+	}
+	if !obMatch(fresh, p) {
+		return OBPlan{}, "ob_batch_drift", ErrStructure
+	}
+	return fresh, "", nil
+}
+
 func obRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan, string, error) {
 	got, err := obInspect(ctx, q, w.Target, w.Worker)
 	if err != nil {
@@ -82,6 +108,10 @@ func obRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan,
 	w.ConnectionID, w.OBRoute = got.ConnectionID, route
 	fresh, err := obCatalog(ctx, q, p.Spec)
 	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			return OBPlan{}, detail.stage, sessionError(ctx, err)
+		}
 		return OBPlan{}, "ob_batch_catalog", sessionError(ctx, err)
 	}
 	if !obMatch(fresh, p) {
@@ -387,13 +417,16 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 		}
 		j.batch = Batch{ControlledBatch: b, Binding: r.req.Binding, Writer: j.writer, CandidateDigest: digest, Next: next}
 		out.NextNumber++
-		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
-		j.err = r.obAdmit(op, j, &blocked)
+		var op context.Context
+		var cancel context.CancelFunc
+		op, cancel, j.err = r.obAdmit(ctx, j, &blocked)
 		if j.err != nil {
 			if j.tx != nil && j.tx.Rollback() != nil {
 				j.err = errors.Join(j.err, ErrRollback)
 			}
-			cancel()
+			if cancel != nil {
+				cancel()
+			}
 			blocked.Store(true)
 			break
 		}
@@ -419,73 +452,151 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 	return r.obSettle(ctx, jobs, out)
 }
 
-func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
+func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) (op context.Context, cancel context.CancelFunc, err error) {
 	defer func() {
 		if recover() != nil {
 			err = ErrBeforeStatement
 		}
 	}()
-	if err = r.control.checkTime(ctx); err != nil {
-		return err
+	catalogCtx, catalogCancel := context.WithTimeout(parent, r.req.Remaining.Statement)
+	defer catalogCancel()
+	if err = r.control.checkTime(catalogCtx); err != nil {
+		return nil, nil, err
 	}
-	if err = r.hooks.BeforeBatch(ctx, copyBatch(j.batch)); err != nil {
-		return hookFailure{err}
+	if err = r.hooks.BeforeBatch(catalogCtx, copyBatch(j.batch)); err != nil {
+		return nil, nil, hookFailure{err}
 	}
-	if err = r.control.checkTime(ctx); err != nil {
-		return err
+	if err = r.control.checkTime(catalogCtx); err != nil {
+		return nil, nil, err
 	}
 	if blocked.Load() {
 		j.peerStopped = true
-		return ErrBeforeStatement
+		return nil, nil, ErrBeforeStatement
+	}
+	// Run full catalog recheck before BeginTx so heavy system-view reads neither
+	// consume the short write-transaction timeout nor trigger OB autonomous SQL
+	// that resets ob_proxy_set_trx_executed mid-transaction.
+	if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
+		j.phase, j.structureStage = "structure", stage
+		return nil, nil, recheckErr
+	}
+	if err = r.control.checkTime(catalogCtx); err != nil {
+		return nil, nil, err
+	}
+	catalogCancel()
+	op, cancel = context.WithTimeout(parent, r.req.Remaining.Statement)
+	if err = r.control.checkTime(op); err != nil {
+		return op, cancel, err
+	}
+	if blocked.Load() {
+		j.peerStopped = true
+		return op, cancel, ErrBeforeStatement
 	}
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
 		// Refuse an outstanding SET TRANSACTION instead of overwriting it.
-		j.isolation, err = obIdleIsolation(ctx, j.conn)
+		j.isolation, err = obIdleIsolation(op, j.conn)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
-			return err
+			return op, cancel, err
 		}
 		opts = &sql.TxOptions{Isolation: j.isolation}
-		if err = r.control.checkTime(ctx); err != nil {
-			return err
+		if err = r.control.checkTime(op); err != nil {
+			return op, cancel, err
 		}
 		if blocked.Load() {
 			j.peerStopped = true
-			return ErrBeforeStatement
+			return op, cancel, ErrBeforeStatement
 		}
 	}
 	j.phase = "begin"
-	tx, err := j.conn.BeginTx(ctx, opts)
+	tx, err := j.conn.BeginTx(op, opts)
 	if err != nil {
-		return sessionError(ctx, ErrWrite)
+		return op, cancel, sessionError(op, ErrWrite)
 	}
 	j.tx = tx
 	j.phase = "structure"
-	if err = pinPage(ctx, tx, r.req.Plan.Plan); err != nil {
+	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
 		j.structureStage = "ob_batch_pin"
-		return err
+		return op, cancel, err
 	}
 	var pinned uint64
 	if opts != nil {
-		if pinned, err = j.checkTxBinding(ctx, 0, "ob_tx_binding"); err != nil {
+		if pinned, err = j.checkTxBinding(op, 0, "ob_tx_binding"); err != nil {
 			j.structureStage = "ob_tx_binding"
-			return err
+			return op, cancel, err
 		}
 	}
-	if _, j.structureStage, err = obRecheck(ctx, tx, &j.writer, r.req.Plan); err != nil {
-		return err
+	got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
+	if err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			j.structureStage = detail.stage
+		} else {
+			j.structureStage = "ob_batch_identity"
+		}
+		return op, cancel, err
 	}
-	if opts != nil && pinned != j.writer.ConnectionID {
+	if got.Target != j.writer.Target || got.Worker != j.writer.Worker {
+		j.structureStage = "ob_writer_mismatch"
+		return op, cancel, sessionError(op, ErrIdentity)
+	}
+	if opts != nil && got.ConnectionID != pinned {
 		j.structureStage = "ob_backend_mismatch"
-		return ErrIdentity
+		return op, cancel, sessionError(op, ErrIdentity)
 	}
+	if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			j.structureStage = detail.stage
+		} else {
+			j.structureStage = "ob_table_read"
+		}
+		return op, cancel, err
+	}
+	if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
+		var detail *obIdentityFailure
+		if errors.As(err, &detail) && detail.stage != "" {
+			j.structureStage = detail.stage
+		} else if errors.Is(err, ErrIdentity) {
+			j.structureStage = "ob_batch_identity"
+		} else {
+			j.structureStage = "ob_batch_catalog"
+		}
+		return op, cancel, sessionError(op, err)
+	}
+	if opts != nil {
+		if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
+			j.structureStage = "ob_tx_binding"
+			return op, cancel, err
+		}
+	}
+	route, routeErr := readOBTxRoute(op, tx, "ob_route_read")
+	if routeErr != nil {
+		j.structureStage = "ob_route_read"
+		return op, cancel, routeErr
+	}
+	switch {
+	case route.Proxy != j.writer.OBRoute.Proxy:
+		j.structureStage = "ob_proxy_changed"
+		return op, cancel, sessionError(op, ErrIdentity)
+	case !j.writer.OBRoute.Matches(route):
+		j.structureStage = "ob_backend_changed"
+		return op, cancel, sessionError(op, ErrIdentity)
+	case route.Backend != got.ConnectionID:
+		j.structureStage = "ob_backend_mismatch"
+		return op, cancel, sessionError(op, ErrIdentity)
+	case opts != nil && route.Backend != pinned:
+		j.structureStage = "ob_backend_mismatch"
+		return op, cancel, sessionError(op, ErrIdentity)
+	}
+	j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	// Only the serial admission loop accesses waveIDs. Never authorize two
 	// slots claiming the same pinned backend, even if their proxy IDs differ.
 	if j.waveIDs != nil {
 		if j.waveIDs[j.writer.ConnectionID] {
 			j.structureStage = "ob_backend_duplicate"
-			return ErrIdentity
+			return op, cancel, ErrIdentity
 		}
 		j.waveIDs[j.writer.ConnectionID] = true
 	}
@@ -493,19 +604,19 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if blocked.Load() {
 		j.peerStopped = true
 		j.structureStage = "ob_batch_peer_stop"
-		return ErrBeforeStatement
+		return op, cancel, ErrBeforeStatement
 	}
 	j.guardEntered = true
 	// Until callback entry there cannot be a reservation for this job.
 	j.phase = "guard"
-	permit, err := r.hooks.BeforeStatement(ctx, copyBatch(j.batch))
+	permit, err := r.hooks.BeforeStatement(op, copyBatch(j.batch))
 	if err != nil {
-		return hookFailure{err}
+		return op, cancel, hookFailure{err}
 	}
 	if permit.Batch != j.batch.ControlledBatch || !permit.Registered || !permit.Authorized {
-		return ErrBeforeStatement
+		return op, cancel, ErrBeforeStatement
 	}
-	return r.control.checkTime(ctx)
+	return op, cancel, r.control.checkTime(op)
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
@@ -709,7 +820,7 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 
 func (j *obJob) identityNumber() uint16 {
 	var detail *obIdentityFailure
-	if errors.As(j.err, &detail) && detail.stage == j.structureStage {
+	if errors.As(j.err, &detail) && detail.number != 0 && (detail.stage == j.structureStage || j.structureStage == "ob_batch_catalog") {
 		return detail.number
 	}
 	return 0
