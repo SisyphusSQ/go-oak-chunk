@@ -204,6 +204,7 @@ type obJob struct {
 	waveIDs        map[uint64]bool
 	tx             *sql.Tx
 	isolation      sql.IsolationLevel
+	txID           uint64
 	guardEntered   bool
 	peerStopped    bool
 	structureStage string
@@ -440,7 +441,7 @@ func (r *obRun) obAdmit(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
 		// Refuse an outstanding SET TRANSACTION instead of overwriting it.
-		j.isolation, _, err = obTxState(ctx, j.conn, 0, "ob_tx_binding")
+		j.isolation, err = obIdleIsolation(ctx, j.conn)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
 			return err
