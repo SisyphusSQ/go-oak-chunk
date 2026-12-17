@@ -127,3 +127,48 @@ func TestOBBoundInvalidRegistration(t *testing.T) {
 		}
 	}
 }
+
+func TestOBProxyMarkerAfterSetTransaction(t *testing.T) {
+	f := obWriters(t, 2, true)
+	var idle, active atomic.Int32
+	f.probe = func(id int64, q string, in bool) error {
+		if strings.Contains(q, "@@SESSION.ob_proxy_set_trx_executed") && in {
+			return &mysql.MySQLError{Number: 4016, Message: "Internal error"}
+		}
+		if q == "SHOW PROXYSESSION VARIABLES ALL LIKE 'ob_proxy_set_trx_executed'" {
+			if in {
+				active.Add(1)
+			} else {
+				idle.Add(1)
+			}
+		}
+		return nil
+	}
+	runner, _, err := f.engine.NewBoundRun(context.Background(), f.conns, f.req, f.hooks)
+	if err != nil || idle.Load() != 2 || active.Load() != 4 {
+		t.Fatalf("init: idle=%d active=%d err=%v", idle.Load(), active.Load(), err)
+	}
+	out, err := runner.Run(context.Background())
+	if err != nil || out.ConfirmedRows != 4 || idle.Load() != 6 || active.Load() != 16 || f.commits.Load() != 4 {
+		t.Fatalf("batch: idle=%d active=%d rows=%d err=%v", idle.Load(), active.Load(), out.ConfirmedRows, err)
+	}
+}
+
+func TestOBProxyMarkerErrorDoesNotAuthorize(t *testing.T) {
+	for _, inTx := range []bool{false, true} {
+		f := obWriters(t, 2, true)
+		var calls atomic.Int32
+		f.probe = func(id int64, q string, in bool) error {
+			if id == 1 && q == obTxMarkerSQL && in == inTx {
+				calls.Add(1)
+				return &mysql.MySQLError{Number: 4016, Message: "private proxy error"}
+			}
+			return nil
+		}
+		runner, _, err := f.engine.NewBoundRun(context.Background(), f.conns, f.req, f.hooks)
+		stage, slot, number, _, closed := f.engine.InitializationRejection(err)
+		if runner != nil || !errors.Is(err, ErrIdentity) || strings.Contains(err.Error(), "private") || stage != "ob_tx_binding" || slot != 1 || number != 4016 || closed != inTx || calls.Load() != 1 || len(f.calls) != 0 || f.writes.Load() != 0 {
+			t.Fatalf("inTx=%t stage=%s slot=%d number=%d closed=%t err=%v", inTx, stage, slot, number, closed, err)
+		}
+	}
+}

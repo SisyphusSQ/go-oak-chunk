@@ -157,7 +157,7 @@ func probeOBWriter(parent context.Context, c *sql.Conn, w *Session, plan OBPlan,
 }
 
 func checkOBWriter(ctx context.Context, c *sql.Conn, w *Session, plan OBPlan) (p OBPlan, stage string, closed bool, err error) {
-	level, _, err := obTxState(ctx, c, 0, "ob_tx_binding")
+	level, err := obIdleIsolation(ctx, c)
 	if err != nil {
 		return OBPlan{}, "ob_tx_binding", false, err
 	}

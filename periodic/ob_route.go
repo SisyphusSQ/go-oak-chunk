@@ -103,35 +103,100 @@ func (r OBRoute) Matches(next OBRoute) bool {
 // MySQL driver sends SET TRANSACTION ISOLATION LEVEL before START TRANSACTION.
 // ODP routes a transaction with explicitly specified characteristics to
 // its coordinator. This is a routing request, never evidence of identity.
-const obTxStateSQL = "SELECT @@SESSION.tx_isolation,@@SESSION.ob_proxy_set_trx_executed,CONNECTION_ID()"
+//
+// OB 4.3.5 can return 4016 when evaluating the hidden @@SESSION marker
+// after SET TRANSACTION (including after rollback). Read the same flag from
+// the current ODP client session, without an explicit session ID. Independently
+// require the server's live transaction to stay pinned across all probes.
+const (
+	obTxStateSQL  = "SELECT @@SESSION.tx_isolation,CONNECTION_ID(),TRANS_ID,TRANS_STATE FROM oceanbase.GV$OB_PROCESSLIST WHERE ID=CONNECTION_ID()"
+	obTxMarkerSQL = "SHOW PROXYSESSION VARIABLES ALL LIKE 'ob_proxy_set_trx_executed'"
+)
 
-func obTxState(ctx context.Context, q mysqlQuery, specified int, stage string) (sql.IsolationLevel, uint64, error) {
-	var name string
-	var flag int
-	var backend uint64
-	if err := q.QueryRowContext(ctx, obTxStateSQL).Scan(&name, &flag, &backend); err != nil || flag != specified || backend == 0 {
-		return 0, 0, obIdentityError(ctx, stage, err)
+type obTxBinding struct {
+	isolation sql.IsolationLevel
+	backend   uint64
+	txID      uint64
+}
+
+// QueryRow would silently accept a second match (including a user variable
+// or a LIKE wildcard match). Require exactly one row and one result set.
+func obBindingRow(ctx context.Context, q mysqlQuery, query string, dest ...any) error {
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return errors.Join(ErrIdentity, rows.Err())
+	}
+	if err = rows.Scan(dest...); err != nil {
+		return err
+	}
+	if rows.Next() || rows.NextResultSet() {
+		return ErrIdentity
+	}
+	return rows.Err()
+}
+
+func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding, error) {
+	var b obTxBinding
+	var name, state string
+	if err := obBindingRow(ctx, q, obTxStateSQL, &name, &b.backend, &b.txID, &state); err != nil {
+		return b, err
+	}
+	var warnings int
+	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil {
+		return b, err
+	}
+	if warnings != 0 || b.backend == 0 {
+		return b, ErrIdentity
 	}
 	switch strings.ToUpper(name) {
 	case "READ-COMMITTED":
-		return sql.LevelReadCommitted, backend, nil
+		b.isolation = sql.LevelReadCommitted
 	case "REPEATABLE-READ":
-		return sql.LevelRepeatableRead, backend, nil
+		b.isolation = sql.LevelRepeatableRead
 	case "SERIALIZABLE":
-		return sql.LevelSerializable, backend, nil
+		b.isolation = sql.LevelSerializable
+	default:
+		return b, ErrIdentity
 	}
-	return 0, 0, obIdentityError(ctx, stage, nil)
+	want := "0"
+	if active {
+		if b.txID == 0 || state != "ACTIVE" {
+			return b, ErrIdentity
+		}
+		want = "1"
+	} else if b.txID != 0 || state != "" {
+		return b, ErrIdentity
+	}
+
+	// ODP also lists user variables. Only the read-only session system variable is evidence.
+	var variable, value, source, modified, flags string
+	if err := obBindingRow(ctx, q, obTxMarkerSQL, &variable, &value, &source, &modified, &flags); err != nil {
+		return b, err
+	}
+	if variable != "ob_proxy_set_trx_executed" || value != want || source != "sys var" ||
+		strings.Join(strings.Fields(flags), " ") != "&& invisible && session_scope && readonly" {
+		return b, ErrIdentity
+	}
+	return b, nil
 }
 
-// A successful BeginTx alone does not establish that the proxy honored
-// the request. Check the server marker and the isolation on the live tx.
-func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string) (uint64, error) {
-	level, id, err := obTxState(ctx, j.tx, 1, stage)
+func obIdleIsolation(ctx context.Context, c *sql.Conn) (sql.IsolationLevel, error) {
+	b, err := readOBBinding(ctx, c, false)
 	if err != nil {
-		return 0, err
+		return 0, obIdentityError(ctx, "ob_tx_binding", err)
 	}
-	if level != j.isolation || backend != 0 && id != backend {
-		return 0, obIdentityError(ctx, stage, nil)
+	return b.isolation, nil
+}
+
+func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string) (uint64, error) {
+	b, err := readOBBinding(ctx, j.tx, true)
+	if err != nil || b.isolation != j.isolation || backend != 0 && b.backend != backend || j.txID != 0 && b.txID != j.txID {
+		return 0, obIdentityError(ctx, stage, err)
 	}
-	return id, nil
+	j.txID = b.txID
+	return b.backend, nil
 }

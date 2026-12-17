@@ -35,6 +35,7 @@ type obFixture struct {
 
 func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 	var inTx, pinned, participant, executed bool
+	var lastQuery string
 	var probes int
 	s := &mysqlScript{}
 	var isolation driver.IsolationLevel
@@ -66,7 +67,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		if f.fault == "probe_rollback" || f.fault == "probe_both" || f.fault == "peer_rollback" && id == 2 {
 			return errors.New("private rollback error")
 		}
-		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback" || f.fault == "commit_drift_rollback") {
+		if pinned && (f.fault == "pin_rollback" || f.fault == "rollback" || f.fault == "commit_drift_rollback" || f.fault == "commit_tx_changed_rollback") {
 			return errors.New("rollback failed")
 		}
 		return nil
@@ -110,6 +111,8 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		return driver.RowsAffected(1), nil
 	}
 	s.query = func(q string, args []driver.NamedValue) (driver.Rows, error) {
+		previous := lastQuery
+		lastQuery = q
 		if f.probe != nil {
 			if err := f.probe(id, q, inTx); err != nil {
 				return nil, err
@@ -129,10 +132,6 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			if pinned && f.fault == "duplicate_backend" {
 				backend = 11
 			}
-			flag := 0
-			if inTx && isolation != 0 {
-				flag = 1
-			}
 			name := "READ-COMMITTED"
 			switch f.fault {
 			case "unknown_isolation":
@@ -141,26 +140,10 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				if inTx {
 					name = "REPEATABLE-READ"
 				}
-			case "pending_transaction":
-				flag = 1
-			case "ignored_options":
-				flag = 0
-			case "commit_binding_lost":
-				if executed {
-					flag = 0
-				}
-			case "lost_binding":
-				if probes > 0 {
-					flag = 0
-				}
 			case "pin_backend_drift":
 				if inTx {
 					backend++
 				}
-			case "binding_error":
-				return nil, &mysql.MySQLError{Number: 4012, Message: "private binding"}
-			case "binding_missing":
-				return row(name, nil, backend)
 			case "repeatable":
 				name = "REPEATABLE-READ"
 			case "serial":
@@ -172,7 +155,74 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 					f.t.Errorf("isolation=%d, expected %s", isolation, name)
 				}
 			}
-			return row(name, flag, backend)
+			txid, state := int64(0), ""
+			if inTx {
+				txid, state = id+1000, "ACTIVE"
+			}
+			switch f.fault {
+			case "stale_tx":
+				if !inTx {
+					txid, state = 1001, "ACTIVE"
+				}
+			case "missing_tx":
+				txid = 0
+			case "ended_tx":
+				state = ""
+			case "tx_changed":
+				if inTx && probes > 0 {
+					txid++
+				}
+			case "commit_tx_changed", "commit_tx_changed_rollback":
+				if executed {
+					txid++
+				}
+			case "multiple_states":
+				v := []driver.Value{name, backend, txid, state}
+				return mysqlRows("iso,id,tx,state", v, v), nil
+			}
+			return row(name, backend, txid, state)
+		case q == obTxMarkerSQL:
+			const columns = "variable_name,value,info,modified_type,sys_variable_flag"
+			val := "0"
+			if inTx && isolation != 0 {
+				val = "1"
+			}
+			v := []driver.Value{"ob_proxy_set_trx_executed", val, "sys var", "cold modified vars", " && invisible && session_scope && readonly"}
+			switch f.fault {
+			case "pending_transaction":
+				v[1] = "1"
+			case "ignored_options":
+				v[1] = "0"
+			case "commit_binding_lost":
+				if executed {
+					v[1] = "0"
+				}
+			case "lost_binding":
+				if probes > 0 && inTx {
+					v[1] = "0"
+				}
+			case "binding_error":
+				return nil, &mysql.MySQLError{Number: 4012, Message: "private binding"}
+			case "binding_missing":
+				v[1] = nil
+			case "marker_empty":
+				return mysqlRows(columns), nil
+			case "marker_duplicate":
+				return mysqlRows(columns, v, v), nil
+			case "marker_user":
+				v[2] = "user var"
+			case "marker_wildcard":
+				v[0] = "obXproxyXsetXtrxXexecuted"
+			case "marker_malformed":
+				v[1] = "01"
+			case "marker_flags":
+				v[4] = " && session_scope"
+			case "commit_marker_error":
+				if executed {
+					return nil, &mysql.MySQLError{Number: 4016, Message: "private marker"}
+				}
+			}
+			return mysqlRows(columns, v), nil
 		case q == obRouteSQL:
 			if f.fault == "acquire_mismatch" {
 				return row(id+1, 1, id+100)
@@ -377,7 +427,8 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(0, 1, 0)
 		case q == "SHOW COUNT(*) WARNINGS":
-			if f.fault == "observer_warning" || pinned && (f.fault == "warning" || f.fault == "late_warning" && probes > 1) {
+			if f.fault == "observer_warning" || previous == obTxStateSQL && f.fault == "binding_warning" ||
+				previous == obRouteSQL && pinned && (f.fault == "warning" || f.fault == "late_warning" && probes > 1) {
 				return row(1)
 			}
 			return row(0)
@@ -815,7 +866,12 @@ func TestOBMetadataRoute(t *testing.T) {
 }
 
 func TestOBProxyBindingRefusals(t *testing.T) {
-	for _, fault := range []string{"unknown_isolation", "changed_isolation", "pending_transaction", "ignored_options", "lost_binding", "binding_error", "binding_missing", "pin_backend_drift", "ignored_pin"} {
+	for _, fault := range []string{
+		"unknown_isolation", "changed_isolation", "pending_transaction", "ignored_options", "lost_binding",
+		"binding_error", "binding_missing", "binding_warning", "pin_backend_drift", "ignored_pin",
+		"missing_tx", "ended_tx", "stale_tx", "tx_changed", "multiple_states",
+		"marker_empty", "marker_duplicate", "marker_user", "marker_wildcard", "marker_malformed", "marker_flags",
+	} {
 		t.Run(fault, func(t *testing.T) {
 			f := obWriters(t, 1, true)
 			f.fault = fault
@@ -827,7 +883,7 @@ func TestOBProxyBindingRefusals(t *testing.T) {
 			if fault == "pin_backend_drift" || fault == "ignored_pin" {
 				stage = "ob_backend_mismatch"
 			}
-			if !errors.Is(err, ErrIdentity) || out.StructureStage != stage || out.StructureBatch != 1 || guarded != (fault == "lost_binding") || out.Dispositions[1].BeforeGuard == guarded || out.Frozen || f.writes.Load() != 0 || f.commits.Load() != 0 || len(f.receipts) != 0 || strings.Contains(err.Error(), "private") {
+			if !errors.Is(err, ErrIdentity) || out.StructureStage != stage || out.StructureBatch != 1 || guarded != (fault == "lost_binding" || fault == "tx_changed") || out.Dispositions[1].BeforeGuard == guarded || out.Frozen || f.writes.Load() != 0 || f.commits.Load() != 0 || len(f.receipts) != 0 || strings.Contains(err.Error(), "private") {
 				t.Fatalf("guarded=%t stage=%s err=%v", guarded, out.StructureStage, err)
 			}
 			if fault == "binding_error" && out.StructureErrorNumber != 4012 {
@@ -838,12 +894,12 @@ func TestOBProxyBindingRefusals(t *testing.T) {
 }
 
 func TestOBProxyPrecommitRefusals(t *testing.T) {
-	for _, fault := range []string{"commit_drift", "commit_probe_error", "commit_drift_rollback", "commit_binding_lost"} {
+	for _, fault := range []string{"commit_drift", "commit_probe_error", "commit_drift_rollback", "commit_binding_lost", "commit_tx_changed", "commit_tx_changed_rollback", "commit_marker_error"} {
 		t.Run(fault, func(t *testing.T) {
 			f := obWriters(t, 1, true)
 			f.fault = fault
 			out, err := f.obRun()
-			lost := fault == "commit_drift_rollback"
+			lost := fault == "commit_drift_rollback" || fault == "commit_tx_changed_rollback"
 			want := RolledBack
 			if lost {
 				want = Unknown
