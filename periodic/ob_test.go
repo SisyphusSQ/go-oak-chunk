@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,16 @@ import (
 	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
 	mysql "github.com/go-sql-driver/mysql"
 )
+
+type closeErrRows struct {
+	driver.Rows
+	err error
+}
+
+func (r closeErrRows) Close() error {
+	_ = r.Rows.Close()
+	return r.err
+}
 
 type obFixture struct {
 	proxy                         bool
@@ -34,13 +45,13 @@ type obFixture struct {
 }
 
 func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
-	var inTx, pinned, participant, executed bool
+	var inTx, pinned, participant, executed, markerDropped bool
 	var lastQuery string
 	var probes int
 	s := &mysqlScript{}
 	var isolation driver.IsolationLevel
 	s.beginOpts = func(opts driver.TxOptions) error {
-		participant, executed, probes = false, false, 0
+		participant, executed, markerDropped, probes = false, false, false, 0
 		isolation = opts.Isolation
 		if opts.ReadOnly {
 			return errors.New("unexpected read-only")
@@ -184,7 +195,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		case q == obTxMarkerSQL:
 			const columns = "variable_name,value,info,modified_type,sys_variable_flag"
 			val := "0"
-			if inTx && isolation != 0 {
+			if inTx && isolation != 0 && !markerDropped {
 				val = "1"
 			}
 			v := []driver.Value{"ob_proxy_set_trx_executed", val, "sys var", "cold modified vars", " && invisible && session_scope && readonly"}
@@ -294,7 +305,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row("5.7.25-OceanBase_CE-v4.3.5.6", tenant, "test@%", "app", id, int64(1), "")
 		case q == obTenantSQL:
-			if inTx && f.fault == "tenant_read" {
+			if f.fault == "tenant_read" && len(f.calls) > 0 {
 				return nil, &mysql.MySQLError{Number: 4012, Message: "private"}
 			}
 			if f.fault == "catalog" {
@@ -302,7 +313,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(1)
 		case q == obLimitsSQL:
-			if inTx && f.fault == "autocommit" {
+			if (f.fault == "autocommit" && len(f.calls) > 0) || (f.fault == "autocommit_intx" && inTx) {
 				return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(0))
 			}
 			return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1))
@@ -312,14 +323,20 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			if pinned && (f.fault == "metadata_route" && isolation == 0 || f.fault == "ignored_pin") {
 				participant = true
 			}
-			if f.fault == "table" && inTx {
+			if inTx && f.fault == "tableid_drops_marker" {
+				markerDropped = true
+			}
+			if (f.fault == "table" && len(f.calls) > 0) || (f.fault == "table_intx" && inTx) {
 				return row(int64(111))
 			}
 			return row(int64(42))
 		case q == "SELECT CURRENT_USER()":
 			return row("test@%")
 		case q == planSafetyQuery:
-			if f.fault == "trigger" && inTx {
+			if inTx && f.fault == "safety_drops_marker" {
+				markerDropped = true
+			}
+			if (f.fault == "trigger" && len(f.calls) > 0) || (f.fault == "trigger_intx" && inTx) {
 				return row(1, 1, 1, 0)
 			}
 			return row(1, 1, 0, 0)
@@ -335,18 +352,55 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				data = append(data, []driver.Value{2, "tag", nil, "A"})
 			}
 			return mysqlRows("seq,col,prefix,direction", data...), nil
-		case q == obIndexSQL:
-			return row("ix_ts", 1, "ts", 71, true)
-		case q == obTabletsSQL:
+		case q == obLocalIndexSQL:
+			if f.fault == "no_local_index" {
+				return mysqlRows("idx"), nil
+			}
+			if f.fault == "multi_local_index" {
+				return mysqlRows("idx", []driver.Value{"ix_bad"}, []driver.Value{"ix_ts"}), nil
+			}
+			return row("ix_ts")
+		case q == obIndexIDSQL:
+			if f.fault == "ambiguous_index_id" {
+				return row("ix_ts", int64(71), int64(2))
+			}
+			if f.fault == "multi_local_index" {
+				return mysqlRows("idx,id,cnt", []driver.Value{"ix_bad", int64(70), int64(1)}, []driver.Value{"ix_ts", int64(71), int64(1)}), nil
+			}
+			return row("ix_ts", int64(71), int64(1))
+		case q == obIndexColsSQL:
+			if f.fault == "multi_local_index" {
+				return mysqlRows("idx,seq,col,good",
+					[]driver.Value{"ix_bad", 1, "tenant", true},
+					[]driver.Value{"ix_ts", 1, "ts", true}), nil
+			}
+			return row("ix_ts", 1, "ts", true)
+		case q == obPartitionsSQL:
+			parts := [][]driver.Value{{"p0", "HASH", "id", nil}, {"p1", "HASH", "id", nil}}
+			for i := len(parts); i < f.writers; i++ {
+				parts = append(parts, []driver.Value{fmt.Sprintf("p%d", i), "HASH", "id", nil})
+			}
+			return mysqlRows("part,method,expr,sub", parts...), nil
+		case q == obTabletLocsSQL:
 			tablet := int64(90)
-			if f.fault == "tablet" && inTx {
+			if f.fault == "tablet" && (len(f.calls) > 0 || f.proxy) {
 				tablet++
 			}
-			parts := [][]driver.Value{{"p0", "HASH", "id", nil, tablet, 1}, {"p1", "HASH", "id", nil, 95, 1}}
-			for i := len(parts); i < f.writers; i++ {
-				parts = append(parts, []driver.Value{fmt.Sprintf("p%d", i), "HASH", "id", nil, int64(94 + i), 1})
+			locs := [][]driver.Value{{"p0", tablet, 1}, {"p1", 95, 1}}
+			for i := len(locs); i < f.writers; i++ {
+				locs = append(locs, []driver.Value{fmt.Sprintf("p%d", i), int64(94 + i), 1})
 			}
-			return mysqlRows("part,method,expr,sub,id,count", parts...), nil
+			if f.fault == "extra_tablet_part" {
+				locs = append(locs, []driver.Value{"p_extra", int64(999), 1})
+			}
+			if f.fault == "dup_tablet_part" {
+				locs = append(locs, []driver.Value{"p0", int64(91), 1})
+			}
+			if f.fault == "dup_tablet_part_close_err" {
+				locs = append(locs, []driver.Value{"p0", int64(91), 1})
+				return closeErrRows{Rows: mysqlRows("part,id,count", locs...), err: io.ErrUnexpectedEOF}, nil
+			}
+			return mysqlRows("part,id,count", locs...), nil
 		case strings.HasPrefix(q, "EXPLAIN "):
 			op := "|ID|OPERATOR|NAME|EST.ROWS|EST.TIME(us)|\n"
 			n := 0
@@ -371,6 +425,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			return row(1)
 		case strings.HasSuffix(q, "LIMIT 0 FOR UPDATE"):
 			pinned = true
+			if f.fault == "metadata_route" && isolation == 0 || f.fault == "ignored_pin" {
+				participant = true
+			}
 			if f.fault == "pin_rollback" {
 				return nil, ErrIdentity
 			}
@@ -746,7 +803,10 @@ func TestOBStructurePeerStop(t *testing.T) {
 	f.onPin = func() { blocked.Store(true) }
 	jobs[0].effect = NoWrite // Set by obDispatch before opening the transaction.
 	jobs[0].batch.Number = 1
-	err = r.obAdmit(ctx, &jobs[0], &blocked)
+	_, cancel, err := r.obAdmit(ctx, &jobs[0], &blocked)
+	if cancel != nil {
+		defer cancel()
+	}
 	if jobs[0].tx != nil {
 		_ = jobs[0].tx.Rollback()
 	}
@@ -794,7 +854,11 @@ func TestOBBlockedBeforeRegistration(t *testing.T) {
 		t.Fatal(e)
 	}
 	j := obJob{effect: NoWrite, phase: "prepare", batch: Batch{ControlledBatch: oak.ControlledBatch{Number: 2}}}
-	j.err = r.(*obRun).obAdmit(ctx, &j, &blocked)
+	_, cancel, err := r.(*obRun).obAdmit(ctx, &j, &blocked)
+	if cancel != nil {
+		defer cancel()
+	}
+	j.err = err
 	if called || !errors.Is(j.err, ErrBeforeStatement) {
 		t.Fatal("unexpected entry")
 	}

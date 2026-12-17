@@ -49,22 +49,25 @@ func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 			e.cause = errors.Join(e.cause, cause)
 		}
 	}
-	if errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, driver.ErrInvalidConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, driver.ErrInvalidConn) || errors.Is(err, driver.ErrPktSync) || errors.Is(err, driver.ErrPktSyncMul) || errors.Is(err, driver.ErrMalformPkt) || errors.Is(err, driver.ErrBusyBuffer) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		e.cause = errors.Join(e.cause, sql.ErrConnDone)
 	}
 	var server *driver.MySQLError
 	if errors.As(err, &server) {
 		e.number = server.Number
+	} else if err != nil && !errors.Is(e.cause, sql.ErrConnDone) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrRollback) && !errors.Is(err, ErrCommitUnknown) && !errors.Is(err, ErrIdentity) && !errors.Is(err, ErrStructure) && !errors.Is(err, ErrPlan) {
+		// Unknown transport or driver errors can leave connection state ambiguous.
+		e.cause = errors.Join(e.cause, sql.ErrConnDone)
 	}
 	return e
 }
 
-func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
+func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
 	if strings.TrimSpace(t.Resource) == "" || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
 		return Session{}, ErrIdentity
 	}
 	var variable, mode, version, account, schema, sqlMode, zone string
-	var tenant, table, query, trx, idle, lock int64
+	var tenant, query, trx, idle, lock int64
 	var id uint64
 	var fk, autocommit int
 	if err := q.QueryRowContext(ctx, "SHOW VARIABLES LIKE 'ob_compatibility_mode'").Scan(&variable, &mode); err != nil {
@@ -78,13 +81,6 @@ func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Sess
 	}
 	if !obRelease.MatchString(version) || tenant <= 1000 || tenant%2 != 0 || t.ServerUUID != "ob-tenant:bound-target:"+strconv.FormatInt(tenant, 10) || schema != t.Schema || id == 0 || fk != 1 || strings.Contains(strings.ToUpper(sqlMode), "ANSI_QUOTES") {
 		return Session{}, obIdentityError(ctx, "ob_session_mismatch", nil)
-	}
-	var tenants int
-	if err := q.QueryRowContext(ctx, obTenantSQL, tenant).Scan(&tenants); err != nil {
-		return Session{}, obIdentityError(ctx, "ob_tenant_read", err)
-	}
-	if tenants != 1 {
-		return Session{}, obIdentityError(ctx, "ob_tenant_mismatch", nil)
 	}
 	if err := q.QueryRowContext(ctx, obLimitsSQL).Scan(&zone, &query, &trx, &idle, &lock, &autocommit); err != nil {
 		return Session{}, obIdentityError(ctx, "ob_limits_read", err)
@@ -103,18 +99,48 @@ func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Sess
 	if t.AccountDigest != "" && hash != t.AccountDigest {
 		return Session{}, obIdentityError(ctx, "ob_account_mismatch", nil)
 	}
+	t.AccountDigest = hash
+	return Session{Target: t, ConnectionID: id, Worker: worker}, nil
+}
+
+func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
+	session, err := obInspectSession(ctx, q, t, worker)
+	if err != nil {
+		return Session{}, err
+	}
+	tenantRaw := strings.TrimPrefix(t.ServerUUID, "ob-tenant:bound-target:")
+	tenant, err := strconv.ParseInt(tenantRaw, 10, 64)
+	if err != nil || tenant <= 1000 {
+		return Session{}, obIdentityError(ctx, "ob_session_mismatch", nil)
+	}
+	var tenants int
+	if err := q.QueryRowContext(ctx, obTenantSQL, tenant).Scan(&tenants); err != nil {
+		return Session{}, obIdentityError(ctx, "ob_tenant_read", err)
+	}
+	if tenants != 1 {
+		return Session{}, obIdentityError(ctx, "ob_tenant_mismatch", nil)
+	}
+	key, err := obCheckTableID(ctx, q, session.Target)
+	if err != nil {
+		return Session{}, err
+	}
+	session.Target.TableID = key
+	return session, nil
+}
+
+func obCheckTableID(ctx context.Context, q mysqlQuery, t Target) (string, error) {
+	var table int64
 	if err := q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table).Scan(&table); err != nil {
-		return Session{}, obIdentityError(ctx, "ob_table_read", err)
+		return "", obIdentityError(ctx, "ob_table_read", err)
 	}
 	if table <= 0 {
-		return Session{}, obIdentityError(ctx, "ob_table_missing", nil)
+		return "", obIdentityError(ctx, "ob_table_missing", nil)
 	}
 	key := strconv.FormatInt(table, 10)
 	if t.TableID != "" && key != t.TableID {
-		return Session{}, obIdentityError(ctx, "ob_table_mismatch", nil)
+		return "", obIdentityError(ctx, "ob_table_mismatch", nil)
 	}
-	t.TableID, t.AccountDigest = key, hash
-	return Session{Target: t, ConnectionID: id, Worker: worker}, nil
+	return key, nil
 }
 
 // Acquire verifies a pinned session without changing settings or taking an
