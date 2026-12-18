@@ -376,7 +376,7 @@ func planIndexes(ctx context.Context, q mysqlQuery, t Target, fields int) (map[s
 		}
 		indexes[name] = append(prior, col.String)
 	}
-	if rows.Err() != nil || len(indexes["PRIMARY"]) != 1 {
+	if rows.Err() != nil || len(indexes["PRIMARY"]) < 1 || len(indexes["PRIMARY"]) > 8 {
 		return nil, ErrStructure
 	}
 	return indexes, nil
@@ -409,9 +409,54 @@ func planPKWithin(c planColumn, textLimit int) bool {
 	return false
 }
 
+// A collation may make distinct byte strings equal in an index prefix.
+// Only the columns used in the SQL continuation can break a time tie.
+func mysqlOrderPart(name, clock string, prefix []string) bool {
+	return !strings.EqualFold(name, clock) && !slices.ContainsFunc(prefix, func(v string) bool { return strings.EqualFold(v, name) })
+}
+
+func mysqlOrderSuffix(pk []string, clock string, prefix []string) []string {
+	var suffix []string
+	for _, name := range pk {
+		if mysqlOrderPart(name, clock, prefix) {
+			suffix = append(suffix, name)
+		}
+	}
+	return suffix
+}
+
+func mysqlPlanKeys(s Spec, names []string, cols map[string]planColumn) ([]Column, error) {
+	var keys []Column
+	var size int
+	seen := make(map[string]bool)
+	for _, name := range names {
+		lower := strings.ToLower(name)
+		c, ok := cols[lower]
+		if !ok || seen[lower] || c.Nullable != "NO" {
+			return nil, ErrStructure
+		}
+		seen[lower] = true
+		if strings.EqualFold(name, s.TimeColumn) {
+			// planColumns already checked the temporal type and precision.
+			if len(names) == 1 || s.Target.unixClock() {
+				return nil, ErrStructure
+			}
+		} else if !planPK(c) {
+			return nil, ErrStructure
+		} else if mysqlIntegerBits(c.SQLType) == 0 {
+			size += c.MaxBytes
+			if size > 2048 {
+				return nil, ErrStructure
+			}
+		}
+		keys = append(keys, c.Column)
+	}
+	return keys, nil
+}
+
 // InnoDB appends the PK to a secondary index. A different intervening
 // suffix destroys (time, PK) order and cannot use this keyset path.
-func choosePlanIndex(s Spec, indexes map[string][]string, pk string) (string, []string) {
+func choosePlanIndex(s Spec, indexes map[string][]string, pk []string) (string, []string) {
 	eq := map[string]bool{}
 	for _, f := range s.Filters {
 		if f.Op == "=" && len(f.Values) == 1 && f.Values[0] != "" {
@@ -423,7 +468,9 @@ func choosePlanIndex(s Spec, indexes map[string][]string, pk string) (string, []
 	for name, cols := range indexes {
 		for i, col := range cols {
 			if strings.EqualFold(col, s.TimeColumn) {
-				if i+1 < len(cols) && !strings.EqualFold(cols[i+1], pk) {
+				suffix := mysqlOrderSuffix(pk, col, cols[:i])
+				explicit := cols[i+1:]
+				if len(explicit) > len(suffix) || !slices.EqualFunc(explicit, suffix[:len(explicit)], strings.EqualFold) {
 					break
 				}
 				if best == "" || i > len(prefix) || i == len(prefix) && name < best {
@@ -432,7 +479,7 @@ func choosePlanIndex(s Spec, indexes map[string][]string, pk string) (string, []
 				}
 				break
 			}
-			if !eq[strings.ToLower(col)] || strings.EqualFold(col, pk) {
+			if !eq[strings.ToLower(col)] || len(pk) == 1 && strings.EqualFold(col, pk[0]) {
 				break
 			}
 		}
@@ -473,11 +520,11 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if err != nil {
 		return Plan{}, sessionError(ctx, err)
 	}
-	pk := cols[strings.ToLower(indexes["PRIMARY"][0])]
-	if !planPK(pk) {
-		return Plan{}, ErrStructure
+	pk, err := mysqlPlanKeys(s, indexes["PRIMARY"], cols)
+	if err != nil {
+		return Plan{}, err
 	}
-	index, prefix := choosePlanIndex(s, indexes, pk.Name)
+	index, prefix := choosePlanIndex(s, indexes, indexes["PRIMARY"])
 	if index == "" {
 		return Plan{}, ErrStructure
 	}
@@ -486,11 +533,15 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	for i := range s.Filters {
 		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
 	}
-	p := Plan{Spec: s, Version: s.mysqlVersion(), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: []Column{pk.Column}, Index: index, Prefix: prefix}
+	p := Plan{Spec: s, Version: s.mysqlVersion(), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: pk, Index: index, Prefix: prefix}
 	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
 		return Plan{}, ErrStructure
 	}
-	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, pk.Name, index, indexes[index])
+	var keyShape any = p.PK
+	if len(p.PK) == 1 {
+		keyShape = p.PK[0].Name
+	}
+	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index])
 	if err != nil {
 		return Plan{}, err
 	}

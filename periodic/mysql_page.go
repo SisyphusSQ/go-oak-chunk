@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +41,17 @@ func pageTimestamp(value any) (time.Time, error) {
 // The same native type is used for keyset continuation, row locks and DELETE.
 // A decimal key must be canonical; never compare via floating point.
 func pageKey(pk Column, key []byte) (any, error) {
+	// Other dialects retain the non-empty key contract.
 	if len(key) == 0 {
+		return nil, ErrCursor
+	}
+	return mysqlPageKey(pk, key)
+}
+
+// Scan represents SQL NULL as nil. Empty CHAR, VARCHAR and VARBINARY
+// values are legitimate keys and must remain non-nil through binding.
+func mysqlPageKey(pk Column, key []byte) (any, error) {
+	if key == nil {
 		return nil, ErrCursor
 	}
 	typ := strings.ToLower(pk.SQLType)
@@ -58,7 +69,7 @@ func pageKey(pk Column, key []byte) (any, error) {
 		}
 		return nil, ErrCursor
 	}
-	if len(key) > pk.MaxBytes {
+	if pk.MaxBytes < 1 || len(key) > pk.MaxBytes {
 		return nil, ErrCursor
 	}
 	kind, size, _ := strings.Cut(typ, "(")
@@ -90,26 +101,41 @@ func pageKey(pk Column, key []byte) (any, error) {
 }
 
 func validateCursor(p Plan, c Cursor) error {
-	if len(p.PK) != 1 || len(c.Key) != 1 || p.Time.Precision < 0 || p.Time.Precision > 6 {
+	if len(p.PK) < 1 || len(p.PK) > 8 || len(c.Key) != len(p.PK) || p.Time.Precision < 0 || p.Time.Precision > 6 {
 		return ErrCursor
 	}
 	if p.Spec.Target.unixClock() {
 		if _, err := p.unixCursor(c); err != nil {
 			return err
 		}
-		_, err := pageKey(p.PK[0], c.Key[0])
-		return err
+	} else {
+		unit := [...]int{1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3}
+		if c.TimeRule != "" || c.UnixTime != "" || !validBound(c.TimeUTC) || c.TimeUTC.Nanosecond()%unit[p.Time.Precision] != 0 || !c.TimeUTC.Before(p.Spec.CutoffUTC) {
+			return ErrCursor
+		}
 	}
-	if c.TimeRule != "" || c.UnixTime != "" {
-		return ErrCursor
+	for i, col := range p.PK {
+		if col.Name == p.Time.Name {
+			if len(p.PK) == 1 || p.Spec.Target.unixClock() || string(c.Key[i]) != p.wall(c.TimeUTC) {
+				return ErrCursor
+			}
+		} else if _, err := mysqlPageKey(col, c.Key[i]); err != nil {
+			return err
+		}
 	}
-	_, offset := c.TimeUTC.Zone()
-	unit := [...]int{1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3}
-	if offset != 0 || c.TimeUTC.Year() < 1000 || c.TimeUTC.Year() > 9999 || c.TimeUTC.Nanosecond()%unit[p.Time.Precision] != 0 || !c.TimeUTC.Before(p.Spec.CutoffUTC) {
-		return ErrCursor
+	return nil
+}
+
+func (p Plan) pageAdvances(prev, next Cursor) bool {
+	if prev.UnixTime != next.UnixTime || !prev.TimeUTC.Equal(next.TimeUTC) {
+		return pageAdvances(p.PK[0], prev, next)
 	}
-	_, err := pageKey(p.PK[0], c.Key[0])
-	return err
+	for i, col := range p.PK {
+		if mysqlOrderPart(col.Name, p.Time.Name, p.Prefix) && !bytes.Equal(prev.Key[i], next.Key[i]) {
+			return pageAdvances(col, Cursor{Key: prev.Key[i:]}, Cursor{Key: next.Key[i:]})
+		}
+	}
+	return false
 }
 
 // Text comparisons belong to MySQL: byte order is not the column collation.
@@ -125,8 +151,11 @@ func pageAdvances(pk Column, prev, next Cursor) bool {
 	if !next.TimeUTC.Equal(prev.TimeUTC) {
 		return next.TimeUTC.After(prev.TimeUTC)
 	}
-	a, _ := pageKey(pk, prev.Key[0])
-	b, _ := pageKey(pk, next.Key[0])
+	a, err := mysqlPageKey(pk, prev.Key[0])
+	b, nextErr := mysqlPageKey(pk, next.Key[0])
+	if err != nil || nextErr != nil {
+		return false
+	}
 	switch v := a.(type) {
 	case int64:
 		return b.(int64) > v
@@ -182,28 +211,77 @@ func explainPage(ctx context.Context, q mysqlQuery, index, query string, args []
 	return false, nil
 }
 
-func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit int) ([]Cursor, error) {
-	if limit < 1 || len(p.PK) != 1 {
-		return nil, ErrCandidate
+func mysqlTuple(n int) string { return "(?" + strings.Repeat(",?", n-1) + ")" }
+
+func (p Plan) pageSelect(after *Cursor, limit int) (string, []any, error) {
+	if limit < 1 || len(p.PK) < 1 || len(p.PK) > 8 || len(p.PK) == 1 && strings.EqualFold(p.PK[0].Name, p.Time.Name) {
+		return "", nil, ErrCandidate
 	}
-	pk, ts := quoted(p.PK[0].Name), quoted(p.Spec.TimeColumn)
 	clause, args, err := p.mysqlPredicate()
+	if err != nil {
+		return "", nil, err
+	}
+	if after != nil {
+		if err := validateCursor(p, *after); err != nil {
+			return "", nil, err
+		}
+	}
+	ts := quoted(p.Spec.TimeColumn)
+	pk := quoted(p.PK[0].Name)
+	indexHint := quoted(p.Index)
+	projection, order := pk+", "+ts, ts+", "+pk
+	if len(p.PK) == 1 {
+		if after != nil {
+			key, _ := mysqlPageKey(p.PK[0], after.Key[0])
+			t := p.mysqlAfter(*after)
+			clause += " AND (" + ts + " > ? OR (" + ts + " = ? AND " + pk + " > ?))"
+			args = append(args, t, t, key)
+		}
+	} else {
+		projection, order = ts, ts
+		names := make([]string, len(p.PK))
+		for i, col := range p.PK {
+			names[i] = col.Name
+			if col.Name != p.Time.Name {
+				projection += ", " + quoted(col.Name)
+			}
+		}
+		suffix := mysqlOrderSuffix(names, p.Time.Name, p.Prefix)
+		// With a PK equality prefix, MySQL 5.7 needs PRIMARY visible to
+		// recognize its constant key parts and avoid a filesort. EXPLAIN
+		// must still prove that the selected time index is actually used.
+		if p.Index != "PRIMARY" && slices.ContainsFunc(p.Prefix, func(v string) bool {
+			return slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(name, v) })
+		}) {
+			indexHint += ", `PRIMARY`"
+		}
+		if after != nil {
+			// MySQL 5.7 may scan the entire index for a row comparison
+			// alone. Expose the implied inclusive range to the optimizer.
+			clause += " AND " + ts + " >= ?"
+			args = append(args, p.mysqlAfter(*after), p.mysqlAfter(*after))
+		}
+		for _, name := range suffix {
+			order += ", " + quoted(name)
+			if after != nil {
+				i := slices.Index(names, name)
+				key, _ := mysqlPageKey(p.PK[i], after.Key[i])
+				args = append(args, key)
+			}
+		}
+		if after != nil {
+			clause += " AND (" + order + ") > " + mysqlTuple(1+len(suffix))
+		}
+	}
+	query := "SELECT " + projection + " FROM " + pageTable(p) + " FORCE INDEX (" + indexHint + ") WHERE " + clause + " ORDER BY " + order + " LIMIT ?"
+	return query, append(args, limit), nil
+}
+
+func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit int) ([]Cursor, error) {
+	query, args, err := p.pageSelect(after, limit)
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + pk + ", " + ts + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + clause
-
-	if after != nil {
-		if err := validateCursor(p, *after); err != nil {
-			return nil, err
-		}
-		key, _ := pageKey(p.PK[0], after.Key[0])
-		t := p.mysqlAfter(*after)
-		query += " AND (" + ts + " > ? OR (" + ts + " = ? AND " + pk + " > ?))"
-		args = append(args, t, t, key)
-	}
-	query += " ORDER BY " + ts + ", " + pk + " LIMIT ?"
-	args = append(args, limit)
 	empty, err := explainPage(ctx, q, p.Index, query, args)
 	if err != nil || empty {
 		return nil, err
@@ -217,19 +295,30 @@ func readPage(ctx context.Context, q mysqlQuery, p Plan, after *Cursor, limit in
 	seen := make(map[string]bool, limit)
 	prev := after
 	for rows.Next() {
-		var key []byte
+		keys := make([][]byte, len(p.PK))
 		var stamp any
-		if len(page) == limit || rows.Scan(&key, &stamp) != nil || seen[string(key)] {
+		dest := []any{&stamp}
+		if len(p.PK) == 1 {
+			dest = []any{&keys[0], &stamp}
+		} else {
+			for i, col := range p.PK {
+				if col.Name != p.Time.Name {
+					dest = append(dest, &keys[i])
+				}
+			}
+		}
+		if len(page) == limit || rows.Scan(dest...) != nil {
 			return nil, ErrCandidate
 		}
-		c, err := p.mysqlCandidate(key, stamp)
+		c, err := p.mysqlCandidate(keys, stamp)
 		if err != nil {
 			return nil, err
 		}
-		if prev != nil && !pageAdvances(p.PK[0], *prev, c) {
+		hash, err := planHash(c.Key)
+		if err != nil || seen[hash] || prev != nil && !p.pageAdvances(*prev, c) {
 			return nil, ErrCandidate
 		}
-		seen[string(key)] = true
+		seen[hash] = true
 		page = append(page, c)
 		prev = &page[len(page)-1]
 	}
@@ -249,19 +338,38 @@ func pinPage(ctx context.Context, tx *sql.Tx, p Plan) error {
 	return nil
 }
 
+func (p Plan) keyList() string {
+	cols := make([]string, len(p.PK))
+	for i, col := range p.PK {
+		cols[i] = quoted(col.Name)
+	}
+	return strings.Join(cols, ",")
+}
+
 func pageKeys(p Plan, page []Cursor) (string, []any, error) {
-	if len(page) == 0 {
+	n := len(p.PK)
+	if n < 1 || n > 8 || len(page) == 0 || len(page) > 40000/n {
 		return "", nil, ErrCandidate
 	}
-	args := make([]any, 0, len(page)+1)
+	args := make([]any, 0, len(page)*n+1)
 	for _, c := range page {
 		if err := validateCursor(p, c); err != nil {
 			return "", nil, err
 		}
-		k, _ := pageKey(p.PK[0], c.Key[0])
-		args = append(args, k)
+		for i, col := range p.PK {
+			if col.Name == p.Time.Name {
+				args = append(args, string(c.Key[i]))
+				continue
+			}
+			k, _ := mysqlPageKey(col, c.Key[i])
+			args = append(args, k)
+		}
 	}
-	return quoted(p.PK[0].Name) + " IN (?" + strings.Repeat(",?", len(page)-1) + ")", args, nil
+	if n == 1 {
+		return p.keyList() + " IN " + mysqlTuple(len(page)), args, nil
+	}
+	tuple := mysqlTuple(n)
+	return "(" + p.keyList() + ") IN (" + tuple + strings.Repeat(","+tuple, len(page)-1) + ")", args, nil
 }
 
 func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
@@ -271,23 +379,48 @@ func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
 	}
 	expected := make(map[string]bool, len(page))
 	for _, c := range page {
-		expected[string(c.Key[0])] = true
+		hash, err := planHash(c.Key)
+		if err != nil {
+			return ErrCandidate
+		}
+		expected[hash] = true
 	}
 	if len(expected) != len(page) {
 		return ErrCandidate
 	}
-	query := "SELECT " + quoted(p.PK[0].Name) + " FROM " + pageTable(p) + " FORCE INDEX (`PRIMARY`) WHERE " + clause + " LIMIT ? FOR UPDATE"
+	query := "SELECT " + p.keyList() + " FROM " + pageTable(p) + " FORCE INDEX (`PRIMARY`) WHERE " + clause + " LIMIT ? FOR UPDATE"
 	rows, err := tx.QueryContext(ctx, query, append(keys, len(page)+1)...)
 	if err != nil {
 		return ErrStructure
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var key string
-		if rows.Scan(&key) != nil || !expected[key] {
+		rowKey := make([][]byte, len(p.PK))
+		dest := make([]any, len(p.PK))
+		var stamp any
+		clock := -1
+		for i, col := range p.PK {
+			dest[i] = &rowKey[i]
+			if col.Name == p.Time.Name {
+				clock = i
+				dest[i] = &stamp
+			}
+		}
+		if rows.Scan(dest...) != nil {
 			return ErrStructure
 		}
-		delete(expected, key)
+		if clock >= 0 {
+			t, err := p.readClock(stamp)
+			if err != nil {
+				return ErrStructure
+			}
+			rowKey[clock] = []byte(p.wall(t))
+		}
+		hash, err := planHash(rowKey)
+		if err != nil || !expected[hash] {
+			return ErrStructure
+		}
+		delete(expected, hash)
 	}
 	// Concurrent removals are allowed. The caller accounts for actual effects.
 	if rows.Err() != nil || rows.Close() != nil {

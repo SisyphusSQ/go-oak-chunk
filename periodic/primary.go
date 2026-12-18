@@ -98,7 +98,7 @@ func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 		return Plan{}, sessionError(ctx, err)
 	}
 	pk := cols["id"]
-	if indexes["PRIMARY"][0] != "id" || pk.Name != "id" || !planPK(pk) || mysqlIntegerBits(pk.SQLType) == 0 {
+	if len(indexes["PRIMARY"]) != 1 || indexes["PRIMARY"][0] != "id" || pk.Name != "id" || !planPK(pk) || mysqlIntegerBits(pk.SQLType) == 0 {
 		return Plan{}, ErrStructure
 	}
 	s.CutoffUTC = s.CutoffUTC.UTC()

@@ -69,7 +69,15 @@ func startLocal(t *testing.T) localServer {
 		t.Fatal(err)
 	}
 	base := filepath.Dir(filepath.Dir(binary))
-	dir, err := os.MkdirTemp("/tmp", "goc-local-")
+	cache, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache = filepath.Join(cache, ".cache")
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(cache, "goc-local-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +180,7 @@ func (s localServer) plan(t *testing.T, spec Spec, cap int64) Plan {
 func (s localServer) writer(t *testing.T, p Plan) (*sql.Conn, MySQLRequest) {
 	t.Helper()
 	c := s.connect(t, "root", s.target.Schema)
-	if p.Spec.Target.unixClock() {
+	if p.Spec.Target.TimeRule != "" {
 		localExec(t, c, "SET time_zone='+08:00'")
 	}
 	w, err := (MySQLEngine{}).Acquire(context.Background(), c, p.Spec.Target, "isolated:"+p.Spec.Target.Table)
@@ -537,4 +545,262 @@ func localDeletes(t *testing.T, c *sql.Conn) int {
 		t.Fatal(err)
 	}
 	return value
+}
+
+func TestMySQLCompositeLocal(t *testing.T) {
+	s := startLocal(t)
+	ctx := context.Background()
+	localExec(t, s.admin, "SET time_zone='+08:00'")
+	spec := Spec{Target: s.target, Strategy: MySQLTime, TimeColumn: "consumed_at", CutoffUTC: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	spec.Target.TimeRule = BeijingUTCDatetime
+	spec.Target.Table = "gateway_segment"
+	localExec(t, s.admin, "CREATE TABLE gateway_segment(task_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, segment_index INT NOT NULL, consumed_at DATETIME(6), PRIMARY KEY(task_id,segment_index), KEY idx_ttl_consumed_at(consumed_at)) ENGINE=InnoDB")
+	stamp := "2025-12-31 23:59:59.123456"
+	localExec(t, s.admin, "INSERT INTO gateway_segment VALUES ('a',1,?),('a',2,?),('a',3,?),('b',1,?),('b',2,?),('c',1,?),('d',1,'2026-01-01'),('e',1,NULL)", stamp, stamp, stamp, stamp, stamp, stamp)
+	for i := 0; i < 40; i++ {
+		localExec(t, s.admin, "INSERT INTO gateway_segment VALUES ('retained',?,'2026-01-02')", i)
+	}
+	p := s.plan(t, spec, 10)
+	if p.Count.State != "exact" || p.Count.Rows != 6 || p.Index != "idx_ttl_consumed_at" || len(p.PK) != 2 {
+		t.Fatal("unexpected composite plan")
+	}
+	c, req := s.writer(t, p)
+	var events localEvents
+	req.Window = Window{Start: time.Now().UTC().Add(-time.Hour), End: time.Now().UTC().Add(-time.Minute)}
+	if out, err := localRunner(t, c, req, events.hooks()).Run(ctx); !errors.Is(err, ErrWindow) || out.CommittedRows != 0 {
+		t.Fatal("expired window", err)
+	}
+	req.Window = Window{Start: time.Now().UTC().Add(-time.Minute), End: time.Now().UTC().Add(time.Minute)}
+	*req.Remaining.Rows = 2
+	out, err := localRunner(t, c, req, events.hooks()).Run(ctx)
+	if err != nil || out.ConfirmedRows != 2 || out.DurableCursor == nil || string(out.DurableCursor.Key[0]) != "a" || string(out.DurableCursor.Key[1]) != "2" {
+		t.Fatal("first page", out.Phase, err)
+	}
+	req.Resume, req.NextNumber, req.Confirmed = out.DurableCursor, 2, 2
+	*req.Remaining.Rows = 10
+	hooks := events.hooks()
+	before := hooks.BeforeBatch
+	hooks.BeforeBatch = func(ctx context.Context, b Batch) error {
+		if b.Number == 2 {
+			localExec(t, s.admin, "DELETE FROM gateway_segment WHERE task_id='a' AND segment_index=3")
+		}
+		return before(ctx, b)
+	}
+	out, err = localRunner(t, c, req, hooks).Run(ctx)
+	if err != nil || out.Reason != oak.ControlledExhausted || out.ConfirmedRows != 5 || len(events.receipts) != 3 || events.receipts[1].AffectedRows != 1 || localInt(t, s.admin, "SELECT COUNT(*) FROM gateway_segment") != 42 || localInt(t, s.admin, "SELECT COUNT(*) FROM gateway_segment WHERE consumed_at < '2026-01-01'") != 0 {
+		t.Fatal("resume", out.Phase, out.ConfirmedRows, err)
+	}
+	localExec(t, s.admin, "ALTER TABLE gateway_segment RENAME INDEX idx_ttl_consumed_at TO idx_changed")
+	if _, err = (MySQLEngine{}).NewRun(ctx, c, req, hooks); !errors.Is(err, ErrPlan) {
+		t.Fatal("DDL drift", err)
+	}
+	if err = (MySQLEngine{}).Release(ctx, c, req.Writer); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ name, ddl, index string }{
+		{"fixed_prefix", "a INT,b INT,ts DATETIME(6) NOT NULL,PRIMARY KEY(a,b),KEY idx_a_ts(a,ts)", "idx_a_ts"},
+		{"clock_pk", "a INT,b INT,ts DATETIME(6),PRIMARY KEY(ts,b)", "PRIMARY"},
+		{"unix_pk", "a INT,b INT,ts BIGINT,PRIMARY KEY(a,b),KEY idx_ts(ts)", "idx_ts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := spec
+			sp.Target.Table, sp.TimeColumn = tc.name, "ts"
+			localExec(t, s.admin, "CREATE TABLE "+tc.name+"("+tc.ddl+") ENGINE=InnoDB")
+			if tc.name == "fixed_prefix" {
+				sp.Filters = []Filter{{"a", "=", "integer", []string{"7"}}}
+			}
+			var value any = stamp
+			if tc.name == "unix_pk" {
+				sp.Target.TimeRule = UnixMilliseconds
+				value = sp.unixCutoff() - 1
+			}
+			for i := 1; i <= 5; i++ {
+				localExec(t, s.admin, "INSERT INTO "+tc.name+" VALUES(7,?,?)", i, value)
+			}
+			if tc.name == "fixed_prefix" {
+				localExec(t, s.admin, "INSERT INTO fixed_prefix VALUES(8,1,?)", value)
+			}
+			var retained any = "2026-01-02"
+			if tc.name == "unix_pk" {
+				retained = sp.unixCutoff()
+			}
+			for i := 10; i < 50; i++ {
+				localExec(t, s.admin, "INSERT INTO "+tc.name+" VALUES(9,?,?)", i, retained)
+			}
+			plan := s.plan(t, sp, 10)
+			if plan.Index != tc.index || plan.Count.Rows != 5 {
+				t.Fatal("wrong index/count")
+			}
+			writer, r := s.writer(t, plan)
+			var ev localEvents
+			result, err := localRunner(t, writer, r, ev.hooks()).Run(ctx)
+			if err != nil || result.ConfirmedRows != 5 || result.Batches != 3 || localInt(t, s.admin, "SELECT COUNT(*) FROM "+tc.name+" WHERE a=7") != 0 {
+				t.Fatal("delete", result.Phase, err)
+			}
+			if tc.name == "fixed_prefix" && localInt(t, s.admin, "SELECT COUNT(*) FROM fixed_prefix WHERE a=8") != 1 {
+				t.Fatal("prefix scope")
+			}
+			if err = (MySQLEngine{}).Release(ctx, writer, r.Writer); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, ddl     string
+		primary, unix bool
+	}{
+		{"bad_suffix", "id INT,tenant_id INT,ts DATETIME,other_col INT,PRIMARY KEY(id,tenant_id),KEY bad(ts,other_col)", false, false},
+		{"bad_primary", "id INT,tenant_id INT,ts DATETIME,PRIMARY KEY(id,tenant_id)", true, false},
+		{"bad_unix", "ts BIGINT,id INT,PRIMARY KEY(ts,id)", false, true},
+	} {
+		sp := spec
+		sp.Target.Table, sp.TimeColumn = tc.name, "ts"
+		localExec(t, s.admin, "CREATE TABLE "+tc.name+"("+tc.ddl+") ENGINE=InnoDB")
+		count := CountRequest{Cap: 10, Timeout: 3 * time.Second}
+		if tc.unix {
+			sp.Target.TimeRule = UnixSeconds
+		}
+		if tc.primary {
+			sp.Strategy = MySQLPrimary
+			_, err = (PrimaryEngine{}).Plan(ctx, s.admin, sp, count)
+		} else {
+			_, err = (MySQLEngine{}).Plan(ctx, s.admin, sp, count)
+		}
+		if !errors.Is(err, ErrStructure) {
+			t.Fatal(tc.name, err)
+		}
+	}
+}
+
+func localPageExplain(t *testing.T, conn *sql.Conn, p Plan, after *Cursor) (string, string, string) {
+	t.Helper()
+	q, args, err := p.pageSelect(after, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.QueryContext(context.Background(), "EXPLAIN "+q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols, err := rows.Columns()
+	if err != nil || !rows.Next() {
+		t.Fatal("missing explain", err)
+	}
+	fields := make(map[string]*sql.NullString)
+	dest := make([]any, len(cols))
+	for i, name := range cols {
+		fields[name] = new(sql.NullString)
+		dest[i] = fields[name]
+	}
+	if err = rows.Scan(dest...); err != nil {
+		t.Fatal(err)
+	}
+	if err = rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return fields["key"].String, fields["type"].String, fields["Extra"].String
+}
+
+func TestMySQLKeyEdgesLocal(t *testing.T) {
+	s := startLocal(t)
+	ctx := context.Background()
+	base := Spec{Target: s.target, Strategy: MySQLTime, TimeColumn: "ts", CutoffUTC: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	for _, typ := range []string{"CHAR", "VARCHAR", "VARBINARY"} {
+		for _, multi := range []bool{false, true} {
+			table, key := "empty_"+strings.ToLower(typ), "b"
+			if multi {
+				table += "_multi"
+				key = "a,b"
+			}
+			t.Run(table, func(t *testing.T) {
+				spec := base
+				spec.Target.Table = table
+				localExec(t, s.admin, "CREATE TABLE "+table+"(a INT,b "+typ+"(16),ts DATETIME NOT NULL,PRIMARY KEY("+key+"), KEY idx_ts(ts)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+				localExec(t, s.admin, "INSERT INTO "+table+" VALUES (1,'','2020-01-01'),(1,'b','2020-01-01'),(1,'z','2030-01-01')")
+				p := s.plan(t, spec, 5)
+				c, req := s.writer(t, p)
+				var events localEvents
+				*req.Remaining.Rows = 1
+				out, err := localRunner(t, c, req, events.hooks()).Run(ctx)
+				if err != nil || out.ConfirmedRows != 1 || out.DurableCursor == nil {
+					t.Fatal("first empty key", err)
+				}
+				k := out.DurableCursor.Key[len(p.PK)-1]
+				if k == nil || len(k) != 0 {
+					t.Fatal("empty key not preserved")
+				}
+				req.Resume, req.NextNumber, req.Confirmed = out.DurableCursor, 2, 1
+				// On tiny tables 5.7 can prefer a full index scan on resume.
+				// Do not relax EXPLAIN even when the watermark is empty.
+				if _, access, _ := localPageExplain(t, s.admin, p, req.Resume); access == "index" {
+					if _, err := readPage(ctx, s.admin, p, req.Resume, 2); !errors.Is(err, ErrStructure) {
+						t.Fatal("full index scan admitted")
+					}
+				}
+				for i := 0; i < 40; i++ {
+					localExec(t, s.admin, "INSERT INTO "+table+" VALUES(2,?,'2030-01-01')", fmt.Sprint("keep", i))
+				}
+				localExec(t, s.admin, "ANALYZE TABLE "+table)
+				*req.Remaining.Rows = 4
+				out, err = localRunner(t, c, req, events.hooks()).Run(ctx)
+				if err != nil || out.ConfirmedRows != 2 || len(events.receipts) != 2 || localInt(t, s.admin, "SELECT COUNT(*) FROM "+table+" WHERE ts < '2026-01-01'") != 0 || localInt(t, s.admin, "SELECT COUNT(*) FROM "+table) != 41 {
+					t.Fatal("empty key resume", err, out.Phase, out.ConfirmedRows)
+				}
+				if err = (MySQLEngine{}).Release(ctx, c, req.Writer); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		retained int
+		extra    bool
+	}{
+		{"tiny", 0, false}, {"skew", 120, false}, {"tiny_extra", 0, true}, {"skew_extra", 120, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := "prefix_" + tc.name
+			spec := base
+			spec.Target.Table = table
+			spec.Filters = []Filter{{"a", "=", "string", []string{"foo"}}}
+			if tc.extra {
+				spec.Filters = append(spec.Filters, Filter{"flag", "=", "integer", []string{"1"}})
+			}
+			localExec(t, s.admin, "CREATE TABLE "+table+"(a VARCHAR(12) COLLATE utf8mb4_general_ci,b INT,ts DATETIME NOT NULL,flag INT, PRIMARY KEY(a,b),KEY idx_a_ts(a,ts)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+			localExec(t, s.admin, "INSERT INTO "+table+" VALUES('FOO',1,'2020-01-01',1),('foo ',2,'2020-01-01',1),('Foo',3,'2020-01-01',1),('bar',1,'2020-01-01',1)")
+			for i := 0; i < tc.retained; i++ {
+				localExec(t, s.admin, "INSERT INTO "+table+" VALUES('foo',?,'2030-01-01',1)", 10+i)
+			}
+			localExec(t, s.admin, "ANALYZE TABLE "+table)
+			p := s.plan(t, spec, 5)
+			if p.Index != "idx_a_ts" || p.Count.Rows != 3 {
+				t.Fatal("prefix plan")
+			}
+			var after *Cursor
+			for page := 1; page <= 2; page++ {
+				key, access, extra := localPageExplain(t, s.admin, p, after)
+				t.Logf("page %d key=%s type=%s extra=%s", page, key, access, extra)
+				got, err := readPage(ctx, s.admin, p, after, 2)
+				// The selective cases must actually read both pages through
+				// the time index. Only tiny tables may safely reject the plan.
+				unsafeOrder := strings.Contains(extra, "filesort") || strings.Contains(extra, "temporary")
+				if tc.retained > 0 && (key != p.Index || unsafeOrder) {
+					t.Fatalf("page %d: expected ordered access via %s, got %s (%s)", page, p.Index, key, extra)
+				}
+				if tc.retained == 0 && (key == "PRIMARY" || unsafeOrder) {
+					if !errors.Is(err, ErrStructure) || len(got) != 0 {
+						t.Fatal("unsafe access accepted")
+					}
+					return
+				}
+				if err != nil || len(got) != 3-page || string(got[0].Key[1]) != fmt.Sprint(2*page-1) {
+					t.Fatal("incorrect page", err)
+				}
+				after = &got[len(got)-1]
+			}
+		})
+	}
 }

@@ -268,3 +268,112 @@ func TestPageWindowAndLock(t *testing.T) {
 		})
 	}
 }
+
+func TestCompositeMySQLCursorAndBinding(t *testing.T) {
+	p := pageFixture()
+	p.PK = []Column{{Name: "tenant", SQLType: "int"}, p.Time, {Name: "b", SQLType: "varbinary(16)", MaxBytes: 16}}
+	p.Prefix = []string{"TENANT"}
+	ts := p.Spec.CutoffUTC.Add(-2*time.Second + 100*time.Microsecond)
+	first, err := p.mysqlCandidate([][]byte{[]byte("42"), nil, []byte("a")}, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := copyCursor(first)
+	next.Key[2] = []byte("b")
+	if !p.pageAdvances(first, next) || p.pageAdvances(next, first) || p.pageAdvances(first, first) {
+		t.Fatal("binary order")
+	}
+	q, args, err := p.pageSelect(&first, 2)
+	if err != nil || !strings.HasPrefix(q, "SELECT `ts`, `tenant`, `b` FROM") || !strings.Contains(q, "AND (`ts`, `b`) > (?,?) ORDER BY `ts`, `b` LIMIT ?") || !reflect.DeepEqual(args[len(args)-2], []byte("a")) {
+		t.Fatal("resume tuple", q, err)
+	}
+	in, keys, err := pageKeys(p, []Cursor{first, next})
+	if err != nil || in != "(`tenant`,`ts`,`b`) IN ((?,?,?),(?,?,?))" || len(keys) != 6 || keys[1] != p.wall(ts) || keys[0] != int64(42) {
+		t.Fatal("tuple binding", in, err)
+	}
+	if _, _, err := pageKeys(p, make([]Cursor, 13334)); !errors.Is(err, ErrCandidate) {
+		t.Fatal("parameter budget")
+	}
+	for i := range first.Key {
+		bad := copyCursor(first)
+		bad.Key[i] = nil
+		if !errors.Is(validateCursor(p, bad), ErrCursor) {
+			t.Fatal("malformed key", i)
+		}
+	}
+	p.Prefix = nil // With no fixed prefix the leading integer determines order.
+	next.Key[0] = []byte("41")
+	if p.pageAdvances(first, next) {
+		t.Fatal("earlier integer wins")
+	}
+}
+
+func TestCompositeMySQLLockIdentity(t *testing.T) {
+	p := pageFixture()
+	p.PK = []Column{{Name: "a", SQLType: "varbinary(8)", MaxBytes: 8}, {Name: "b", SQLType: "varbinary(8)", MaxBytes: 8}}
+	ts := p.Spec.CutoffUTC.Add(-time.Minute)
+	page := []Cursor{{TimeUTC: ts, Key: [][]byte{[]byte("a"), []byte("bc")}}, {TimeUTC: ts, Key: [][]byte{[]byte("ab"), []byte("c")}}}
+	for _, tc := range []struct {
+		name string
+		rows [][]driver.Value
+		want error
+	}{
+		{"framed", [][]driver.Value{{"ab", "c"}, {"a", "bc"}}, nil},
+		{"duplicate", [][]driver.Value{{"a", "bc"}, {"a", "bc"}}, ErrStructure},
+		{"wrong second column", [][]driver.Value{{"a", "c"}}, ErrStructure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newScriptConn(t, &mysqlScript{query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+				if !strings.Contains(q, "WHERE (`a`,`b`) IN ((?,?),(?,?)) LIMIT ? FOR UPDATE") || len(a) != 5 {
+					t.Fatal("incorrect lock predicate")
+				}
+				return mysqlRows("a,b", tc.rows...), nil
+			}})
+			tx, err := conn.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if err = lockPage(context.Background(), tx, p, page); !errors.Is(err, tc.want) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestMySQLFixedPrefixAndEmptyKey(t *testing.T) {
+	p := pageFixture()
+	p.PK = []Column{{Name: "a", SQLType: "varchar(8)", Collation: "utf8mb4_general_ci", MaxBytes: 32}, {Name: "b", SQLType: "int"}}
+	p.Prefix = []string{"A"}
+	prev := Cursor{TimeUTC: p.Spec.CutoffUTC.Add(-time.Second), Key: [][]byte{[]byte("FOO"), []byte("2")}}
+	next := copyCursor(prev)
+	next.Key[0] = []byte("foo")
+	for _, v := range []string{"1", "2", "3"} {
+		next.Key[1] = []byte(v)
+		if p.pageAdvances(prev, next) != (v == "3") {
+			t.Errorf("prefix hid suffix order %s", v)
+		}
+	}
+	p.Prefix = nil
+	for _, typ := range []string{"varchar(8)", "char(8)", "varbinary(8)"} {
+		p.PK[0].SQLType = typ
+		empty := copyCursor(prev)
+		empty.Key[0] = []byte{}
+		if validateCursor(p, empty) != nil || !p.pageAdvances(empty, prev) {
+			t.Errorf("valid empty %s rejected", typ)
+			continue
+		}
+		_, args, err := pageKeys(p, []Cursor{empty})
+		if err != nil || args[0] == nil || !reflect.DeepEqual(args[0], "") && !reflect.DeepEqual(args[0], []byte{}) {
+			t.Errorf("binding %s", typ)
+		}
+		empty.Key[0] = nil
+		if validateCursor(p, empty) == nil {
+			t.Error("SQL NULL accepted")
+		}
+	}
+	p.PK = []Column{p.Time}
+	if _, _, err := p.pageSelect(nil, 1); !errors.Is(err, ErrCandidate) {
+		t.Error("malformed temporal-only PK reached SQL")
+	}
+}
