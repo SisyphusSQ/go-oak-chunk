@@ -39,14 +39,27 @@ type OBRequest struct {
 	Confirmed  int64
 	// CandidateTimeout optionally bounds a candidate read independently.
 	CandidateTimeout time.Duration
+	// CatalogRecheckInterval optionally bounds how often full OB catalog,
+	// per-backend session/safety checks, and per-partition EXPLAIN rechecks
+	// repeat across waves. Zero preserves per-batch full rechecks. Max 1 minute.
+	CatalogRecheckInterval time.Duration
 }
 
 type OBHooks struct {
 	BeforeBatch     func(context.Context, Batch) error
 	BeforeStatement func(context.Context, Batch) (StatementPermit, error)
+	// BeforeStatementWave optionally replaces per-batch BeforeStatement calls.
+	// Called once per wave after all writers have opened and pinned their
+	// transactions in parallel. Must atomically authorize and register every
+	// batch in issue order and return matching StatementPermits.
+	BeforeStatementWave func(context.Context, []Batch) ([]StatementPermit, error)
 	// If OBReceiptDeferred(ctx) is true, persist evidence only. Never move
 	// global or per-partition checkpoints across a gap in issued numbers.
 	AfterCommit func(context.Context, Receipt) error
+	// AfterCommitWave optionally settles all receipts in a fully committed wave
+	// in one atomic call. Not used on partial-wave failures (which fall back to
+	// per-batch AfterCommit and OBReceiptDeferred).
+	AfterCommitWave func(context.Context, []Receipt) error
 }
 
 // OBResult.Pending records issued batches requiring reconciliation. A frozen
