@@ -14,6 +14,11 @@ const OBPrimary Strategy = "ob.primary.v1"
 // owns tenant routing, the platform lease, physical quarantine and close.
 type OBEngine struct{}
 
+// VerifiesProxyDeleteRoute advertises post-DELETE binding checks on every
+// proxy write attempt, including execution and affected-row failures.
+// Consumers must not infer this capability from the module version.
+func (OBEngine) VerifiesProxyDeleteRoute() bool { return true }
+
 type OBPlan struct {
 	Plan
 	Partitions []string
@@ -48,7 +53,7 @@ type OBHooks struct {
 // result cannot be resumed merely because old writer sessions have disappeared.
 type OBResult struct {
 	Result
-	// StructureBatch and StructureStage identify a concrete pre-delete
+	// StructureBatch and StructureStage identify a concrete binding or structure
 	// failure ahead of a peer stop. Last and Phase still govern recovery.
 	StructureBatch       int
 	StructureErrorNumber uint16 // Optional server number for StructureBatch only.

@@ -138,6 +138,12 @@ rejection, Stop/Wait and sanitized panic handling. Real MySQL acceptance is sepa
 
 `OBResult.StructureStage` 区分首次路由读取失败（`ob_route_read`）、后端与会话不一致（`ob_backend_mismatch`）、代理变化（`ob_proxy_changed`）、直连后端变化（`ob_backend_changed`）、同一轮并发写入复用后端（`ob_backend_duplicate`）以及登记后事务路由读取失败或变化（`ob_tx_route_read`、`ob_tx_route_changed`）。旧版的 `ob_writer_mismatch` 仍可能出现在历史记录中。路由读取仅保留驱动错误编号。以上失败均拒绝本批写入，不能据此判断其他批次是否提交。
 
+事务内驱动查询发生 panic 时，取消事务上下文，禁止在异常展开期间同步回滚。初始化不出具已关闭证明，批次阶段保留未决预留并冻结。正常失败仍须确认回滚，回滚 panic 视为结果未知。调用方应在驱动接口内拦截 panic 并隔离受损连接，不能仅凭上下文取消认定连接已停止。
+
+调用方通过可选方法 `OBEngine.VerifiesProxyDeleteRoute() bool` 检测代理 DELETE 失败后的事务复核能力。保留原有 OBAPI 接口。方法缺失或返回 false 时，调用方不能据此自动核销代理失败批次。多个分区的结果均未知时，保留首个未知结果的 Last 和 Phase，后续路由失败通过 PeerFailureBatch、PeerFailureStage 和匹配的 StructureErrorNumber 报告。
+
+代理写入尝试结束后，即使 DELETE 报错、受影响行数读取失败或与预期不符，也须在原语句时限内复核后端、代理会话和原事务绑定。复核失败时记录 ob_tx_commit_route，尝试回滚，批次结果保持 Unknown，整轮 Frozen。即使回滚返回成功也须保留该批预留并人工核对。并发批次按发放顺序核账，较早已确认的提交保留原水位，缺口之后的提交只登记延迟回执，禁止重放 DELETE。
+
 对于从第 1 批开始的新运行，调用方应等待 Run 和 Wait 结束，核对 NextNumber、Pending、Dispositions、回执和持久化登记。仅当唯一分配的首批在登记前拒绝、无写入、无回滚异常、无未决结果且所有连接已安全关闭时，才可据此结束本轮失败。不得将该判据用于接管旧运行。
 
 初始化时，`OBEngine.InitializationIdentityFailure(err)` 仅用于解释 Acquire 或 NewRun 返回的错误，返回安全阶段、驱动编号及身份拒绝是否已确认。路由探测回滚异常必须保留 ErrRollback，取消、超时和结果未知均不能作为已确认的拒绝。调用方还须独立验证本次为新运行、未调用 Run、未登记批次、无提交或待核结果、连接已安全关闭。已成功 Acquire 后由调用方拒绝登记路由的情形由调用方单独判断。旧版 SDK 缺少该方法时，初始化失败保持待核对。
