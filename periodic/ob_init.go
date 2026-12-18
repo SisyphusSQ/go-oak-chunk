@@ -170,6 +170,10 @@ func checkOBWriter(ctx context.Context, c *sql.Conn, w *Session, plan OBPlan) (p
 		return OBPlan{}, "ob_init_begin", false, obIdentityError(ctx, "ob_init_begin", err)
 	}
 	defer func() {
+		if recover() != nil {
+			p, stage, closed, err = OBPlan{}, "ob_init_probe", false, ErrRollback
+			return
+		}
 		if rb := tx.Rollback(); rb != nil {
 			if err == nil {
 				stage = "ob_init_rollback"

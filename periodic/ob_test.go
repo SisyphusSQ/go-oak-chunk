@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -31,6 +33,9 @@ type obFixture struct {
 	proxy                         bool
 	writers                       int
 	onPin                         func()
+	deleteResult                  func(int64) (driver.Result, error)
+	driftWriter                   int64
+	deleteRollbacks               atomic.Int32
 	probe                         func(int64, string, bool) error
 	t                             *testing.T
 	engine                        OBEngine
@@ -74,6 +79,15 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		return nil
 	}
 	s.rollback = func() error {
+		if executed {
+			f.deleteRollbacks.Add(1)
+			if f.fault == "panic_rollback" || f.fault == "panic_route_rollback" {
+				panic("private rollback panic")
+			}
+		}
+		if pinned && !executed && f.fault == "panic_admit_rollback" {
+			panic("private rollback panic")
+		}
 		inTx = false
 		if f.fault == "probe_rollback" || f.fault == "probe_both" || f.fault == "peer_rollback" && id == 2 {
 			return errors.New("private rollback error")
@@ -86,7 +100,10 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 	s.commit = func() error {
 		inTx = false
 		f.commits.Add(1)
-		if id == 1 && f.fault == "commit" {
+		if f.fault == "panic_commit" {
+			panic("private commit panic")
+		}
+		if id == 1 && (f.fault == "commit" || f.fault == "commit_and_probe") {
 			return errors.New("private")
 		}
 		return nil
@@ -102,7 +119,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		}
 		if f.rendezvous != nil {
 			now := f.active.Add(1)
-			if now == 2 {
+			if now == int32(f.writers) {
 				f.peak.Store(now)
 				close(f.rendezvous)
 			}
@@ -112,6 +129,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				f.t.Error("no overlapping writes")
 			}
 			f.active.Add(-1)
+		}
+		if f.deleteResult != nil {
+			return f.deleteResult(id)
 		}
 		if f.fault == "rollback" || f.fault == "write" {
 			return nil, errors.New("private")
@@ -235,6 +255,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return mysqlRows(columns, v), nil
 		case q == obRouteSQL:
+			if f.fault == "panic_route_init" || f.fault == "panic_bound_init" {
+				panic("private route probe")
+			}
 			if f.fault == "acquire_mismatch" {
 				return row(id+1, 1, id+100)
 			}
@@ -253,10 +276,33 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			if pinned {
 				probes++
+				if !executed && ((probes == 1 && f.fault == "panic_admit") || (probes == 2 && f.fault == "panic_prewrite")) {
+					panic("private pre-delete query")
+				}
+				if !executed && f.fault == "panic_admit_rollback" {
+					return nil, errors.New("private admission")
+				}
+				if executed && f.fault == "panic_route_rollback" {
+					return nil, &mysql.MySQLError{Number: 4016, Message: "private drift"}
+				}
+				if executed && f.fault == "commit_and_probe" && id == 2 {
+					return nil, &mysql.MySQLError{Number: 4016, Message: "private second probe"}
+				}
+				if executed && f.driftWriter == id {
+					return row(backend+1, 1, id+100)
+				}
 				switch f.fault {
 				case "commit_drift", "commit_drift_rollback":
 					if executed {
 						return row(backend+1, 1, id+100)
+					}
+				case "panic_query":
+					if executed {
+						panic("private query panic")
+					}
+				case "probe_panic":
+					if executed {
+						return nil, panicProbeError{}
 					}
 				case "commit_probe_error":
 					if executed {
@@ -964,11 +1010,7 @@ func TestOBProxyPrecommitRefusals(t *testing.T) {
 			f.fault = fault
 			out, err := f.obRun()
 			lost := fault == "commit_drift_rollback" || fault == "commit_tx_changed_rollback"
-			want := RolledBack
-			if lost {
-				want = Unknown
-			}
-			if err == nil || out.StructureStage != "ob_tx_commit_route" || out.Effect != want || out.Frozen != lost || errors.Is(err, ErrRollback) != lost || f.writes.Load() != 1 || f.commits.Load() != 0 || len(f.receipts) != 0 || out.ConfirmedRows != 0 || len(out.Cursors) != 0 || strings.Contains(err.Error(), "private") {
+			if !errors.Is(err, ErrIdentity) || !errors.Is(err, ErrCommitUnknown) || out.StructureStage != "ob_tx_commit_route" || out.Effect != Unknown || !out.Frozen || out.Dispositions[1].Effect != Unknown || errors.Is(err, ErrRollback) != lost || f.writes.Load() != 1 || f.commits.Load() != 0 || len(f.receipts) != 0 || out.ConfirmedRows != 0 || len(out.Cursors) != 0 || strings.Contains(err.Error(), "private") {
 				t.Fatalf("err=%v stage=%s effect=%v frozen=%t writes=%d", err, out.StructureStage, out.Effect, out.Frozen, f.writes.Load())
 			}
 		})
@@ -1152,5 +1194,270 @@ func TestOBAcquireIdentityDiagnostic(t *testing.T) {
 				t.Fatal(stage, n, confirmed, err)
 			}
 		})
+	}
+}
+
+// Raise after database/sql has returned the driver error, so the
+// synthetic driver does not strand database/sql's internal read lock.
+type panicProbeError struct{}
+
+func (panicProbeError) Error() string { return "private probe" }
+func (panicProbeError) Is(error) bool { panic("private probe") }
+
+func TestOBProxyDeleteFailureBoundary(t *testing.T) {
+	if !(OBEngine{}).VerifiesProxyDeleteRoute() {
+		t.Fatal("missing proxy guard")
+	}
+	for _, fault := range []string{"rollback", "deadline", "probe_panic"} {
+		t.Run(fault, func(t *testing.T) {
+			f := obWriters(t, 1, true)
+			f.fault = fault
+			var op context.Context
+			before := f.hooks.BeforeStatement
+			f.hooks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) {
+				op = ctx
+				return before(ctx, b)
+			}
+			if fault == "deadline" {
+				f.req.Remaining.Statement = 250 * time.Millisecond
+			}
+			f.deleteResult = func(int64) (driver.Result, error) {
+				if fault == "deadline" {
+					<-op.Done()
+				}
+				return nil, errors.New("private DELETE failure")
+			}
+			out, err := f.obRun()
+			if !errors.Is(err, ErrCommitUnknown) || !out.Frozen || out.Effect != Unknown || out.Dispositions[1].Effect != Unknown ||
+				len(out.Pending) != 1 || len(out.Cursors) != 0 || len(f.receipts) != 0 || f.writes.Load() != 1 || f.commits.Load() != 0 || strings.Contains(err.Error(), "private") {
+				t.Fatalf("unsafe disposition %v frozen=%t stage=%s", err, out.Frozen, out.StructureStage)
+			}
+			switch fault {
+			case "rollback":
+				if !errors.Is(err, ErrRollback) || !errors.Is(err, ErrWrite) || errors.Is(err, ErrIdentity) || out.StructureStage != "" || f.deleteRollbacks.Load() != 1 {
+					t.Fatalf("rollback failure: %v", err)
+				}
+			case "deadline":
+				if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrWrite) || out.StructureStage != "ob_tx_commit_route" {
+					t.Fatalf("lost deadline: %v", err)
+				}
+			case "probe_panic":
+				until := time.Now().Add(time.Second)
+				for f.deleteRollbacks.Load() == 0 && time.Now().Before(until) {
+					time.Sleep(time.Millisecond)
+				}
+				if f.deleteRollbacks.Load() != 1 || out.StructureStage != "ob_tx_commit_route" {
+					t.Fatal("lost cancellation or route stage")
+				}
+			}
+		})
+	}
+}
+
+func TestOBProxyDeleteFailureRoute(t *testing.T) {
+	for _, tc := range []struct {
+		fault  string
+		result driver.Result
+		cause  error
+		freeze bool
+	}{
+		{"stable", nil, ErrWrite, false},
+		{"commit_drift", nil, ErrWrite, true},
+		{"commit_tx_changed", nil, ErrWrite, true},
+		{"commit_binding_lost", nil, ErrWrite, true},
+		{"commit_probe_error", nil, ErrWrite, true},
+		{"commit_marker_error", nil, ErrWrite, true},
+		{"commit_drift_rollback", nil, ErrWrite, true},
+		{"commit_drift", driver.RowsAffected(2), ErrWrite, true},
+		{"commit_drift", driver.ResultNoRows, ErrWrite, true},
+		{"commit_drift", driver.RowsAffected(0), ErrPartialBatch, true},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			f := obWriters(t, 1, true)
+			if tc.cause == ErrPartialBatch {
+				spec := f.req.Plan.Spec
+				spec.RequireFullBatch = true
+				plan, err := f.engine.Plan(context.Background(), f.conns[0], spec, CountRequest{Cap: 1, Timeout: time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.req.Plan = plan
+				f.req.Binding.ApprovedDigest = plan.Digest
+			}
+			f.fault = tc.fault
+			f.deleteResult = func(int64) (driver.Result, error) {
+				if tc.result == nil {
+					return nil, errors.New("private server detail")
+				}
+				return tc.result, nil
+			}
+			out, err := f.obRun()
+			if !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private") || f.writes.Load() != 1 || f.commits.Load() != 0 || len(f.receipts) != 0 || len(out.Cursors) != 0 || len(out.Pending) != 1 || f.deleteRollbacks.Load() != 1 {
+				t.Fatalf("unsafe failure: err=%v pending=%d rollback=%d", err, len(out.Pending), f.deleteRollbacks.Load())
+			}
+			want := RolledBack
+			if tc.freeze {
+				want = Unknown
+			}
+			if out.Effect != want || out.Dispositions[1].Effect != want || out.Frozen != tc.freeze || errors.Is(err, ErrIdentity) != tc.freeze || errors.Is(err, ErrCommitUnknown) != tc.freeze || (out.StructureStage == "ob_tx_commit_route") != tc.freeze || errors.Is(err, ErrRollback) != (tc.fault == "commit_drift_rollback") {
+				t.Fatalf("err=%v stage=%s effect=%s frozen=%t", err, out.StructureStage, out.Effect, out.Frozen)
+			}
+		})
+	}
+}
+
+func TestOBProxyCompoundDeleteFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		drift, success int64
+		confirmed      int64
+		deferred       int
+	}{
+		{"earlier_write", 2, 0, 0, 0},
+		{"later_write", 1, 0, 0, 0},
+		{"committed_before_gap", 2, 1, 1, 0},
+		{"committed_after_gap", 1, 2, 0, 1},
+		{"commit_then_write_then_drift", 3, 1, 1, 0},
+		{"write_then_commit_then_drift", 3, 2, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writers := max(2, int(tc.drift))
+			f := obWriters(t, writers, true)
+			f.driftWriter = tc.drift
+			f.rendezvous = make(chan struct{})
+			f.deleteResult = func(id int64) (driver.Result, error) {
+				if id == tc.success {
+					return driver.RowsAffected(1), nil
+				}
+				return nil, errors.New("private delete error")
+			}
+			out, err := f.obRun()
+			d := out.Dispositions[int(tc.drift)]
+			if !out.Frozen || d.Effect != Unknown || d.Phase != "execute" || !errors.Is(err, ErrIdentity) || !errors.Is(err, ErrWrite) || !errors.Is(err, ErrCommitUnknown) ||
+				int(f.peak.Load()) != writers || int(f.writes.Load()) != writers || int(f.commits.Load()) != int(tc.confirmed)+tc.deferred || int(f.deleteRollbacks.Load()+f.commits.Load()) != writers ||
+				out.ConfirmedRows != tc.confirmed || len(out.Cursors) != int(tc.confirmed) || len(out.Pending) != writers-int(tc.confirmed) || len(out.Deferred) != tc.deferred || len(f.receipts) != int(f.commits.Load()) {
+				t.Fatalf("err=%v frozen=%t disposition=%+v confirmed=%d deferred=%d", err, out.Frozen, d, out.ConfirmedRows, len(out.Deferred))
+			}
+		})
+	}
+}
+
+type panicAffectedRows struct{}
+
+func (panicAffectedRows) LastInsertId() (int64, error) { return 0, nil }
+
+func (panicAffectedRows) RowsAffected() (int64, error) { panic("private affected row panic") }
+
+// database/sql can retain its connection lock when a driver panics.
+// Use a bounded child process per fault so even a poisoned connection
+// cannot strand cleanup goroutines or hang the rest of the test suite.
+func TestOBProxyDriverPanic(t *testing.T) {
+	const onlyThisTest = "-test.run=^TestOBProxyDriverPanic$"
+	if len(os.Args) == 4 && os.Args[1] == onlyThisTest && os.Args[2] == "--" {
+		fault := os.Args[3]
+		f := obWriters(t, 1, true)
+		f.fault = fault
+		f.deleteResult = func(int64) (driver.Result, error) {
+			switch fault {
+			case "panic_rows":
+				return panicAffectedRows{}, nil
+			case "panic_commit":
+				return driver.RowsAffected(1), nil
+			case "panic_exec":
+				panic("private exec panic")
+			}
+			return nil, errors.New("private DELETE")
+		}
+		if fault == "panic_bound_init" {
+			runner, _, err := f.engine.NewBoundRun(context.Background(), f.conns, f.req, f.hooks)
+			_, _, _, _, confirmed := f.engine.InitializationRejection(err)
+			if runner != nil || confirmed || !errors.Is(err, ErrRollback) || f.writes.Load() != 0 || strings.Contains(err.Error(), "private") || t.Failed() {
+				os.Exit(1)
+			}
+			fmt.Println("panic result frozen")
+			os.Exit(0)
+		}
+		out, err := f.obRun()
+		stage, phase, commits := "", "execute", int32(0)
+		before := fault == "panic_admit" || fault == "panic_prewrite" || fault == "panic_admit_rollback"
+		if fault == "panic_query" || fault == "panic_route_rollback" {
+			stage = "ob_tx_commit_route"
+		}
+		if fault == "panic_commit" {
+			phase, commits = "commit", 1
+		}
+		writes := int32(1)
+		if before {
+			writes, phase = 0, "structure"
+		}
+		if fault == "panic_route_init" {
+			if !errors.Is(err, ErrRollback) || f.writes.Load() != 0 || f.commits.Load() != 0 || len(f.receipts) > 0 || strings.Contains(err.Error(), "private") || t.Failed() {
+				os.Exit(1)
+			}
+		} else if !errors.Is(err, ErrCommitUnknown) || strings.Contains(err.Error(), "private") || !out.Frozen || out.Effect != Unknown ||
+			out.Dispositions[1].Effect != Unknown || out.Phase != phase || !before && out.StructureStage != stage ||
+			len(out.Pending) != 1 || len(out.Cursors) != 0 || len(f.receipts) != 0 || f.writes.Load() != writes || f.commits.Load() != commits ||
+			before && (!errors.Is(err, ErrRollback) || out.Dispositions[1].BeforeGuard != (fault != "panic_prewrite")) ||
+			fault == "panic_route_rollback" && (!errors.Is(err, ErrWrite) || !errors.Is(err, ErrIdentity) || out.StructureErrorNumber != 4016) ||
+			(fault == "panic_rollback" || fault == "panic_route_rollback") && (f.deleteRollbacks.Load() != 1 || !errors.Is(err, ErrRollback)) || t.Failed() {
+			fmt.Fprintf(os.Stderr, "unsafe driver panic disposition: frozen=%t effect=%s stage=%s", out.Frozen, out.Effect, out.StructureStage)
+			os.Exit(1)
+		}
+		// Do not call Close on the corrupted in-memory driver.
+		fmt.Println("panic result frozen")
+		os.Exit(0)
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"panic_admit", "panic_prewrite", "panic_admit_rollback", "panic_route_init", "panic_bound_init", "panic_exec", "panic_rows", "panic_query", "panic_rollback", "panic_route_rollback", "panic_commit"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			child := exec.CommandContext(ctx, bin, onlyThisTest, "--", fault)
+			if output, err := child.CombinedOutput(); err != nil || !strings.Contains(string(output), "panic result frozen") {
+				t.Fatalf("driver panic not contained: %v %v %s", err, ctx.Err(), output)
+			}
+		})
+	}
+}
+
+func TestOBProxyConcurrentUnknownDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		fault  string
+		number uint16
+	}{{"commit", 0}, {"commit_and_probe", 4016}} {
+		t.Run(tc.fault, func(t *testing.T) {
+			f := obWriters(t, 2, true)
+			f.fault = tc.fault
+			f.rendezvous = make(chan struct{})
+			f.driftWriter = 2
+			out, err := f.obRun()
+			if !errors.Is(err, ErrCommitUnknown) || !errors.Is(err, ErrIdentity) || f.commits.Load() != 1 || f.deleteRollbacks.Load() != 1 || !out.Frozen || out.Last == nil || out.Last.Number != 1 || out.Phase != "commit" ||
+				out.StructureStage != "ob_tx_commit_route" || out.PeerFailureStage != out.StructureStage || out.PeerFailureBatch != 2 || out.StructureBatch != 2 || out.StructureErrorNumber != tc.number || strings.Contains(err.Error(), "private") ||
+				out.Dispositions[1].Effect != Unknown || out.Dispositions[2].Effect != Unknown || len(f.receipts) != 0 {
+				t.Fatalf("lost peer or changed primary: %v stage=%s batch=%d", err, out.StructureStage, out.StructureBatch)
+			}
+		})
+	}
+}
+
+func TestOBPeerStopBeforeWriteAndAmbiguousRoute(t *testing.T) {
+	// Model settlement in dispatch order, independent of goroutine timing.
+	jobs := []obJob{
+		{peerStopped: true, effect: NoWrite, phase: "structure", structureStage: "ob_batch_peer_stop", err: ErrBeforeStatement},
+		{effect: RolledBack, phase: "execute", err: ErrWrite},
+		{effect: Unknown, phase: "execute", structureStage: "ob_tx_commit_route", err: errors.Join(ErrWrite, ErrIdentity, ErrCommitUnknown)},
+	}
+	for i := range jobs {
+		jobs[i].batch.Number = i + 1
+	}
+	var out OBResult
+	err := new(obRun).obSettle(context.Background(), jobs, &out)
+	if !errors.Is(err, ErrBeforeStatement) || !errors.Is(err, ErrWrite) || !errors.Is(err, ErrIdentity) || !errors.Is(err, ErrCommitUnknown) ||
+		!out.Frozen || out.Effect != Unknown || out.StructureStage != "ob_tx_commit_route" || out.StructureBatch != 3 || len(out.Pending) != 3 ||
+		out.Dispositions[1].Effect != NoWrite || out.Dispositions[2].Effect != RolledBack || out.Dispositions[3].Effect != Unknown {
+		t.Fatalf("wave not frozen: %+v %v", out, err)
 	}
 }

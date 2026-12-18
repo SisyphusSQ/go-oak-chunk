@@ -421,8 +421,10 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 		var cancel context.CancelFunc
 		op, cancel, j.err = r.obAdmit(ctx, j, &blocked)
 		if j.err != nil {
-			if j.tx != nil && j.tx.Rollback() != nil {
-				j.err = errors.Join(j.err, ErrRollback)
+			if j.tx != nil && j.effect == NoWrite {
+				if rb := j.rollback(); rb != nil {
+					j.err = errors.Join(j.err, rb)
+				}
 			}
 			if cancel != nil {
 				cancel()
@@ -436,26 +438,56 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 			defer cancel()
 			defer func() {
 				if recover() != nil {
-					j.err = ErrWrite
-					if j.effect == Unknown {
-						j.err = ErrCommitUnknown
-					}
+					j.err = j.panicFailure()
 				}
 				if j.err != nil {
 					blocked.Store(true)
 				}
 			}()
 			j.err = r.obWrite(op, j, &blocked)
+			// Never roll back during panic unwinding. A driver can leave
+			// database/sql holding the transaction read lock.
+			if j.effect == NoWrite {
+				if rb := j.rollback(); rb != nil {
+					j.err = errors.Join(j.err, rb)
+				}
+			}
 		}()
 	}
 	wg.Wait()
 	return r.obSettle(ctx, jobs, out)
 }
 
+// The owner cancels BeginTx on all exits. A panic is not evidence of
+// rollback, even when DELETE was never reached. Keep all reservations.
+func (j *obJob) panicFailure() error {
+	before := j.effect == NoWrite
+	j.effect = Unknown
+	if before {
+		return errors.Join(ErrBeforeStatement, ErrRollback, ErrCommitUnknown)
+	}
+	return ErrCommitUnknown
+}
+
+// A broken driver can panic during an ordinary error's rollback too.
+// Never expose the driver's panic value or retry the transaction.
+func (j *obJob) rollback() (err error) {
+	defer func() {
+		if recover() != nil {
+			j.effect = Unknown
+			err = errors.Join(ErrRollback, ErrCommitUnknown)
+		}
+	}()
+	if j.tx.Rollback() != nil {
+		return ErrRollback
+	}
+	return nil
+}
+
 func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) (op context.Context, cancel context.CancelFunc, err error) {
 	defer func() {
 		if recover() != nil {
-			err = ErrBeforeStatement
+			err = j.panicFailure()
 		}
 	}()
 	catalogCtx, catalogCancel := context.WithTimeout(parent, r.req.Remaining.Statement)
@@ -622,15 +654,6 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
 	tx := j.tx
 	j.phase = "structure"
-	defer func() {
-		if j.effect == NoWrite {
-			if rb := tx.Rollback(); rb != nil {
-				err = errors.Join(err, ErrRollback)
-			}
-		} else if j.effect == Unknown && err == nil {
-			_ = tx.Rollback()
-		}
-	}()
 	body, args, err := obDelete(r.req.Plan, j.part, j.page, r.req.Window)
 	if err != nil {
 		j.structureStage = "ob_batch_build"
@@ -682,9 +705,11 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if err != nil && !errors.Is(err, ErrPartialBatch) {
 		err = sessionError(ctx, ErrWrite)
 	}
-	// A provider that reroutes the DELETE itself must not get a commit
-	// or a receipt. Keep phase execute so rollback uncertainty still freezes.
-	if err == nil && route.Proxy != 0 {
+	// Even a failed DELETE or RowsAffected call may have changed the
+	// backend. A rollback acknowledgement is evidence only for the
+	// registered transaction. Keep the original operation deadline.
+	if route.Proxy != 0 {
+		j.structureStage = "ob_tx_commit_route"
 		after, probeErr := readOBTxRoute(ctx, tx, "ob_tx_commit_route")
 		if probeErr == nil && after != route {
 			probeErr = ErrIdentity
@@ -693,15 +718,23 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 			_, probeErr = j.checkTxBinding(ctx, route.Backend, "ob_tx_commit_route")
 		}
 		if probeErr != nil {
-			j.structureStage, err = "ob_tx_commit_route", probeErr
+			// Keep Unknown for obSettle, including when another partition
+			// failed first. Never let a successful rollback of an unverified
+			// transaction release this batch's reservation.
+			err = errors.Join(err, probeErr, ErrCommitUnknown)
+			if rb := j.rollback(); rb != nil {
+				err = errors.Join(err, rb)
+			}
+			return err
 		}
+		j.structureStage = ""
 	}
 	if err == nil {
 		err = r.control.checkTime(ctx)
 	}
 	if err != nil {
-		if tx.Rollback() != nil {
-			return errors.Join(ErrCommitUnknown, ErrRollback)
+		if rb := j.rollback(); rb != nil {
+			return errors.Join(err, ErrCommitUnknown, rb)
 		}
 		j.effect = RolledBack
 		return err
@@ -795,6 +828,18 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 			}
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)
+		}
+	}
+	// An earlier lost COMMIT or ROLLBACK is still the primary unknown.
+	// Expose a later route failure without replacing its disposition.
+	if out.Effect == Unknown && out.StructureStage != "ob_tx_commit_route" {
+		for i := range jobs {
+			j := &jobs[i]
+			if j.effect == Unknown && j.structureStage == "ob_tx_commit_route" {
+				out.PeerFailureBatch, out.PeerFailureStage = j.batch.Number, j.structureStage
+				out.StructureBatch, out.StructureStage, out.StructureErrorNumber = j.batch.Number, j.structureStage, j.identityNumber()
+				break
+			}
 		}
 	}
 	// Dispatch order need not be failure order. Never replace Last,

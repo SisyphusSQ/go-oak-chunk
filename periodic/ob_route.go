@@ -60,17 +60,28 @@ func ReadOBRoute(ctx context.Context, q interface {
 		if v == nil {
 			return OBRoute{}, ErrIdentity
 		}
-		// Keep the named err visible to the rollback defer in this case.
-		tx, beginErr := v.BeginTx(ctx, nil)
+		// Cancel instead of waiting for a lock stranded by a driver panic.
+		op, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer func() {
+			if recover() != nil {
+				route, err = OBRoute{}, errors.Join(ErrRollback, ErrIdentity)
+			}
+		}()
+		tx, beginErr := v.BeginTx(op, nil)
 		if beginErr != nil {
 			return OBRoute{}, obIdentityError(ctx, "ob_route_read", beginErr)
 		}
 		defer func() {
+			if recover() != nil {
+				route, err = OBRoute{}, errors.Join(ErrRollback, ErrIdentity)
+				return
+			}
 			if rb := tx.Rollback(); rb != nil {
 				route, err = OBRoute{}, errors.Join(ErrRollback, ErrIdentity, err)
 			}
 		}()
-		return readOBTxRoute(ctx, tx, "ob_route_read")
+		return readOBTxRoute(op, tx, "ob_route_read")
 	case *sql.Tx:
 		if v != nil {
 			return readOBTxRoute(ctx, v, "ob_route_read")
