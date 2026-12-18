@@ -17,12 +17,80 @@ import (
 
 var _ OBAPI = OBEngine{}
 
+type obExplainKey struct {
+	part     string
+	hasAfter bool
+}
+
 type obRun struct {
 	req   OBRequest
 	conns []*sql.Conn
 	hooks OBHooks
 	// Shared local lifecycle only. OB never uses a MySQL advisory lock.
-	control mysqlRun
+	control          mysqlRun
+	now              func() time.Time
+	catalogCheckedAt time.Time
+	metaMu           sync.Mutex
+	verifiedBackends map[uint64]time.Time
+	explainCheckedAt map[obExplainKey]time.Time
+}
+
+func (r *obRun) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *obRun) catalogCheckDue() bool {
+	if r.req.CatalogRecheckInterval <= 0 || r.catalogCheckedAt.IsZero() {
+		return true
+	}
+	return r.currentTime().Sub(r.catalogCheckedAt) >= r.req.CatalogRecheckInterval
+}
+
+func (r *obRun) backendSafetyFresh(backend uint64) bool {
+	if r.req.CatalogRecheckInterval <= 0 || backend == 0 {
+		return false
+	}
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	last, ok := r.verifiedBackends[backend]
+	return ok && r.currentTime().Sub(last) < r.req.CatalogRecheckInterval
+}
+
+func (r *obRun) markBackendSafetyVerified(backend uint64) {
+	if r.req.CatalogRecheckInterval <= 0 || backend == 0 {
+		return
+	}
+	r.metaMu.Lock()
+	if r.verifiedBackends == nil {
+		r.verifiedBackends = make(map[uint64]time.Time)
+	}
+	r.verifiedBackends[backend] = r.currentTime()
+	r.metaMu.Unlock()
+}
+
+func (r *obRun) explainDue(part string, hasAfter bool) bool {
+	if r.req.CatalogRecheckInterval <= 0 {
+		return true
+	}
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	last, ok := r.explainCheckedAt[obExplainKey{part: part, hasAfter: hasAfter}]
+	return !ok || r.currentTime().Sub(last) >= r.req.CatalogRecheckInterval
+}
+
+func (r *obRun) markExplainVerified(part string, hasAfter bool) {
+	if r.req.CatalogRecheckInterval <= 0 {
+		return
+	}
+	r.metaMu.Lock()
+	if r.explainCheckedAt == nil {
+		r.explainCheckedAt = make(map[obExplainKey]time.Time)
+	}
+	r.explainCheckedAt[obExplainKey{part: part, hasAfter: hasAfter}] = r.currentTime()
+	r.metaMu.Unlock()
 }
 
 func (r *obRun) Stop()                          { r.control.Stop() }
@@ -43,7 +111,7 @@ func obValidate(req OBRequest) error {
 		return ErrWindow
 	}
 	if l.BatchSize < 1 || l.BatchSize > 5000 || l.RowsPerSec < 1 || l.RowsPerSec > 10000 || l.Statement <= 0 || l.Statement > 5*time.Second || l.Receipt <= 0 ||
-		l.Rows != nil && (*l.Rows < 0 || *l.Rows > 1_000_000) || l.Duration != nil && (*l.Duration < 0 || *l.Duration > time.Hour) || req.CandidateTimeout < 0 || req.CandidateTimeout > time.Minute {
+		l.Rows != nil && (*l.Rows < 0 || *l.Rows > 1_000_000) || l.Duration != nil && (*l.Duration < 0 || *l.Duration > time.Hour) || req.CandidateTimeout < 0 || req.CandidateTimeout > time.Minute || req.CatalogRecheckInterval < 0 || req.CatalogRecheckInterval > time.Minute {
 		return ErrBudget
 	}
 	if req.NextNumber < 1 || req.NextNumber == math.MaxInt || req.Confirmed < 0 {
@@ -224,7 +292,14 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 	if req.Plan.Spec.Strategy == OBPrimary && req.Window.Unlimited {
 		req.Remaining.BatchSize = min(100, req.Remaining.BatchSize)
 	}
-	r := &obRun{req: req, conns: slices.Clone(conns), hooks: h}
+	r := &obRun{
+		req:              req,
+		conns:            slices.Clone(conns),
+		hooks:            h,
+		now:              time.Now,
+		verifiedBackends: make(map[uint64]time.Time),
+		explainCheckedAt: make(map[obExplainKey]time.Time),
+	}
 	r.control.done = make(chan struct{})
 	r.control.req.Window = req.Window
 	return r, nil
@@ -286,9 +361,13 @@ func (r *obRun) obWave(ctx context.Context, queue []string, out *OBResult) ([]ob
 			}
 			op, cancel := context.WithTimeout(ctx, r.req.CandidateTimeout)
 			defer cancel()
-			j.page, j.err = obReadPage(op, j.conn, r.req.Plan, j.part, after, j.limit)
+			verifyExplain := r.explainDue(j.part, after != nil)
+			j.page, j.err = obReadPageWithExplain(op, j.conn, r.req.Plan, j.part, after, j.limit, verifyExplain)
 			if op.Err() != nil {
 				j.err = op.Err()
+			}
+			if j.err == nil && verifyExplain {
+				r.markExplainVerified(j.part, after != nil)
 			}
 		}()
 	}
@@ -393,6 +472,9 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 // Callback calls are serialized; transactions on distinct sessions may run
 // concurrently. Never let an error discard a peer's known commit or receipt.
 func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) error {
+	if r.hooks.BeforeStatementWave != nil {
+		return r.obDispatchWave(ctx, jobs, out)
+	}
 	var blocked atomic.Bool
 	var wg sync.WaitGroup
 	waveIDs := map[uint64]bool{}
@@ -508,9 +590,14 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	// Run full catalog recheck before BeginTx so heavy system-view reads neither
 	// consume the short write-transaction timeout nor trigger OB autonomous SQL
 	// that resets ob_proxy_set_trx_executed mid-transaction.
-	if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
-		j.phase, j.structureStage = "structure", stage
-		return nil, nil, recheckErr
+	if r.catalogCheckDue() {
+		if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
+			j.phase, j.structureStage = "structure", stage
+			return nil, nil, recheckErr
+		}
+		if r.req.CatalogRecheckInterval > 0 {
+			r.catalogCheckedAt = r.currentTime()
+		}
 	}
 	if err = r.control.checkTime(catalogCtx); err != nil {
 		return nil, nil, err
@@ -559,70 +646,91 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 			return op, cancel, err
 		}
 	}
-	got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
-	if err != nil {
-		var detail *obIdentityFailure
-		if errors.As(err, &detail) && detail.stage != "" {
-			j.structureStage = detail.stage
-		} else {
-			j.structureStage = "ob_batch_identity"
+	if r.req.CatalogRecheckInterval > 0 && r.backendSafetyFresh(pinned) && opts != nil {
+		route, routeErr := readOBTxRoute(op, tx, "ob_route_read")
+		if routeErr != nil {
+			j.structureStage = "ob_route_read"
+			return op, cancel, routeErr
 		}
-		return op, cancel, err
-	}
-	if got.Target != j.writer.Target || got.Worker != j.writer.Worker {
-		j.structureStage = "ob_writer_mismatch"
-		return op, cancel, sessionError(op, ErrIdentity)
-	}
-	if opts != nil && got.ConnectionID != pinned {
-		j.structureStage = "ob_backend_mismatch"
-		return op, cancel, sessionError(op, ErrIdentity)
-	}
-	if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
-		var detail *obIdentityFailure
-		if errors.As(err, &detail) && detail.stage != "" {
-			j.structureStage = detail.stage
-		} else {
-			j.structureStage = "ob_table_read"
+		switch {
+		case route.Proxy != j.writer.OBRoute.Proxy:
+			j.structureStage = "ob_proxy_changed"
+			return op, cancel, sessionError(op, ErrIdentity)
+		case !j.writer.OBRoute.Matches(route):
+			j.structureStage = "ob_backend_changed"
+			return op, cancel, sessionError(op, ErrIdentity)
+		case route.Backend != pinned:
+			j.structureStage = "ob_backend_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
 		}
-		return op, cancel, err
-	}
-	if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
-		var detail *obIdentityFailure
-		if errors.As(err, &detail) && detail.stage != "" {
-			j.structureStage = detail.stage
-		} else if errors.Is(err, ErrIdentity) {
-			j.structureStage = "ob_batch_identity"
-		} else {
-			j.structureStage = "ob_batch_catalog"
-		}
-		return op, cancel, sessionError(op, err)
-	}
-	if opts != nil {
-		if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
-			j.structureStage = "ob_tx_binding"
+		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
+	} else {
+		got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
+		if err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else {
+				j.structureStage = "ob_batch_identity"
+			}
 			return op, cancel, err
 		}
+		if got.Target != j.writer.Target || got.Worker != j.writer.Worker {
+			j.structureStage = "ob_writer_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		}
+		if opts != nil && got.ConnectionID != pinned {
+			j.structureStage = "ob_backend_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		}
+		if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else {
+				j.structureStage = "ob_table_read"
+			}
+			return op, cancel, err
+		}
+		if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else if errors.Is(err, ErrIdentity) {
+				j.structureStage = "ob_batch_identity"
+			} else {
+				j.structureStage = "ob_batch_catalog"
+			}
+			return op, cancel, sessionError(op, err)
+		}
+		if opts != nil {
+			if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
+				j.structureStage = "ob_tx_binding"
+				return op, cancel, err
+			}
+		}
+		route, routeErr := readOBTxRoute(op, tx, "ob_route_read")
+		if routeErr != nil {
+			j.structureStage = "ob_route_read"
+			return op, cancel, routeErr
+		}
+		switch {
+		case route.Proxy != j.writer.OBRoute.Proxy:
+			j.structureStage = "ob_proxy_changed"
+			return op, cancel, sessionError(op, ErrIdentity)
+		case !j.writer.OBRoute.Matches(route):
+			j.structureStage = "ob_backend_changed"
+			return op, cancel, sessionError(op, ErrIdentity)
+		case route.Backend != got.ConnectionID:
+			j.structureStage = "ob_backend_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		case opts != nil && route.Backend != pinned:
+			j.structureStage = "ob_backend_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		}
+		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
+		r.markBackendSafetyVerified(route.Backend)
 	}
-	route, routeErr := readOBTxRoute(op, tx, "ob_route_read")
-	if routeErr != nil {
-		j.structureStage = "ob_route_read"
-		return op, cancel, routeErr
-	}
-	switch {
-	case route.Proxy != j.writer.OBRoute.Proxy:
-		j.structureStage = "ob_proxy_changed"
-		return op, cancel, sessionError(op, ErrIdentity)
-	case !j.writer.OBRoute.Matches(route):
-		j.structureStage = "ob_backend_changed"
-		return op, cancel, sessionError(op, ErrIdentity)
-	case route.Backend != got.ConnectionID:
-		j.structureStage = "ob_backend_mismatch"
-		return op, cancel, sessionError(op, ErrIdentity)
-	case opts != nil && route.Backend != pinned:
-		j.structureStage = "ob_backend_mismatch"
-		return op, cancel, sessionError(op, ErrIdentity)
-	}
-	j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	// Only the serial admission loop accesses waveIDs. Never authorize two
 	// slots claiming the same pinned backend, even if their proxy IDs differ.
 	if j.waveIDs != nil {
@@ -649,6 +757,346 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		return op, cancel, ErrBeforeStatement
 	}
 	return op, cancel, r.control.checkTime(op)
+}
+
+func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (op context.Context, cancel context.CancelFunc, err error) {
+	defer func() {
+		if recover() != nil {
+			err = j.panicFailure()
+		}
+	}()
+	if runCatalog {
+		catalogCtx, catalogCancel := context.WithTimeout(parent, r.req.Remaining.Statement)
+		if err = r.control.checkTime(catalogCtx); err != nil {
+			catalogCancel()
+			return nil, nil, err
+		}
+		if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
+			catalogCancel()
+			j.phase, j.structureStage = "structure", stage
+			return nil, nil, recheckErr
+		}
+		if err = r.control.checkTime(catalogCtx); err != nil {
+			catalogCancel()
+			return nil, nil, err
+		}
+		catalogCancel()
+	}
+	op, cancel = context.WithTimeout(parent, r.req.Remaining.Statement)
+	if err = r.control.checkTime(op); err != nil {
+		return op, cancel, err
+	}
+	var opts *sql.TxOptions
+	if j.writer.OBRoute.Proxy != 0 {
+		j.isolation, err = obIdleIsolation(op, j.conn)
+		if err != nil {
+			j.phase, j.structureStage = "structure", "ob_tx_binding"
+			return op, cancel, err
+		}
+		opts = &sql.TxOptions{Isolation: j.isolation}
+		if err = r.control.checkTime(op); err != nil {
+			return op, cancel, err
+		}
+	}
+	j.phase = "begin"
+	tx, err := j.conn.BeginTx(op, opts)
+	if err != nil {
+		return op, cancel, sessionError(op, ErrWrite)
+	}
+	j.tx = tx
+	j.phase = "structure"
+	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
+		j.structureStage = "ob_batch_pin"
+		return op, cancel, err
+	}
+	var pinned uint64
+	if opts != nil {
+		if pinned, err = j.checkTxBinding(op, 0, "ob_tx_binding"); err != nil {
+			j.structureStage = "ob_tx_binding"
+			return op, cancel, err
+		}
+	}
+	route, routeErr := readOBTxRoute(op, tx, "ob_route_read")
+	if routeErr != nil {
+		j.structureStage = "ob_route_read"
+		return op, cancel, routeErr
+	}
+	switch {
+	case route.Proxy != j.writer.OBRoute.Proxy:
+		j.structureStage = "ob_proxy_changed"
+		return op, cancel, sessionError(op, ErrIdentity)
+	case !j.writer.OBRoute.Matches(route):
+		j.structureStage = "ob_backend_changed"
+		return op, cancel, sessionError(op, ErrIdentity)
+	case opts != nil && route.Backend != pinned:
+		j.structureStage = "ob_backend_mismatch"
+		return op, cancel, sessionError(op, ErrIdentity)
+	}
+	if r.req.CatalogRecheckInterval <= 0 || !r.backendSafetyFresh(route.Backend) {
+		got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
+		if err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else {
+				j.structureStage = "ob_batch_identity"
+			}
+			return op, cancel, err
+		}
+		if got.Target != j.writer.Target || got.Worker != j.writer.Worker {
+			j.structureStage = "ob_writer_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		}
+		if got.ConnectionID != route.Backend {
+			j.structureStage = "ob_backend_mismatch"
+			return op, cancel, sessionError(op, ErrIdentity)
+		}
+		if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else {
+				j.structureStage = "ob_table_read"
+			}
+			return op, cancel, err
+		}
+		if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
+			var detail *obIdentityFailure
+			if errors.As(err, &detail) && detail.stage != "" {
+				j.structureStage = detail.stage
+			} else if errors.Is(err, ErrIdentity) {
+				j.structureStage = "ob_batch_identity"
+			} else {
+				j.structureStage = "ob_batch_catalog"
+			}
+			return op, cancel, sessionError(op, err)
+		}
+		if opts != nil {
+			if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
+				j.structureStage = "ob_tx_binding"
+				return op, cancel, err
+			}
+			afterRoute, afterErr := readOBTxRoute(op, tx, "ob_route_read")
+			if afterErr != nil {
+				j.structureStage = "ob_route_read"
+				return op, cancel, afterErr
+			}
+			if afterRoute != route {
+				j.structureStage = "ob_backend_changed"
+				return op, cancel, sessionError(op, ErrIdentity)
+			}
+		}
+		r.markBackendSafetyVerified(route.Backend)
+	}
+	j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
+	j.batch.Writer = j.writer
+	return op, cancel, r.control.checkTime(op)
+}
+
+func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult) error {
+	active := make([]*obJob, 0, len(jobs))
+	for i := range jobs {
+		if len(jobs[i].page) > 0 {
+			active = append(active, &jobs[i])
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	// Run full catalog recheck at most once per wave when CatalogRecheckInterval > 0.
+	if r.req.CatalogRecheckInterval > 0 && r.catalogCheckDue() {
+		catalogCtx, catalogCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+		if err := r.control.checkTime(catalogCtx); err != nil {
+			catalogCancel()
+			j := active[0]
+			j.effect, j.phase, j.err = NoWrite, "prepare", err
+			j.batch = Batch{ControlledBatch: oak.ControlledBatch{Number: out.NextNumber, Limit: len(j.page), CommittedRows: out.CommittedRows}, Binding: r.req.Binding, Writer: j.writer}
+			out.NextNumber++
+			return r.obSettle(ctx, jobs, out)
+		}
+		if _, stage, recheckErr := obCatalogRecheck(catalogCtx, active[0].conn, &active[0].writer, r.req.Plan); recheckErr != nil {
+			catalogCancel()
+			j := active[0]
+			j.effect, j.phase, j.structureStage, j.err = NoWrite, "structure", stage, recheckErr
+			j.batch = Batch{ControlledBatch: oak.ControlledBatch{Number: out.NextNumber, Limit: len(j.page), CommittedRows: out.CommittedRows}, Binding: r.req.Binding, Writer: j.writer}
+			out.NextNumber++
+			return r.obSettle(ctx, jobs, out)
+		}
+		catalogCancel()
+		r.catalogCheckedAt = r.currentTime()
+	}
+
+	// Step 1: Allocate deterministic batch numbers and run BeforeBatch serially in issue order.
+	for idx, j := range active {
+		j.effect, j.phase = NoWrite, "prepare"
+		next := copyCursor(j.page[len(j.page)-1])
+		next.Version, next.RunID, next.Digest = r.req.Plan.Version, r.req.Binding.RunID, r.req.Plan.Digest
+		next.Number, next.Confirmed = out.NextNumber, out.CommittedRows
+		b := oak.ControlledBatch{Number: out.NextNumber, Limit: len(j.page), CommittedRows: out.CommittedRows}
+		digest, err := planHash(r.req.Binding, b, j.page)
+		if err != nil {
+			j.err = err
+			for _, prev := range active[:idx] {
+				prev.peerStopped = true
+				prev.err = ErrBeforeStatement
+			}
+			return r.obSettle(ctx, jobs, out)
+		}
+		j.batch = Batch{ControlledBatch: b, Binding: r.req.Binding, Writer: j.writer, CandidateDigest: digest, Next: next}
+		out.NextNumber++
+		if err = r.control.checkTime(ctx); err != nil {
+			j.err = err
+			for _, prev := range active[:idx] {
+				prev.peerStopped = true
+				prev.err = ErrBeforeStatement
+			}
+			return r.obSettle(ctx, jobs, out)
+		}
+		if err = r.hooks.BeforeBatch(ctx, copyBatch(j.batch)); err != nil {
+			j.err = hookFailure{err}
+			for _, prev := range active[:idx] {
+				prev.peerStopped = true
+				prev.err = ErrBeforeStatement
+			}
+			return r.obSettle(ctx, jobs, out)
+		}
+	}
+
+	// Step 2: Open and pin OB transactions in parallel across all active writers.
+	ops := make([]context.Context, len(active))
+	cancels := make([]context.CancelFunc, len(active))
+	runPerWriterCatalog := r.req.CatalogRecheckInterval <= 0
+	var prepWG sync.WaitGroup
+	for idx, j := range active {
+		prepWG.Add(1)
+		go func(i int, job *obJob) {
+			defer prepWG.Done()
+			ops[i], cancels[i], job.err = r.obPrepareTx(ctx, job, runPerWriterCatalog)
+		}(idx, j)
+	}
+	prepWG.Wait()
+
+	// Step 3: Validate prepare outcomes and backend uniqueness serially before any registration.
+	waveIDs := make(map[uint64]bool, len(active))
+	prepFailed := false
+	for _, j := range active {
+		if j.err != nil {
+			prepFailed = true
+			continue
+		}
+		if waveIDs[j.writer.ConnectionID] {
+			j.phase, j.structureStage, j.err = "structure", "ob_backend_duplicate", ErrIdentity
+			prepFailed = true
+			continue
+		}
+		waveIDs[j.writer.ConnectionID] = true
+	}
+	if !prepFailed {
+		if timeErr := r.control.checkTime(ctx); timeErr != nil {
+			active[0].err = timeErr
+			prepFailed = true
+		}
+	}
+	if prepFailed {
+		for idx, j := range active {
+			if j.err == nil {
+				j.peerStopped = true
+				j.structureStage = "ob_batch_peer_stop"
+				j.err = ErrBeforeStatement
+			}
+			if j.tx != nil && j.effect == NoWrite {
+				if rb := j.rollback(); rb != nil {
+					j.err = errors.Join(j.err, rb)
+				}
+			}
+			if cancels[idx] != nil {
+				cancels[idx]()
+			}
+		}
+		return r.obSettle(ctx, jobs, out)
+	}
+
+	// Step 4: Single atomic wave registration via BeforeStatementWave.
+	waveBatches := make([]Batch, len(active))
+	var earliestDeadline time.Time
+	for idx, j := range active {
+		j.guardEntered = true
+		j.phase = "guard"
+		waveBatches[idx] = copyBatch(j.batch)
+		if d, ok := ops[idx].Deadline(); ok && (earliestDeadline.IsZero() || d.Before(earliestDeadline)) {
+			earliestDeadline = d
+		}
+	}
+	guardCtx, guardCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	if !earliestDeadline.IsZero() {
+		var deadlineCancel context.CancelFunc
+		guardCtx, deadlineCancel = context.WithDeadline(guardCtx, earliestDeadline)
+		defer deadlineCancel()
+	}
+	permits, guardErr := r.hooks.BeforeStatementWave(guardCtx, waveBatches)
+	guardCancel()
+	var waveGuardFailure error
+	if guardErr != nil {
+		waveGuardFailure = hookFailure{guardErr}
+	} else if len(permits) != len(active) {
+		waveGuardFailure = ErrBeforeStatement
+	} else {
+		for idx, j := range active {
+			p := permits[idx]
+			if p.Batch != j.batch.ControlledBatch || !p.Registered || !p.Authorized {
+				waveGuardFailure = ErrBeforeStatement
+				break
+			}
+		}
+	}
+	if waveGuardFailure == nil {
+		waveGuardFailure = r.control.checkTime(ctx)
+	}
+	if waveGuardFailure != nil {
+		active[0].err = waveGuardFailure
+		for idx := 1; idx < len(active); idx++ {
+			active[idx].peerStopped = true
+			active[idx].err = ErrBeforeStatement
+		}
+		for idx, j := range active {
+			if j.tx != nil && j.effect == NoWrite {
+				if rb := j.rollback(); rb != nil {
+					j.err = errors.Join(j.err, rb)
+				}
+			}
+			if cancels[idx] != nil {
+				cancels[idx]()
+			}
+		}
+		return r.obSettle(ctx, jobs, out)
+	}
+
+	// Step 5: Execute DELETE + OBProxy route guard + COMMIT in parallel across all active writers.
+	var blocked atomic.Bool
+	var writeWG sync.WaitGroup
+	for idx, j := range active {
+		writeWG.Add(1)
+		go func(op context.Context, cancel context.CancelFunc, job *obJob) {
+			defer writeWG.Done()
+			defer cancel()
+			defer func() {
+				if recover() != nil {
+					job.err = job.panicFailure()
+				}
+				if job.err != nil {
+					blocked.Store(true)
+				}
+			}()
+			job.err = r.obWrite(op, job, &blocked)
+			if job.effect == NoWrite {
+				if rb := job.rollback(); rb != nil {
+					job.err = errors.Join(job.err, rb)
+				}
+			}
+		}(ops[idx], cancels[idx], j)
+	}
+	writeWG.Wait()
+	return r.obSettle(ctx, jobs, out)
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
@@ -762,9 +1210,76 @@ func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 	return nil
 }
 
+func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err error) {
+	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
+	defer cancel()
+	defer func() {
+		if recover() != nil {
+			err = ErrReceipt
+		}
+	}()
+	cloned := make([]Receipt, len(receipts))
+	for i := range receipts {
+		cloned[i] = receipts[i]
+		cloned[i].Batch = copyBatch(receipts[i].Batch)
+	}
+	if err = r.hooks.AfterCommitWave(op, cloned); err != nil {
+		return errors.Join(ErrReceipt, hookFailure{err})
+	}
+	return nil
+}
+
 // Settle known outcomes in issue order. Even a successful later commit
 // cannot make an earlier missing receipt disappear from a durable checkpoint.
 func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error {
+	if r.hooks.AfterCommitWave != nil {
+		committed := make([]*obJob, 0, len(jobs))
+		allClean := true
+		for i := range jobs {
+			j := &jobs[i]
+			if j.effect == "" {
+				continue
+			}
+			if j.effect != Committed || j.err != nil {
+				allClean = false
+				break
+			}
+			committed = append(committed, j)
+		}
+		if allClean && len(committed) > 0 {
+			receipts := make([]Receipt, len(committed))
+			for idx, j := range committed {
+				out.Batches++
+				out.CommittedRows += j.n
+				j.batch.Next.Confirmed = out.CommittedRows
+				j.phase = "receipt"
+				receipts[idx] = Receipt{
+					ControlledReceipt: oak.ControlledReceipt{Number: j.batch.Number, AffectedRows: j.n, CommittedRows: out.CommittedRows},
+					Batch:             j.batch,
+				}
+			}
+			if waveErr := r.obReceiptWave(ctx, receipts); waveErr != nil {
+				if out.Dispositions == nil {
+					out.Dispositions = make(map[int]OBDisposition, len(committed))
+				}
+				for _, j := range committed {
+					out.Pending = append(out.Pending, copyBatch(j.batch))
+					out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: false, Effect: Committed, Ack: Unconfirmed, Phase: "receipt"}
+				}
+				out.Frozen = true
+				out.Last, out.LastReceipt = &committed[0].batch, &receipts[0]
+				out.Phase, out.Effect, out.Ack = "receipt", Committed, Unconfirmed
+				return waveErr
+			}
+			for _, j := range committed {
+				j.phase = ""
+				out.Cursors[j.part] = copyCursor(j.batch.Next)
+			}
+			out.ConfirmedRows = out.CommittedRows
+			out.Phase, out.Effect, out.Ack = "", Committed, Durable
+			return nil
+		}
+	}
 	var failure error
 	peerStopped := false
 	for i := range jobs {

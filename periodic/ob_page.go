@@ -211,12 +211,18 @@ func obAdvances(p OBPlan, prev, c Cursor) bool {
 }
 
 func obReadPage(ctx context.Context, c *sql.Conn, p OBPlan, part string, after *Cursor, limit int) ([]Cursor, error) {
+	return obReadPageWithExplain(ctx, c, p, part, after, limit, true)
+}
+
+func obReadPageWithExplain(ctx context.Context, c *sql.Conn, p OBPlan, part string, after *Cursor, limit int, verifyExplain bool) ([]Cursor, error) {
 	body, args, err := obSelect(p, part, after, limit)
 	if err != nil {
 		return nil, err
 	}
-	if err = obExplain(ctx, c, p, body, args, false); err != nil {
-		return nil, sessionError(ctx, err)
+	if verifyExplain {
+		if err = obExplain(ctx, c, p, body, args, false); err != nil {
+			return nil, sessionError(ctx, err)
+		}
 	}
 	rows, err := c.QueryContext(ctx, obReadSQL(ctx, body), args...)
 	if err != nil {
