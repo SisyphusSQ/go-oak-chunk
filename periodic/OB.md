@@ -99,3 +99,5 @@ A failed wave stops new dispatch and drains existing work. The controller must r
 GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go test -mod=readonly -race -count=1 ./periodic -run '^TestOB'
 GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go vet -mod=readonly ./periodic
 ```
+
+For OBPartition, each CHAR or VARCHAR primary-key component may declare up to 1024 bytes. Binary components retain the 512-byte limit. Cursor and DELETE bindings must fit both the declared octet length and character width. OBPrimary still requires one integer key.

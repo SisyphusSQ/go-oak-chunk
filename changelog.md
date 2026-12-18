@@ -1,3 +1,10 @@
+### v3.11.6(20261218)
+
+#### fix
+
+1. OceanBase 分区清理支持声明长度最多 1024 字节的 CHAR 和 VARCHAR 主键列，可处理 utf8mb4 的 varchar(200) 联合主键。二进制键仍限 512 字节，MySQL 和 OceanBase 单整数主键策略保持原有校验。
+2. 新增 `OBEngine.PartitionTextKeyLimit()` 供调用方在执行前核对字节上限。补充多字节联合主键的分页、删除、断点恢复及非法游标测试。
+
 ### v3.11.5(20261218)
 
 #### fix

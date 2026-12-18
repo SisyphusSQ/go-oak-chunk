@@ -30,6 +30,7 @@ func (r closeErrRows) Close() error {
 }
 
 type obFixture struct {
+	tag                           string
 	proxy                         bool
 	writers                       int
 	onPin                         func()
@@ -50,6 +51,10 @@ type obFixture struct {
 }
 
 func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
+	tag := f.tag
+	if tag == "" {
+		tag = "001"
+	}
 	var inTx, pinned, participant, executed, markerDropped bool
 	var lastQuery string
 	var probes int
@@ -114,7 +119,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		if !inTx || !strings.Contains(q, "DELETE /*+ PARALLEL(1) */") || !strings.Contains(q, "`ts` < ? AND `tenant` = ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) >= ?") || !strings.Contains(q, "UTC_TIMESTAMP(6) < ?") || args[1].Value != int64(5) {
 			f.t.Errorf("unsafe write %s", q)
 		}
-		if partitioned && (!strings.Contains(q, "PARTITION (`p") || !strings.Contains(q, "(`id`,`tag`) IN ((?,?))") || args[3].Value != "001") {
+		if partitioned && (!strings.Contains(q, "PARTITION (`p") || !strings.Contains(q, "(`id`,`tag`) IN ((?,?))") || args[3].Value != tag) {
 			f.t.Errorf("bad partition write %s %v", q, args)
 		}
 		if f.rendezvous != nil {
@@ -389,7 +394,11 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		case q == obColumnsSQL:
 			data := [][]driver.Value{{"id", "bigint unsigned", "PRI", "NO", "", "", 0, 0}, {"ts", "datetime(6)", "", "NO", "", "", 0, 6}, {"tenant", "int", "", "NO", "", "", 0, 0}}
 			if partitioned {
-				data = append(data, []driver.Value{"tag", "varchar(10)", "PRI", "NO", "", "utf8mb4_bin", 40, 0})
+				if f.tag != "" {
+					data = append(data, []driver.Value{"tag", "varchar(200)", "PRI", "NO", "", "utf8mb4_general_ci", 800, 0})
+				} else {
+					data = append(data, []driver.Value{"tag", "varchar(10)", "PRI", "NO", "", "utf8mb4_bin", 40, 0})
+				}
 			}
 			return mysqlRows("name,type,key,null,extra,collation,bytes,precision", data...), nil
 		case q == obPrimarySQL:
@@ -494,7 +503,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			key := int64(1)
 			if len(args) > 3 {
 				if partitioned {
-					if !strings.Contains(q, "(`ts`,`id`,`tag`) > (?,?,?)") || args[4].Value != "001" {
+					if !strings.Contains(q, "(`ts`,`id`,`tag`) > (?,?,?)") || args[4].Value != tag {
 						f.t.Errorf("bad cursor %s %v", q, args)
 					}
 					key = int64(args[3].Value.(uint64)) + 1
@@ -506,7 +515,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				return mysqlRows("ts,id"), nil
 			}
 			if partitioned {
-				return row("2026-01-01 00:00:00.123456", key, "001")
+				return row("2026-01-01 00:00:00.123456", key, tag)
 			}
 			return row("2026-01-01 00:00:00.123456", key)
 		case q == obStopSQL:
@@ -552,8 +561,12 @@ func obTest(t *testing.T, partitioned bool) *obFixture {
 
 func obWriters(t *testing.T, n int, proxy bool) *obFixture {
 	t.Helper()
+	return obWritersWithTag(t, n, proxy, "")
+}
+func obWritersWithTag(t *testing.T, n int, proxy bool, tag string) *obFixture {
+	t.Helper()
 	partitioned := n > 1
-	f := &obFixture{t: t, writers: n, proxy: proxy}
+	f := &obFixture{t: t, writers: n, proxy: proxy, tag: tag}
 	ctx := context.Background()
 	spec := Spec{Target: Target{Resource: "cluster", ServerUUID: "ob-tenant:bound-target:1002", Schema: "app", Table: "events"}, TimeColumn: "ts", Strategy: OBPrimary, CutoffUTC: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), Filters: []Filter{{Field: "tenant", Op: "=", ValueType: "integer", Values: []string{"5"}}}}
 	if partitioned {
@@ -1459,5 +1472,58 @@ func TestOBPeerStopBeforeWriteAndAmbiguousRoute(t *testing.T) {
 		!out.Frozen || out.Effect != Unknown || out.StructureStage != "ob_tx_commit_route" || out.StructureBatch != 3 || len(out.Pending) != 3 ||
 		out.Dispositions[1].Effect != NoWrite || out.Dispositions[2].Effect != RolledBack || out.Dispositions[3].Effect != Unknown {
 		t.Fatalf("wave not frozen: %+v %v", out, err)
+	}
+}
+
+func TestOBLongCompositeKeyResume(t *testing.T) {
+	tag := strings.Repeat("🪄", 200)
+	f := obWritersWithTag(t, 2, true, tag)
+	one := int64(1)
+	f.req.Remaining.Rows = &one
+	first, err := f.obRun()
+	if err != nil || first.ConfirmedRows != 1 || len(first.Cursors) != 1 {
+		t.Fatalf("first %v %d", err, first.ConfirmedRows)
+	}
+	for _, c := range first.Cursors {
+		if len(c.Key) != 2 || string(c.Key[1]) != tag {
+			t.Fatal("lost key")
+		}
+		for _, invalid := range []string{tag + "x", strings.Repeat("x", 201), string([]byte{0xff})} {
+			bad := copyCursor(c)
+			bad.Key[1] = []byte(invalid)
+			if _, e := obKeys(f.req.Plan, bad); e == nil {
+				t.Fatal("accepted invalid cursor")
+			}
+			if _, _, e := obDelete(f.req.Plan, c.Partition, []Cursor{bad}, f.req.Window); e == nil {
+				t.Fatal("accepted invalid delete")
+			}
+		}
+	}
+	f.req.Resume, f.req.Confirmed, f.req.NextNumber = first.Cursors, first.ConfirmedRows, first.NextNumber
+	three := int64(3)
+	f.req.Remaining.Rows = &three
+	next, err := f.obRun()
+	if err != nil || next.ConfirmedRows != 4 || f.writes.Load() != 4 {
+		t.Fatalf("resume %v %d", err, next.ConfirmedRows)
+	}
+}
+
+func TestOBPartitionKeyLimits(t *testing.T) {
+	c := planColumn{Column: Column{SQLType: "varchar(256)", Collation: "utf8mb4_bin", MaxBytes: 1024}, Nullable: "NO"}
+	if !obPlanPK(OBPartition, c) || planPK(c) || obPlanPK(OBPrimary, c) {
+		t.Fatal("text key limit leaked")
+	}
+	c.MaxBytes++
+	if obPlanPK(OBPartition, c) {
+		t.Fatal("oversized")
+	}
+	c.MaxBytes = 800
+	c.Collation = "latin1_bin"
+	if obPlanPK(OBPartition, c) {
+		t.Fatal("unsupported charset")
+	}
+	c.SQLType = "varbinary(800)"
+	if obPlanPK(OBPartition, c) {
+		t.Fatal("binary limit changed")
 	}
 }

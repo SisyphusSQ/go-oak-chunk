@@ -383,19 +383,26 @@ func planIndexes(ctx context.Context, q mysqlQuery, t Target, fields int) (map[s
 }
 
 func planPK(c planColumn) bool {
+	return planPKWithin(c, 512)
+}
+
+func planPKWithin(c planColumn, textLimit int) bool {
 	if c.Nullable != "NO" {
 		return false
 	}
 	if mysqlIntegerBits(c.SQLType) != 0 {
 		return true
 	}
-	if c.MaxBytes < 1 || c.MaxBytes > 512 {
+	if c.MaxBytes < 1 {
 		return false
 	}
 	switch planBaseType(c.SQLType) {
 	case "binary", "varbinary":
-		return true
+		return c.MaxBytes <= 512
 	case "varchar", "char":
+		if c.MaxBytes > textLimit {
+			return false
+		}
 		charset, _, ok := strings.Cut(c.Collation, "_")
 		return ok && (charset == "utf8mb4" || charset == "utf8" || charset == "utf8mb3" || charset == "ascii")
 	}

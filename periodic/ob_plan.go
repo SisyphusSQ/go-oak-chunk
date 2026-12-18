@@ -78,6 +78,17 @@ func obCloseRows(ctx context.Context, stage string, rows *sql.Rows, kind, cause 
 	return kind
 }
 
+// PartitionTextKeyLimit is the maximum declared octet length per CHAR or
+// VARCHAR partition key component. Callers may use it for metadata preflight.
+func (OBEngine) PartitionTextKeyLimit() int { return 1024 }
+
+func obPlanPK(strategy Strategy, c planColumn) bool {
+	if strategy == OBPartition {
+		return planPKWithin(c, OBEngine{}.PartitionTextKeyLimit())
+	}
+	return planPK(c)
+}
+
 func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	if err := obSpec(s); err != nil {
 		return OBPlan{}, err
@@ -150,7 +161,7 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
 		}
 		c := cols[name]
-		if c.Nullable != "NO" || generated(c) || name != s.TimeColumn && !planPK(c) {
+		if c.Nullable != "NO" || generated(c) || name != s.TimeColumn && !obPlanPK(s.Strategy, c) {
 			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
 		}
 		p.PK = append(p.PK, c.Column)
