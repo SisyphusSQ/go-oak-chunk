@@ -85,17 +85,17 @@ func planTestSpec() Spec {
 func TestPlanIndexOrder(t *testing.T) {
 	s := planTestSpec()
 	idx := map[string][]string{"a": {"ts"}, "z": {"tenant", "ts", "pk"}, "b": {"tenant", "ts"}, "aa": {"tenant", "ts", "other", "pk"}}
-	best, prefix := choosePlanIndex(s, idx, "pk")
+	best, prefix := choosePlanIndex(s, idx, []string{"pk"})
 	if best != "b" || !reflect.DeepEqual(prefix, []string{"tenant"}) {
 		t.Fatal(best, prefix)
 	}
 	for _, f := range []Filter{{"tenant", "IN", "integer", []string{"7"}}, {"tenant", "=", "string", []string{""}}} {
 		s.Filters = []Filter{f}
-		if got, _ := choosePlanIndex(s, idx, "pk"); got != "a" {
+		if got, _ := choosePlanIndex(s, idx, []string{"pk"}); got != "a" {
 			t.Fatal("non-equality prefix admitted", got)
 		}
 	}
-	if got, _ := choosePlanIndex(s, map[string][]string{"bad": {"ts", "other"}}, "pk"); got != "" {
+	if got, _ := choosePlanIndex(s, map[string][]string{"bad": {"ts", "other"}}, []string{"pk"}); got != "" {
 		t.Fatal("unordered suffix")
 	}
 }
@@ -149,6 +149,8 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 			}
 			data := [][]driver.Value{{"BASE TABLE", "InnoDB", "id", "bigint unsigned", "", int64(0), nil, "NO", ""}, {"BASE TABLE", "InnoDB", "ts", "datetime(6)", "", int64(0), int64(6), "NO", "DEFAULT_GENERATED"}, {"BASE TABLE", "InnoDB", "tenant", "int unsigned", "", int64(0), nil, "NO", ""}}
 			switch f.scenario {
+			case "text":
+				data[0][3], data[0][4], data[0][5] = "varchar(36)", "utf8mb4_bin", int64(144)
 			case "engine":
 				data[0][1] = "MyISAM"
 			case "precision":
@@ -172,6 +174,12 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 				for i := range data {
 					data[i] = data[i][:6]
 				}
+			case "too_many_keys":
+				for i := int64(2); i <= 9; i++ {
+					data = append(data, []driver.Value{"PRIMARY", i, "tenant", "BTREE", nil, "A", "YES"})
+				}
+			case "primary_prefix":
+				data[0][4] = int64(1)
 			case "composite":
 				data = append(data, []driver.Value{"PRIMARY", int64(2), "tenant", "BTREE", nil, "A", "YES"})
 			case "invisible":
@@ -246,7 +254,7 @@ func TestPlanBoundedDigest(t *testing.T) {
 }
 
 func TestPlanRejectsUnverifiedStructure(t *testing.T) {
-	for _, name := range []string{"partial", "warnings", "grant", "hidden", "trigger", "fk", "engine", "precision", "generated", "missing", "filter_type", "composite", "invisible", "missing_visibility", "desc", "prefix", "no_time"} {
+	for _, name := range []string{"partial", "warnings", "grant", "hidden", "trigger", "fk", "engine", "precision", "generated", "missing", "filter_type", "too_many_keys", "primary_prefix", "invisible", "missing_visibility", "desc", "prefix", "no_time"} {
 		t.Run(name, func(t *testing.T) {
 			f := planFixture{scenario: name}
 			p, err := (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, f.script(t)), planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
@@ -254,5 +262,76 @@ func TestPlanRejectsUnverifiedStructure(t *testing.T) {
 				t.Fatalf("unexpected admission %+v %v", p, err)
 			}
 		})
+	}
+}
+
+func TestMySQLPlanKeyCompatibility(t *testing.T) {
+	for _, scenario := range []string{"integer", "text", "composite"} {
+		f := planFixture{scenario: scenario}
+		conn := newScriptConn(t, f.script(t))
+		p, err := (MySQLEngine{}).Plan(context.Background(), conn, planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, err := planColumns(context.Background(), conn, p.Spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var shapeKey any = "id"
+		if scenario == "composite" {
+			if len(p.PK) != 2 || p.PK[1].Name != "tenant" {
+				t.Fatal("truncated composite")
+			}
+			shapeKey = p.PK
+			spec := p.Spec
+			spec.Strategy = MySQLPrimary
+			if _, err := primaryInspect(context.Background(), conn, spec); !errors.Is(err, ErrStructure) {
+				t.Fatal("id-leading composite PRIMARY accepted")
+			}
+		}
+		want, err := planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", "77", columns, shapeKey, "idx", []string{"tenant", "ts"})
+		digest, hashErr := planHash(p.Version, p.Spec, want)
+		if err != nil || hashErr != nil || p.Shape != want || p.Digest != digest {
+			t.Fatal("shape/digest mismatch", scenario)
+		}
+	}
+}
+
+func TestMySQLCompositeKeyBounds(t *testing.T) {
+	spec := planTestSpec()
+	cols := map[string]planColumn{}
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	for i, name := range keys {
+		col := Column{Name: name, SQLType: "int"}
+		if i < 4 {
+			col.SQLType, col.Collation, col.MaxBytes = "varchar(128)", "utf8mb4_bin", 512
+		}
+		cols[name] = planColumn{Column: col, Nullable: "NO"}
+	}
+	if _, err := mysqlPlanKeys(spec, keys, cols); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []planColumn{
+		{Column: Column{Name: "e", SQLType: "varbinary(1)", MaxBytes: 1}, Nullable: "NO"},
+		{Column: Column{Name: "e", SQLType: "binary(513)", MaxBytes: 513}, Nullable: "NO"},
+		{Column: Column{Name: "e", SQLType: "int"}, Nullable: "YES"},
+		{Column: Column{Name: "e", SQLType: "decimal"}, Nullable: "NO"},
+	} {
+		cols["e"] = bad
+		if _, err := mysqlPlanKeys(spec, keys, cols); !errors.Is(err, ErrStructure) {
+			t.Fatal("invalid PK")
+		}
+	}
+	for _, test := range []struct {
+		suffix []string
+		ok     bool
+	}{
+		{nil, true}, {[]string{"B"}, true}, {[]string{"b", "c"}, true}, {[]string{"c"}, false}, {[]string{"b", "other"}, false}, {[]string{"b", "c", "d"}, false},
+	} {
+		idx := map[string][]string{"test": append([]string{"tenant", "ts"}, test.suffix...)}
+		got, _ := choosePlanIndex(spec, idx, []string{"tenant", "b", "c"})
+		if (got != "") != test.ok {
+			t.Fatal(test.suffix)
+		}
 	}
 }

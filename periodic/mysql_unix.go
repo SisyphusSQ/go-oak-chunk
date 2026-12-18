@@ -49,8 +49,22 @@ func (p Plan) unixCursor(c Cursor) (int64, error) {
 	return n, nil
 }
 
-func (p Plan) mysqlCandidate(key []byte, value any) (Cursor, error) {
-	c := Cursor{Key: [][]byte{key}}
+// The PRIMARY scanner supplies a single []byte; time pages always
+// supply the complete [][]byte in PRIMARY order.
+func (p Plan) mysqlCandidate(key any, value any) (Cursor, error) {
+	var keys [][]byte
+	switch k := key.(type) {
+	case []byte:
+		keys = [][]byte{k}
+	case [][]byte:
+		keys = k
+	default:
+		return Cursor{}, ErrCandidate
+	}
+	if len(keys) != len(p.PK) {
+		return Cursor{}, ErrCandidate
+	}
+	c := Cursor{Key: keys}
 	if p.Spec.Target.unixClock() {
 		c.TimeRule = p.Spec.Target.TimeRule
 		switch v := value.(type) {
@@ -71,6 +85,11 @@ func (p Plan) mysqlCandidate(key []byte, value any) (Cursor, error) {
 			return Cursor{}, err
 		}
 		c.TimeUTC = stamp
+		for i, col := range p.PK {
+			if col.Name == p.Time.Name {
+				c.Key[i] = []byte(p.wall(stamp))
+			}
+		}
 	}
 	if validateCursor(p, c) != nil {
 		return Cursor{}, ErrCandidate
