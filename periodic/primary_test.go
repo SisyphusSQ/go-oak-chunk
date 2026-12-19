@@ -308,3 +308,68 @@ func TestPrimaryRangeSignedAndUnsigned(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryReadAndWriteDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		duration, elapsed, parent, want time.Duration
+	}{
+		{"independent", 2 * time.Minute, 0, 3 * time.Minute, time.Minute},
+		{"resumed scan", time.Minute, 48 * time.Second, 3 * time.Minute, 12 * time.Second},
+		{"earlier parent", 2 * time.Minute, 0, 9 * time.Second, 9 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPrimaryFixture(t)
+			req := &f.request
+			req.Scan.Duration = tc.duration
+			req.Remaining.Duration = nil
+			req.Remaining.Statement = 5 * time.Second
+			req.Remaining.Receipt = 2 * time.Second
+			req.EnforceTotalBudget = true
+			if tc.elapsed > 0 {
+				req.Checkpoint = &PrimaryCursor{Version: req.Plan.Version, Digest: req.Plan.Digest, RunID: req.Binding.RunID, High: "4", After: "2", Scanned: 2, Elapsed: tc.elapsed}
+			}
+			seen := map[string]bool{}
+			check := func(ctx context.Context, stage string, want time.Duration) {
+				t.Helper()
+				seen[stage] = true
+				end, ok := ctx.Deadline()
+				if left := time.Until(end); !ok || left > want || left < want-time.Second {
+					t.Errorf("%s deadline remaining %v, want %v", stage, left, want)
+				}
+			}
+			if err := f.conn.Raw(func(raw any) error {
+				raw.(*mysqlScript).observeSQL = func(ctx context.Context, q string) {
+					switch {
+					case strings.Contains(q, "COUNT(*) FROM (SELECT 1"):
+						check(ctx, "precheck", tc.want)
+					case strings.HasPrefix(q, "SELECT `id`, CASE WHEN"):
+						check(ctx, "segment", tc.want)
+					case strings.HasSuffix(q, "FOR UPDATE"):
+						check(ctx, "lock", 5*time.Second)
+					case strings.HasPrefix(q, "DELETE "):
+						check(ctx, "delete", 5*time.Second)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before, after := f.callbacks.BeforeStatement, f.callbacks.AfterCommit
+			f.callbacks.BeforeStatement = func(ctx context.Context, b Batch) (StatementPermit, error) {
+				check(ctx, "write", 5*time.Second)
+				return before(ctx, b)
+			}
+			f.callbacks.AfterCommit = func(ctx context.Context, rc Receipt) error {
+				check(ctx, "receipt", 2*time.Second)
+				return after(ctx, rc)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.parent)
+			defer cancel()
+			out, err := f.runner().Run(ctx)
+			if err != nil || out.ConfirmedRows != 2 || len(seen) != 6 {
+				t.Fatalf("observed=%v result=%+v err=%v", seen, out, err)
+			}
+		})
+	}
+}

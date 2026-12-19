@@ -143,10 +143,17 @@ func (r *primaryRun) checkpoint(ctx context.Context, event PrimaryEvent) error {
 	return nil
 }
 
+// Each read shares one deadline across its queries. Only the remaining
+// scan time and the enclosing run can shorten the one-minute read limit.
+// The write fence and DELETE retain their separate Remaining.Statement.
+func (r *primaryRun) readContext(ctx context.Context, elapsed time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, min(time.Minute, r.scan.Duration-elapsed))
+}
+
 // Optional breaker for callers whose entire remaining pass must fit the
 // deletion allowance. Recount before the first write and pin the same high key.
 func (r *primaryRun) precheck(ctx context.Context) error {
-	op, cancel := context.WithTimeout(ctx, min(r.req.Remaining.Statement, r.scan.Duration-r.cursor.Elapsed))
+	op, cancel := r.readContext(ctx, r.cursor.Elapsed)
 	defer cancel()
 	started := time.Now()
 	if r.cursor.High == "" {

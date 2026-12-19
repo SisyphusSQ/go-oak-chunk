@@ -4,7 +4,7 @@ Use `periodic.PrimaryEngine{}` only for an explicitly approved `periodic.MySQLPr
 
 ## Planning and execution
 
-1. Resolve the UTC cutoff once. Call `engine.Plan(ctx, read, spec, periodic.CountRequest{Cap: 10000, Timeout: 3*time.Second})`. The planner checks the authenticated account and physical table, metadata visibility, trigger and foreign key safety, PK and filter types. Counts stop at cap+1 and run in bounded key intervals under one total deadline. Never approve an unavailable count.
+1. Resolve the UTC cutoff once. Call `engine.Plan(ctx, read, spec, periodic.CountRequest{Cap: 10000, Timeout: 60*time.Second})`. The planner checks the authenticated account and physical table, metadata visibility, trigger and foreign key safety, PK and filter types. Counts stop at cap+1 and run in bounded key intervals under one total deadline. Never approve an unavailable count.
 2. Persist and approve the returned plan. Acquire the target lock on a dedicated writer in the [approved session time zone](README.md#执行时区) using `engine.Acquire(ctx, writer, plan.Spec.Target, lockName)`. Bind the returned session, plan digest, lease epoch, run, unit, window and remaining DELETE allowances exactly as for the time-index engine. Persist the writer identity before starting. A preflight count is an observation, not a reservation.
 3. Supply the run-scoped lag guard, preparation and write fence through `MySQLHooks`. The controller owns durable storage. Both `Save` and the combined receipt operation must be synchronous and compare the previous checkpoint and active lease. The controller must never use the writer connection inside a callback.
 
@@ -43,6 +43,12 @@ func Start(ctx context.Context, writer *sql.Conn, req periodic.MySQLRequest,
 ```
 
 Run the returned runner once with `result, err := runner.Run(ctx)`. Check both the error and the result. Stop and Wait are local. For takeover, independently inspect the previous writer with VerifyStopped and reconcile any pending intent before granting a new lease. Release the lock only on the owning, healthy connection when the transaction outcome is known.
+
+## Read and write deadlines
+
+The planner uses the total timeout supplied in `CountRequest.Timeout`. During execution, each segment read and the optional whole-pass allowance check get up to 60 seconds each. They share the cumulative `Scan.Duration` budget. An earlier parent deadline, run limit or window end takes precedence. Set the driver's socket read timeout above 60 seconds to let the application enforce this limit.
+
+`Remaining.Statement` still limits session validation during setup and the write transaction, including row locks, authorization and DELETE. `Remaining.Receipt` still limits checkpoint and receipt persistence.
 
 ## Scan evidence and recovery
 
