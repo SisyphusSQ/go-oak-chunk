@@ -62,9 +62,21 @@ func TestUnixContract(t *testing.T) {
 		if tidbValidSpec(badFilter) {
 			t.Fatal("TiDB accepted Unix with second clock predicate")
 		}
-		s.Strategy = OBPartition
-		if obSpec(s) == nil {
-			t.Fatal("OB accepted Unix")
+		for _, strategy := range []Strategy{OBPartition, OBPrimary} {
+			s.Strategy = strategy
+			if err := obSpec(s); err != nil {
+				t.Fatalf("OB %s rejected valid Unix spec: %v", strategy, err)
+			}
+			badOBScan := s
+			badOBScan.TiDBScan = &TiDBScan{PageRows: 100, RowsPerSec: 100, RequestsPerSec: 10}
+			if obSpec(badOBScan) == nil {
+				t.Fatalf("OB %s accepted Unix with TiDBScan", strategy)
+			}
+			badOBFilter := s
+			badOBFilter.Filters = []Filter{{Field: strings.ToUpper(s.TimeColumn), Op: "IS NULL"}}
+			if obSpec(badOBFilter) == nil {
+				t.Fatalf("OB %s accepted Unix with second clock predicate", strategy)
+			}
 		}
 		s = p.Spec
 		s.Filters = []Filter{{Field: strings.ToUpper(s.TimeColumn), Op: "IS NULL"}}
@@ -91,9 +103,6 @@ func TestUnixSpecRejectsUnknownRuleAndNonpositiveBounds(t *testing.T) {
 		spec.Target.TimeRule = "unix-nanoseconds-v1"
 		if valid() {
 			t.Errorf("%s accepted an unknown rule", strategy)
-		}
-		if strategy != MySQLTime && strategy != MySQLPrimary && strategy != TiDBTuple {
-			continue
 		}
 		for _, rule := range []string{UnixSeconds, UnixMilliseconds} {
 			spec.Target.TimeRule = rule

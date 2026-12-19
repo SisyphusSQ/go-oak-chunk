@@ -130,13 +130,31 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	if len(keys) == 0 || len(keys) > 64 {
 		return OBPlan{}, ErrStructure
 	}
-	generated := func(c planColumn) bool { return strings.Contains(strings.ToUpper(c.Extra), " GENERATED") }
+	generated := func(c planColumn) bool { return slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") }
 	clock := cols[s.TimeColumn]
-	if (planBaseType(clock.SQLType) != "datetime" && planBaseType(clock.SQLType) != "timestamp") || clock.Precision < 0 || clock.Precision > 6 || generated(clock) {
+	base := planBaseType(clock.SQLType)
+	if clock.Name == "" || generated(clock) {
+		return OBPlan{}, ErrStructure
+	}
+	switch {
+	case s.Target.unixClock():
+		if base != "bigint" {
+			return OBPlan{}, ErrStructure
+		}
+		clock.Precision = 0
+	case base == "date":
+		if clock.Precision != 0 {
+			return OBPlan{}, ErrStructure
+		}
+	case base == "datetime" || base == "timestamp":
+		if clock.Precision < 0 || clock.Precision > 6 {
+			return OBPlan{}, ErrStructure
+		}
+	default:
 		return OBPlan{}, ErrStructure
 	}
 	p.Time = clock.Column
-	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+	if !p.validMySQLClockRule() {
 		return OBPlan{}, ErrStructure
 	}
 	for _, f := range s.Filters {
@@ -175,7 +193,7 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	}
 	var shape string
 	if s.Strategy == OBPrimary {
-		if len(p.PK) != 1 || mysqlIntegerBits(p.PK[0].SQLType) == 0 {
+		if len(p.PK) != 1 || p.PK[0].Name == s.TimeColumn || mysqlIntegerBits(p.PK[0].SQLType) == 0 {
 			return OBPlan{}, ErrStructure
 		}
 	} else {
@@ -379,9 +397,12 @@ func (OBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountReques
 			continue
 		}
 		left := count.Cap + 1 - total
-		where, values, _ := p.boundFilters()
-		sqlBody := "COUNT(*) FROM (SELECT /*+ PARALLEL(1) */ 1 FROM " + obSource(p, part) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + quoted(p.Time.Name) + " < ?" + where + " LIMIT ?) AS candidates"
-		params := append(append([]any{p.wall(s.CutoffUTC)}, values...), left)
+		pred, values, predErr := p.mysqlPredicate()
+		if predErr != nil {
+			return OBPlan{}, sessionError(op, ErrStructure)
+		}
+		sqlBody := "COUNT(*) FROM (SELECT /*+ PARALLEL(1) */ 1 FROM " + obSource(p, part) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + pred + " LIMIT ?) AS candidates"
+		params := append(values, left)
 		var n int64
 		if obExplain(op, c, p, sqlBody, params, true) != nil || c.QueryRowContext(op, obReadSQL(op, sqlBody), params...).Scan(&n) != nil || n < 0 || n > left {
 			p.Digest = ""
