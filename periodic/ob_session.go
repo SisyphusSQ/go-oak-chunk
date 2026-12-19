@@ -63,6 +63,10 @@ func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 }
 
 func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
+	return obInspectSessionLimits(ctx, q, t, worker, nil)
+}
+
+func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker string, txLimit *time.Duration) (Session, error) {
 	if strings.TrimSpace(t.Resource) == "" || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
 		return Session{}, ErrIdentity
 	}
@@ -100,6 +104,9 @@ func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string
 		return Session{}, obIdentityError(ctx, "ob_account_mismatch", nil)
 	}
 	t.AccountDigest = hash
+	if txLimit != nil {
+		*txLimit = time.Duration(min(trx, idle)) * time.Microsecond
+	}
 	return Session{Target: t, ConnectionID: id, Worker: worker}, nil
 }
 

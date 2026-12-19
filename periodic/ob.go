@@ -76,6 +76,11 @@ type OBHooks struct {
 	// committed or confirmed a direct 1205 rollback. Successful settlement
 	// reports ErrWrite, Last = first rollback, Effect = RolledBack, Ack = Durable.
 	ReleaseTerminalLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
+	// ReleaseAgedBatch opts fresh partition waves into a pre-DELETE budget
+	// check. Persist a no-write receipt for this exact reservation. Called
+	// only after every writer has rolled back, before any DELETE was sent.
+	// age includes the oldest BEGIN round trip. Never advance a cursor.
+	ReleaseAgedBatch func(ctx context.Context, batch Batch, age time.Duration) error
 }
 
 // OBResult.Pending records issued batches requiring reconciliation. A frozen
@@ -108,6 +113,16 @@ type OBDisposition struct {
 	Ack         Ack
 	Phase       string
 	Delete      OBDeleteDiagnostic
+	Commit      OBCommitDiagnostic
+}
+
+// OBCommitDiagnostic describes only this batch's failed Tx.Commit call.
+// Even a server error is not a rollback receipt. The outcome stays Unknown.
+type OBCommitDiagnostic struct {
+	Kind        string
+	ErrorNumber uint16        // MySQL protocol number, only for Kind "server".
+	Before      time.Duration // Successful BeginTx return to Commit entry.
+	Elapsed     time.Duration // Time inside Commit.
 }
 
 // OBDeleteDiagnostic belongs only to this disposition's batch. It never
