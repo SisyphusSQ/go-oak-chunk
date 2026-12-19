@@ -92,6 +92,14 @@ func tidbCompare(p Plan, a, b [][]byte) (int, bool) {
 	return 0, true
 }
 
+func tidbTimePredicate(p Plan) (string, any) {
+	col := quoted(p.Time.Name)
+	if p.Spec.Target.unixClock() {
+		return col + " > 0 AND " + col + " < ?", p.Spec.unixCutoff()
+	}
+	return col + " < ?", tidbCutoff(p)
+}
+
 // For ISO dates walk physical handles, even when none of the scanned rows
 // qualify. Validate dates again under lock before admitting any DELETE.
 func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count, withDate bool) (string, []any, error) {
@@ -124,8 +132,9 @@ func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count, withDate bool) (s
 		if err != nil {
 			return "", nil, err
 		}
-		query += " AND " + quoted(p.Time.Name) + " < ?" + where
-		args = append(args, tidbCutoff(base))
+		pred, bound := tidbTimePredicate(base)
+		query += " AND " + pred + where
+		args = append(args, bound)
 		args = append(args, filters...)
 	}
 	return query + " ORDER BY " + cols + " LIMIT ?", append(args, limit), nil
@@ -398,8 +407,9 @@ func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Wi
 	if err != nil {
 		return 0, err
 	}
-	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + quoted(p.Time.Name) + " < ?" + clause + scope.clause + " AND " + in
-	args := append([]any{tidbCutoff(p)}, filter...)
+	pred, bound := tidbTimePredicate(p)
+	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + pred + clause + scope.clause + " AND " + in
+	args := append([]any{bound}, filter...)
 	args = append(args, scope.args...)
 	args = append(args, keys...)
 	if !w.Unlimited {
