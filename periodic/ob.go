@@ -70,6 +70,12 @@ type OBHooks struct {
 	// precisely this reservation, without moving a cursor, before returning nil.
 	// A failure freezes the wave. A subsequent page always needs fresh permits.
 	ReleaseLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
+	// ReleaseTerminalLockWait additionally opts into settling (never retrying)
+	// exhausted or simultaneous verified waits. Like ReleaseLockWait it must
+	// durably release exactly one reservation. All active writers must have
+	// committed or confirmed a direct 1205 rollback. Successful settlement
+	// reports ErrWrite, Last = first rollback, Effect = RolledBack, Ack = Durable.
+	ReleaseTerminalLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
 }
 
 // OBResult.Pending records issued batches requiring reconciliation. A frozen

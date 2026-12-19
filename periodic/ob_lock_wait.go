@@ -23,13 +23,14 @@ func (b *obLockWaitBudget) limit(part string, size int) int {
 }
 
 // Called only after joining the writers. Never use a server number from a
-// joined error or attempt recovery across an unconfirmed sibling outcome.
-func (r *obRun) lockWaitCandidate(jobs []obJob) *obJob {
+// joined error or attempt settlement across an unconfirmed sibling outcome.
+// The first wait identifies the failure. Terminal settlement never authorizes
+// a retry, even when some other partition still has attempts left.
+func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 	if r.hooks.ReleaseLockWait == nil || r.hooks.BeforeStatementWave == nil || r.hooks.AfterCommitWave == nil ||
-		r.req.Plan.Spec.Strategy != OBPartition || r.lockWait.total >= 8 {
-		return nil
+		r.req.Plan.Spec.Strategy != OBPartition {
+		return nil, false
 	}
-	var candidate *obJob
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" && len(j.page) == 0 && j.err == nil {
@@ -37,24 +38,30 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) *obJob {
 		}
 		if !j.guardEntered || j.peerStopped || j.structureStage != "" || j.part == "" || j.batch.Number <= 0 ||
 			j.batch.Next.Partition != j.part || j.batch.Limit <= 0 {
-			return nil
+			return nil, false
 		}
 		if j.effect == Committed && j.err == nil {
 			continue
 		}
-		if candidate != nil || j.effect != RolledBack || j.phase != "execute" || j.err != ErrWrite || !j.lockWait ||
+		if j.effect != RolledBack || j.phase != "execute" || j.err != ErrWrite || !j.lockWait ||
 			j.deleteDiag.Kind != "server" || j.deleteDiag.ErrorNumber != 1205 {
-			return nil
+			return nil, false
 		}
-		if p := r.lockWait.partitions[j.part]; p != nil && p.attempts >= 2 {
-			return nil
+		p := r.lockWait.partitions[j.part]
+		if first != nil || r.lockWait.total >= 8 || p != nil && p.attempts >= 2 {
+			if r.hooks.ReleaseTerminalLockWait == nil {
+				return nil, false
+			}
+			terminal = true
 		}
-		candidate = j
+		if first == nil {
+			first = j
+		}
 	}
-	return candidate
+	return first, terminal
 }
 
-func (r *obRun) releaseLockWait(ctx context.Context, j *obJob) (err error) {
+func (r *obRun) releaseLockWait(ctx context.Context, j *obJob, terminal bool) (err error) {
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
 	defer func() {
@@ -62,7 +69,11 @@ func (r *obRun) releaseLockWait(ctx context.Context, j *obJob) (err error) {
 			err = ErrReceipt
 		}
 	}()
-	if err = r.hooks.ReleaseLockWait(op, copyBatch(j.batch), j.deleteDiag); err != nil {
+	release := r.hooks.ReleaseLockWait
+	if terminal {
+		release = r.hooks.ReleaseTerminalLockWait
+	}
+	if err = release(op, copyBatch(j.batch), j.deleteDiag); err != nil {
 		return errors.Join(ErrReceipt, hookFailure{err})
 	}
 	if err = op.Err(); err != nil {

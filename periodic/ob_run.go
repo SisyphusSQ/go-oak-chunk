@@ -1316,17 +1316,17 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 	}
 	var failure error
 	peerStopped := false
-	release := r.lockWaitCandidate(jobs)
+	release, terminal := r.lockWaitCandidate(jobs)
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
 			continue
 		}
 		ack := NotDue
-		if j == release && failure == nil && r.control.checkTime(ctx) == nil {
+		if failure == nil && (terminal && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
 			// Acknowledge in issue order. Later peers may only advance their
 			// watermarks when all preceding receipts, including this one, exist.
-			releaseErr := r.releaseLockWait(ctx, j)
+			releaseErr := r.releaseLockWait(ctx, j, terminal)
 			if releaseErr == nil {
 				continue
 			}
@@ -1389,6 +1389,13 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)
 		}
+	}
+	if terminal && failure == nil {
+		// The known DELETE failure is not a receipt gap. Only report the
+		// terminal acknowledgement after every sibling has settled in order.
+		out.Last, out.LastReceipt = &release.batch, nil
+		out.Phase, out.Effect, out.Ack = release.phase, RolledBack, Durable
+		return ErrWrite
 	}
 	// An earlier lost COMMIT or ROLLBACK is still the primary unknown.
 	// Expose a later route failure without replacing its disposition.
