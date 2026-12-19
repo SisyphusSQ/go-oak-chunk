@@ -316,7 +316,7 @@ func planSafety(ctx context.Context, q mysqlQuery, t Target) (int, error) {
 // LIMIT keeps the derived table separate without hiding ambiguous matches.
 const planColumnsQuery = `SELECT t.TABLE_TYPE,t.ENGINE,c.COLUMN_NAME,c.COLUMN_TYPE,
  COALESCE(c.COLLATION_NAME,''),COALESCE(c.CHARACTER_OCTET_LENGTH,0),
- c.DATETIME_PRECISION,c.IS_NULLABLE,c.EXTRA
+ c.DATETIME_PRECISION,c.IS_NULLABLE,c.EXTRA /*!50706 ,CAST(c.GENERATION_EXPRESSION AS BINARY) */
  FROM (SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES
  WHERE TABLE_SCHEMA=? AND TABLE_NAME=? LIMIT 18446744073709551615) t
  JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME
@@ -325,6 +325,30 @@ const planColumnsQuery = `SELECT t.TABLE_TYPE,t.ENGINE,c.COLUMN_NAME,c.COLUMN_TY
 type planColumn struct {
 	Column
 	Nullable, Extra string
+	// Omission preserves the digest of every previously admissible plan.
+	GenerationHash string `json:",omitempty"`
+}
+
+// Stored values are read only through a bound predicate. Never interpolate the
+// expression into SQL. Rechecking the plan under the table pin also checks its
+// expression, even if the name and type of the column did not change.
+func (c *planColumn) bindGeneration(s Spec, expression []byte) bool {
+	extra := strings.ToUpper(strings.Join(strings.Fields(c.Extra), " "))
+	if !slices.Contains(strings.Fields(extra), "GENERATED") {
+		return len(expression) == 0
+	}
+	if extra != "STORED GENERATED" || s.Strategy != MySQLTime || s.usesUniqueKey() ||
+		strings.EqualFold(c.Name, s.TimeColumn) || mysqlIntegerBits(c.SQLType) == 0 ||
+		len(expression) == 0 || !utf8.Valid(expression) || strings.TrimSpace(string(expression)) == "" {
+		return false
+	}
+	for _, f := range s.Filters {
+		if strings.EqualFold(c.Name, f.Field) {
+			c.GenerationHash = fmt.Sprintf("%x", sha256.Sum256(expression))
+			return true
+		}
+	}
+	return false
 }
 
 func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColumn, error) {
@@ -344,14 +368,24 @@ func planColumnsFor(ctx context.Context, q mysqlQuery, s Spec, extraCols []strin
 		return nil, ErrStructure
 	}
 	defer rows.Close()
+	// MySQL 5.6 omits the versioned projection entirely.
+	fields, err := rows.Columns()
+	if err != nil || (len(fields) != 9 && len(fields) != 10) {
+		return nil, ErrStructure
+	}
 	cols := make(map[string]planColumn)
 	for rows.Next() {
 		var kind, eng string
 		var c planColumn
 		var precision sql.NullInt64
-		if rows.Scan(&kind, &eng, &c.Name, &c.SQLType, &c.Collation, &c.MaxBytes, &precision, &c.Nullable, &c.Extra) != nil ||
+		var expression []byte
+		dest := []any{&kind, &eng, &c.Name, &c.SQLType, &c.Collation, &c.MaxBytes, &precision, &c.Nullable, &c.Extra}
+		if len(fields) == 10 {
+			dest = append(dest, &expression)
+		}
+		if rows.Scan(dest...) != nil ||
 			kind != "BASE TABLE" || eng != "InnoDB" || !sessionIdentifier.MatchString(c.Name) ||
-			c.SQLType == "" || !utf8.ValidString(c.SQLType) || slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") {
+			c.SQLType == "" || !utf8.ValidString(c.SQLType) || !c.bindGeneration(s, expression) {
 			return nil, ErrStructure
 		}
 		name := strings.ToLower(c.Name)
@@ -523,7 +557,7 @@ func mysqlPlanKeys(s Spec, names []string, cols map[string]planColumn) ([]Column
 	for _, name := range names {
 		lower := strings.ToLower(name)
 		c, ok := cols[lower]
-		if !ok || seen[lower] || c.Nullable != "NO" {
+		if !ok || seen[lower] || c.Nullable != "NO" || c.GenerationHash != "" {
 			return nil, ErrStructure
 		}
 		seen[lower] = true
