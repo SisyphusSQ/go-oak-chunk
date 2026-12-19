@@ -12,10 +12,11 @@ import (
 type Strategy string
 
 const (
-	MySQLTime    Strategy = "mysql.time.v1"
-	MySQLPrimary Strategy = "mysql.primary.v1" // reserved
-	TiDBTuple    Strategy = "tidb.tuple.v1"    // reserved
-	OBPartition  Strategy = "ob.partition.v1"  // reserved
+	MySQLTime      Strategy = "mysql.time.v1"
+	MySQLPrimary   Strategy = "mysql.primary.v1"   // reserved
+	MySQLPartition Strategy = "mysql.partition.v1" // single-level partitioned MySQL
+	TiDBTuple      Strategy = "tidb.tuple.v1"      // reserved
+	OBPartition    Strategy = "ob.partition.v1"    // reserved
 )
 
 type Target struct {

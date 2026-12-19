@@ -166,7 +166,7 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 		return ErrPlan
 	}
 	if spec.Target.unixClock() {
-		if strategy != MySQLTime && strategy != MySQLPrimary && strategy != OBPrimary && strategy != OBTime && strategy != OBPartition || spec.TiDBScan != nil || spec.unixCutoff() <= 0 {
+		if strategy != MySQLTime && strategy != MySQLPrimary && strategy != MySQLPartition && strategy != OBPrimary && strategy != OBTime && strategy != OBPartition || spec.TiDBScan != nil || spec.unixCutoff() <= 0 {
 			return ErrPlan
 		}
 		for _, f := range spec.Filters {
