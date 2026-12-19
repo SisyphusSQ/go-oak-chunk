@@ -81,16 +81,27 @@ func TestSessionAcquireAndRelease(t *testing.T) {
 func TestSessionIdentity(t *testing.T) {
 	ctx := context.Background()
 	w := sessionExpected()
-	t.Run("mysql57", func(t *testing.T) {
-		step := sessionIdentity(42)
-		step.row[5] = "5.7.44-log"
-		physical := sessionTable(77)
-		physical.query = "SELECT TABLE_ID FROM information_schema.INNODB_SYS_TABLES WHERE NAME = BINARY ?"
-		err := checkWriter(ctx, sessionConn(t, step, physical, sessionLock(sessionOwnerSQL, int64(42))), w)
-		if err != nil {
-			t.Fatal(err)
-		}
-	})
+	for _, version := range []string{"5.6.51-log", "5.7.44-log"} {
+		t.Run(version, func(t *testing.T) {
+			step := sessionIdentity(42)
+			step.row[5] = version
+			physical := sessionTable(77)
+			physical.query = "SELECT TABLE_ID FROM information_schema.INNODB_SYS_TABLES WHERE NAME = BINARY ?"
+			err := checkWriter(ctx, sessionConn(t, step, physical, sessionLock(sessionOwnerSQL, int64(42))), w)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, version := range []string{"5.5.62", "5.6", "5.6.51garbage", "5.6.51-MariaDB", "5.6.51-TiDB", "5.6.51-OceanBase"} {
+		t.Run(version, func(t *testing.T) {
+			step := sessionIdentity(42)
+			step.row[5] = version
+			if err := checkWriter(ctx, sessionConn(t, step), w); !errors.Is(err, ErrIdentity) {
+				t.Fatalf("unexpected identity result: %v", err)
+			}
+		})
+	}
 	for i, value := range []driver.Value{"other", "cleanup@elsewhere", "else", int64(0), "+08:00", "5.7.25-TiDB", int64(0)} {
 		t.Run(fmt.Sprintf("column_%d", i), func(t *testing.T) {
 			step := sessionIdentity(42)

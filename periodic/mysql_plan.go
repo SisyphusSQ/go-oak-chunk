@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	planRelease = regexp.MustCompile(`^(5\.7|8\.0)\.([0-9]{1,3})(-[A-Za-z0-9][A-Za-z0-9._+~-]*)?$`)
+	planRelease = regexp.MustCompile(`^(5\.[67]|8\.0)\.([0-9]{1,3})(-[A-Za-z0-9][A-Za-z0-9._+~-]*)?$`)
 	planInteger = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 )
 
@@ -233,6 +233,16 @@ const planSafetyQuery = `SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRI
  AND (UNIQUE_CONSTRAINT_SCHEMA=? OR UNIQUE_CONSTRAINT_SCHEMA IS NULL OR UNIQUE_CONSTRAINT_SCHEMA='')
  AND (DELETE_RULE IS NULL OR DELETE_RULE NOT IN ('RESTRICT','NO ACTION')))`
 
+// Use the same product and release checks for physical identity and the
+// catalog query. A MySQL protocol prefix alone cannot identify the server.
+func mysqlRelease(version string) []string {
+	product := strings.ToLower(version)
+	if strings.Contains(product, "tidb") || strings.Contains(product, "oceanbase") || strings.Contains(product, "mariadb") {
+		return nil
+	}
+	return planRelease.FindStringSubmatch(version)
+}
+
 // planSafety returns the expected number of index metadata fields. MySQL 8
 // must supply IS_VISIBLE even if a proxy strips a versioned SQL comment.
 func planSafety(ctx context.Context, q mysqlQuery, t Target) (int, error) {
@@ -249,11 +259,11 @@ func planSafety(ctx context.Context, q mysqlQuery, t Target) (int, error) {
 		return 0, ErrIdentity
 	}
 	grantee := "'" + user + "'@'" + host + "'"
-	release := planRelease.FindStringSubmatch(version)
+	release := mysqlRelease(version)
 	if release == nil {
 		return 0, ErrStructure
 	}
-	legacy := release[1] == "5.7"
+	legacy := release[1] != "8.0"
 	patch, _ := strconv.Atoi(release[2])
 	if !legacy && patch >= 16 {
 		var partial int

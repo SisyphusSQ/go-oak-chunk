@@ -67,7 +67,8 @@ func Observe(ctx context.Context, observer *sql.Conn, old periodic.Prior) (perio
 
 ## 故障判定与能力边界
 
-- 仅支持已验证的 MySQL 5.7.x、8.0.x、非分区 InnoDB 基表，时间索引策略支持 1 至 8 列非空、非生成的主键。整型可含无符号类型，char/varchar（utf8mb4、utf8、utf8mb3、ascii）和 binary/varbinary 每列最多 512 字节，合计最多 2048 字节。非 Unix 时间列 datetime/timestamp/date 可参与复合主键。主键扫描仍仅接受单列整型 id。
+- 目标版本准入覆盖 MySQL 5.6.x、5.7.x、8.0.x 的非分区 InnoDB 基表，时间索引策略支持 1 至 8 列非空、非生成的主键。整型可含无符号类型，char/varchar（utf8mb4、utf8、utf8mb3、ascii）和 binary/varbinary 每列最多 512 字节，合计最多 2048 字节。非 Unix 时间列 datetime/timestamp/date 可参与复合主键。主键扫描仍仅接受单列整型 id。
+- 时间索引和主键扫描在 MySQL 5.6/5.7 使用 `INNODB_SYS_TABLES` 核对物理表，检查六列索引元数据。外键目录查询产生警告时拒绝执行。5.6 的写连接须独占，持锁期间不能再申请其他命名锁。
 - 时间索引计划允许 CHAR、VARCHAR、VARBINARY 的合法空串，游标用非 nil 的零长度字节切片表示，序列化为 Base64 空串。SQL NULL、缺失分量及整型空串仍拒绝。固定长度 BINARY 必须保留填充后的全部字节。
 - 复合键游标保存 PRIMARY 顺序的全部列。续读按时间和去除时间列、等值前缀列后的剩余主键排序，显式索引后缀须依次匹配该序列的开头。按完整主键元组加锁、删除，每批主键参数最多 40000 个。使用可见完整升序 BTREE，时间列前缀须由非空等值固定，能按时间和 PK 顺序推进。拒绝破坏排序的中间列、filesort、临时表、不可证实的访问路径。每次按 (time, PK) 续读，同时间行按原列排序规则处理。
 - 依赖可见的 InnoDB 物理表目录、全局 SELECT 和目标 TRIGGER 权限证据，拒绝部分撤销、删除触发器或可能产生副作用的入站外键。计划采用固定 UTC 截止及最多 10 项 AND 过滤，IN 最多 100 值。计数限定 cap+1，结合 EXPLAIN、服务端时间提示和上下文超时。限匹配条数不保证实际扫描条数。

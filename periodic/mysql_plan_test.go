@@ -111,6 +111,8 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 		version := "8.0.36"
 		if f.scenario == "legacy" || f.scenario == "warnings" {
 			version = "5.7.40"
+		} else if f.scenario == "mysql56" || f.scenario == "warnings56" {
+			version = "5.6.51-log"
 		}
 		switch {
 		case q == sessionIdentitySQL:
@@ -120,12 +122,12 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 		case strings.HasPrefix(q, "SELECT VERSION()"):
 			return mysqlRows("version,user,fk", []driver.Value{version, "user@host", int64(1)}), nil
 		case q == "SELECT @@global.partial_revokes":
-			if version == "5.7.40" {
-				t.Fatal("5.7 queried 8.0 variable")
+			if strings.HasPrefix(version, "5.") {
+				t.Fatal("MySQL 5.x queried 8.0 variable")
 			}
 			return mysqlRows("partial", []driver.Value{map[string]int64{"partial": 1}[f.scenario]}), nil
 		case q == "SHOW COUNT(*) WARNINGS":
-			return mysqlRows("warnings", []driver.Value{map[string]int64{"warnings": 1}[f.scenario]}), nil
+			return mysqlRows("warnings", []driver.Value{map[string]int64{"warnings": 1, "warnings56": 1}[f.scenario]}), nil
 		case q == planSafetyQuery:
 			if len(a) != 9 || a[0].Value != "'user'@'host'" || a[7].Value != "events" || a[8].Value != "app" {
 				t.Fatalf("bad catalog args %v", a)
@@ -169,7 +171,7 @@ func (f *planFixture) script(t *testing.T) *mysqlScript {
 			data := [][]driver.Value{{"PRIMARY", int64(1), "id", "BTREE", nil, "A", "YES"}, {"idx", int64(1), "tenant", "BTREE", nil, "A", "YES"}, {"idx", int64(2), "ts", "BTREE", nil, "A", "YES"}}
 			names := "index,seq,col,kind,sub,dir,visible"
 			switch f.scenario {
-			case "legacy", "missing_visibility":
+			case "legacy", "mysql56", "missing_visibility":
 				names = "index,seq,col,kind,sub,dir"
 				for i := range data {
 					data[i] = data[i][:6]
@@ -219,7 +221,7 @@ func TestPlanBoundedDigest(t *testing.T) {
 		name  string
 		count int64
 		state string
-	}{{"cap", 10, "exact"}, {"cap_plus_one", 11, "at_least"}, {"legacy", 0, "exact"}, {"drift", 8, "exact"}, {"timeout", 0, "unavailable"}, {"invalid", 12, "unavailable"}, {"filesort", 0, "unavailable"}} {
+	}{{"cap", 10, "exact"}, {"cap_plus_one", 11, "at_least"}, {"legacy", 0, "exact"}, {"mysql56", 0, "exact"}, {"drift", 8, "exact"}, {"timeout", 0, "unavailable"}, {"invalid", 12, "unavailable"}, {"filesort", 0, "unavailable"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := planFixture{scenario: tc.name, count: tc.count}
 			spec := planTestSpec()
@@ -254,7 +256,7 @@ func TestPlanBoundedDigest(t *testing.T) {
 }
 
 func TestPlanRejectsUnverifiedStructure(t *testing.T) {
-	for _, name := range []string{"partial", "warnings", "grant", "hidden", "trigger", "fk", "engine", "precision", "generated", "missing", "filter_type", "too_many_keys", "primary_prefix", "invisible", "missing_visibility", "desc", "prefix", "no_time"} {
+	for _, name := range []string{"partial", "warnings", "warnings56", "grant", "hidden", "trigger", "fk", "engine", "precision", "generated", "missing", "filter_type", "too_many_keys", "primary_prefix", "invisible", "missing_visibility", "desc", "prefix", "no_time"} {
 		t.Run(name, func(t *testing.T) {
 			f := planFixture{scenario: name}
 			p, err := (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, f.script(t)), planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
