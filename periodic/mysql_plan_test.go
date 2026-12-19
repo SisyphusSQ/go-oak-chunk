@@ -337,3 +337,86 @@ func TestMySQLCompositeKeyBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredFilterPlanBinding(t *testing.T) {
+	plan := func(extra string, expr driver.Value) (Plan, error) {
+		f := &planFixture{count: 1}
+		script := f.script(t)
+		query := script.query
+		script.query = func(q string, args []driver.NamedValue) (driver.Rows, error) {
+			rows, err := query(q, args)
+			if err != nil || !strings.HasPrefix(q, planColumnsQuery) {
+				return rows, err
+			}
+			c := rows.(*scriptedRows)
+			c.names = append(c.names, "expression")
+			for i := range c.data {
+				c.data[i] = append(c.data[i], "")
+			}
+			c.data[2][8], c.data[2][9] = extra, expr
+			return rows, nil
+		}
+		return (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, script), planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
+	}
+	before, err := plan("STORED GENERATED", "(flag > 0)")
+	if err != nil || before.Digest == "" {
+		t.Fatal(err)
+	}
+	after, err := plan("STORED GENERATED", "(flag >= 0)")
+	if err != nil || before.Shape == after.Shape || before.Digest == after.Digest {
+		t.Fatal("expression drift not detected", err)
+	}
+	regular, err := plan("", nil)
+	if err != nil || before.Digest == regular.Digest {
+		t.Fatal("column mode not bound", err)
+	}
+	old, err := (MySQLEngine{}).Plan(context.Background(), newScriptConn(t, (&planFixture{scenario: "mysql56"}).script(t)), planTestSpec(), CountRequest{Cap: 10, Timeout: time.Second})
+	if err != nil || regular.Digest != old.Digest {
+		t.Fatal("ordinary plan changed", err)
+	}
+	for _, tc := range []struct {
+		extra string
+		expr  driver.Value
+	}{
+		{"VIRTUAL GENERATED", "(flag > 0)"}, {"STORED GENERATED", nil}, {"STORED GENERATED", " "}, {"STORED GENERATED", []byte{0xff}},
+		{"GENERATED", "expr"}, {"", "expr"}, {"STORED GENERATED INVISIBLE", "expr"},
+	} {
+		if p, e := plan(tc.extra, tc.expr); !errors.Is(e, ErrStructure) || p.Digest != "" {
+			t.Error("unverified filter admitted", tc.extra, e)
+		}
+	}
+}
+
+func TestStoredFilterNeverBecomesAKeyOrClock(t *testing.T) {
+	spec := planTestSpec()
+	c := planColumn{Column: Column{Name: "tenant", SQLType: "int"}, Extra: "STORED GENERATED", Nullable: "NO"}
+	expr := []byte("(state = 0)")
+	if !c.bindGeneration(spec, expr) {
+		t.Fatal("filter refused")
+	}
+	if _, err := mysqlPlanKeys(spec, []string{"tenant"}, map[string]planColumn{"tenant": c}); !errors.Is(err, ErrStructure) {
+		t.Fatal("generated key accepted")
+	}
+	for _, strategy := range []Strategy{MySQLPrimary, MySQLPartition, OBPartition} {
+		other := spec
+		other.Strategy = strategy
+		if c.bindGeneration(other, expr) {
+			t.Error("changed strategy", strategy)
+		}
+	}
+	for _, modify := range []func(*Spec){
+		func(s *Spec) { s.TimeColumn = "TENANT" },
+		func(s *Spec) { s.KeyIndex = "uk" },
+		func(s *Spec) { s.Filters = nil },
+	} {
+		other := spec
+		modify(&other)
+		if c.bindGeneration(other, expr) {
+			t.Error("accepted column outside stored filter scope")
+		}
+	}
+	c.SQLType = "varchar(8)"
+	if c.bindGeneration(spec, expr) {
+		t.Error("accepted noninteger generated filter")
+	}
+}
