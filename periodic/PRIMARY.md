@@ -58,3 +58,17 @@ The planner uses the total timeout supplied in `CountRequest.Timeout`. During ex
 * In AfterCommit, obtain `PrimaryReceipt` through `PrimaryProgress(ctx)` and commit its cursor in the **same** metadata transaction as the receipt. There is no second Save for receipts. The last inspected key may exceed the last matching key. Use the event cursor, never `Batch.Next`, to resume. `Result.DurableCursor` is intentionally nil for this strategy.
 * `PrimaryYield` marks a soft boundary (`YieldAt`) or a consumed scan allowance. Allowances cannot be replenished without controller approval. A read timeout fails without advancing the unconfirmed interval. An empty table or no remaining keys produces `PrimaryWrap`. The last advance or receipt can also set `Complete` directly.
 * Set `MySQLRequest.Resume` to nil. A fresh pass starts with no checkpoint, `NextNumber=1` and `Confirmed=0`. Resume only a trusted durable checkpoint using the same plan digest and run ID, `NextNumber=checkpoint.Number+1`, `Confirmed=checkpoint.Confirmed` and the remaining DELETE budget. An old writer's pending intent, a blocked checkpoint or a completed pass cannot resume. Do not clear those flags to retry. Unknown commit or missing receipt leaves the intent unresolved. Freeze the scope and reconcile it, even if the old writer has stopped.
+
+## Paced scans without a planning count
+
+For a controller that uses a scan checkpoint and does not require a planning count, use
+`PlanForScan(ctx, conn, spec, timeout)` and `NewPacedRun(ctx, conn, req, hooks, rowsPerSec)` together.
+The plan retains the target, shape and digest checks. Its count has state `not_requested`.
+Do not interpret the missing count as zero. The original `NewRun` rejects this state.
+
+The first page can start immediately. The next read waits outside transactions for the visible
+keys on the previous page, including misses. The wait honors cancellation. `Scan.Rows` and
+`Scan.Duration` include the persisted watermark. For a new tick, add only the new allowance
+to the saved counters and keep the same upper key and cutoff. With `EnforceTotalBudget`,
+the pre-write verification consumes up to half the remaining read allowance by integer range
+width. Failure to prove the whole pass stops before the first write.

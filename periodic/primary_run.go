@@ -11,6 +11,7 @@ import (
 
 type primaryRun struct {
 	*mysqlRun
+	pace    *primaryReadPacer
 	scan    PrimaryLimits
 	save    func(context.Context, PrimaryEvent) error
 	cursor  PrimaryCursor
@@ -53,7 +54,18 @@ func primaryCheckpoint(p Plan, req PrimaryRequest) (PrimaryCursor, error) {
 
 // NewRun borrows the dedicated, locked writer. A primary scan cannot resume
 // from the time-index Resume field: empty segments advance without a receipt.
-func (PrimaryEngine) NewRun(ctx context.Context, conn *sql.Conn, req PrimaryRequest, h PrimaryHooks) (Runner, error) {
+func (e PrimaryEngine) NewRun(ctx context.Context, conn *sql.Conn, req PrimaryRequest, h PrimaryHooks) (Runner, error) {
+	if req.Plan.Count.State == "not_requested" {
+		return nil, ErrPlan
+	}
+	run, err := e.newPrimaryRun(ctx, conn, req, h)
+	if err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
+func (PrimaryEngine) newPrimaryRun(ctx context.Context, conn *sql.Conn, req PrimaryRequest, h PrimaryHooks) (*primaryRun, error) {
 	if err := req.Lag.validate(h.LagGuard != nil, h.BeforeBatch != nil, h.BeforeStatement != nil, h.AfterCommit != nil); err != nil {
 		return nil, err
 	}
@@ -168,7 +180,7 @@ func (r *primaryRun) precheck(ctx context.Context) error {
 		}
 	}
 	allowance := *r.req.Remaining.Rows
-	observed, err := primaryCount(op, r.conn, r.req.Plan, allowance, r.cursor)
+	observed, err := primaryCount(op, r.conn, r.req.Plan, allowance, r.cursor, r.pace)
 	if err != nil {
 		return err
 	}
@@ -191,8 +203,16 @@ func (r *primaryRun) readPrimary(ctx context.Context, _ *Cursor, limit int) ([]C
 		if r.cursor.Complete {
 			return nil, nil
 		}
+		if r.pace != nil && r.cursor.Scanned < r.scan.Rows && (r.yieldAt.IsZero() || r.pace.next.Before(r.yieldAt)) {
+			if err := r.pace.wait(ctx); err != nil {
+				return nil, err
+			}
+		}
 		if r.cursor.Scanned >= r.scan.Rows || r.cursor.Elapsed >= r.scan.Duration ||
-			!r.yieldAt.IsZero() && !time.Now().Before(r.yieldAt) {
+			!r.yieldAt.IsZero() && (!time.Now().Before(r.yieldAt) || r.pace != nil && !r.pace.next.Before(r.yieldAt)) {
+			if r.pace != nil && r.pace.whole && r.cursor.Confirmed > 0 {
+				return nil, ErrBudget
+			}
 			if r.cursor.High != "" {
 				if err := r.checkpoint(ctx, PrimaryEvent{Phase: PrimaryYield, Cursor: r.cursor, Batch: r.cursor.Number}); err != nil {
 					return nil, err
@@ -208,7 +228,12 @@ func (r *primaryRun) readPrimary(ctx context.Context, _ *Cursor, limit int) ([]C
 			if r.cursor.Complete {
 				return nil, r.checkpoint(ctx, PrimaryEvent{Phase: PrimaryWrap, Cursor: r.cursor})
 			}
+			if r.pace != nil {
+				r.scan.Rows -= r.pace.checked
+				continue
+			}
 		}
+		started := time.Now()
 		event, page, err := r.readSegment(ctx, r.cursor, limit)
 		if err != nil {
 			return nil, err
@@ -218,6 +243,9 @@ func (r *primaryRun) readPrimary(ctx context.Context, _ *Cursor, limit int) ([]C
 			event.Cursor.After = event.Cursor.High
 			event.Cursor.Complete = true
 			return nil, r.checkpoint(ctx, event)
+		}
+		if r.pace != nil {
+			r.pace.charge(started, event.VisibleRows)
 		}
 		if len(page) > 0 {
 			r.segment = event
@@ -238,6 +266,9 @@ func (r *primaryRun) writePrimary(ctx context.Context, page []Cursor, b Batch, o
 	// checkpoint reserve on another write after that wait. Charge the read,
 	// but retain the previous After so no eligible key is skipped.
 	if !r.yieldAt.IsZero() && !time.Now().Before(r.yieldAt) {
+		if r.pace != nil && r.pace.whole && r.cursor.Confirmed > 0 {
+			return ErrBudget
+		}
 		event.Phase, event.Batch = PrimaryYield, event.Cursor.Number
 		if err := r.checkpoint(ctx, event); err != nil {
 			return err
