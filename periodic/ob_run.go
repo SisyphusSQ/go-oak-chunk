@@ -35,6 +35,8 @@ type obRun struct {
 	verifiedBackends map[uint64]time.Time
 	explainCheckedAt map[obExplainKey]time.Time
 	lockWait         obLockWaitBudget
+	txLimit          time.Duration
+	refreshedWave    bool
 }
 
 func (r *obRun) currentTime() time.Time {
@@ -226,6 +228,9 @@ func validateOBStart(ctx context.Context, conns []*sql.Conn, req OBRequest, h OB
 		return ErrBeforeStatement
 	case h.AfterCommit == nil:
 		return ErrAfterCommit
+	case h.ReleaseAgedBatch != nil && (h.BeforeStatementWave == nil || h.AfterCommitWave == nil ||
+		req.Plan.Spec.Strategy != OBPartition || req.NextNumber != 1 || req.Confirmed != 0 || len(req.Resume) != 0):
+		return ErrBeforeStatement
 	}
 	return obValidate(req)
 }
@@ -310,8 +315,11 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 type obJob struct {
 	waveIDs        map[uint64]bool
 	tx             *sql.Tx
+	beginRequested time.Time
 	txStarted      time.Time
+	txLimit        time.Duration
 	deleteDiag     OBDeleteDiagnostic
+	commitDiag     OBCommitDiagnostic
 	lockWait       bool
 	isolation      sql.IsolationLevel
 	txID           uint64
@@ -810,6 +818,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		}
 	}
 	j.phase = "begin"
+	j.beginRequested = time.Now()
 	tx, err := j.conn.BeginTx(op, opts)
 	if err != nil {
 		return op, cancel, sessionError(op, ErrWrite)
@@ -845,7 +854,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		return op, cancel, sessionError(op, ErrIdentity)
 	}
 	if r.req.CatalogRecheckInterval <= 0 || !r.backendSafetyFresh(route.Backend) {
-		got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -1083,6 +1092,14 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 		return r.obSettle(ctx, jobs, out)
 	}
 
+	// Only a complete, authorized wave can release its own reservations.
+	// This check runs after registration and before any writer is dispatched.
+	if r.hooks.ReleaseAgedBatch != nil {
+		if age, stale := r.agedWave(active, earliestDeadline); stale {
+			return r.releaseAgedWave(ctx, jobs, active, cancels, age, out)
+		}
+	}
+
 	// Step 5: Execute DELETE + OBProxy route guard + COMMIT in parallel across all active writers.
 	var blocked atomic.Bool
 	var writeWG sync.WaitGroup
@@ -1222,7 +1239,9 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return err
 	}
 	j.phase = "commit"
-	if tx.Commit() != nil {
+	commitStart := time.Now()
+	if cause := tx.Commit(); cause != nil {
+		j.commitDiag = obCommitDiagnostic(cause, commitStart.Sub(j.txStarted), time.Since(commitStart))
 		return ErrCommitUnknown
 	}
 	j.effect = Committed
@@ -1363,7 +1382,7 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 				if out.Dispositions == nil {
 					out.Dispositions = make(map[int]OBDisposition)
 				}
-				out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: !j.guardEntered, Effect: j.effect, Ack: ack, Phase: j.phase, Delete: j.deleteDiag}
+				out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: !j.guardEntered, Effect: j.effect, Ack: ack, Phase: j.phase, Delete: j.deleteDiag, Commit: j.commitDiag}
 			}
 			if j.effect == Unknown || ack == Unconfirmed || errors.Is(j.err, ErrRollback) {
 				out.Frozen = true

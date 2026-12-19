@@ -36,6 +36,8 @@ type obFixture struct {
 	writers                       int
 	onPin                         func()
 	deleteResult                  func(int64) (driver.Result, error)
+	commitError                   func(int64) error
+	txLimitMicros                 int64
 	driftWriter                   int64
 	emptyPartition                string
 	deleteRollbacks               atomic.Int32
@@ -109,6 +111,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		f.commits.Add(1)
 		if f.fault == "panic_commit" {
 			panic("private commit panic")
+		}
+		if f.commitError != nil {
+			return f.commitError(id)
 		}
 		if id == 1 && (f.fault == "commit" || f.fault == "commit_and_probe") {
 			return errors.New("private")
@@ -366,6 +371,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row(1)
 		case q == obLimitsSQL:
+			if f.txLimitMicros > 0 {
+				return row("+00:00", int64(3000000), f.txLimitMicros, int64(3000000), int64(1000000), int64(1))
+			}
 			if (f.fault == "autocommit" && len(f.calls) > 0) || (f.fault == "autocommit_intx" && inTx) {
 				return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(0))
 			}
