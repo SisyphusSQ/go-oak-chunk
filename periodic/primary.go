@@ -85,6 +85,9 @@ func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if ctx == nil || q == nil || validateSpecFor(s, MySQLPrimary) != nil {
 		return Plan{}, ErrPlan
 	}
+	if strings.EqualFold(s.KeyIndex, "PRIMARY") {
+		s.KeyIndex = ""
+	}
 	fields, err := planSafety(ctx, q, s.Target)
 	if err != nil {
 		return Plan{}, sessionError(ctx, err)
