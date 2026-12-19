@@ -253,7 +253,9 @@ func boundedCount(ctx context.Context, q mysqlQuery, p Plan, cap int64) (Count, 
 
 // A partial catalog can hide child schemas and DELETE triggers. Table-local
 // SELECT cannot establish global visibility of inbound references.
-const planSafetyQuery = `SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES
+const planSafetyQuery = "SELECT " + planSafetyChecks
+
+const planSafetyChecks = `EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES
  WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='SELECT'),
  (EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES
  WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='TRIGGER') OR

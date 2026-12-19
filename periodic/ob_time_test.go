@@ -156,7 +156,7 @@ func (f *obTimeScript) conn(id int64) *sql.Conn {
 			return row(int64(42))
 		case q == "SELECT CURRENT_USER()":
 			return row("test@%")
-		case q == planSafetyQuery:
+		case q == obPlanSafetyQuery:
 			return row(1, 1, 0, 0)
 		case q == obColumnsSQL:
 			data := make([][]driver.Value, 0, len(f.cols))

@@ -13,6 +13,41 @@ import (
 	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
 )
 
+func TestOBProxySafetySamplingScope(t *testing.T) {
+	f := obWriters(t, 2, true)
+	var inside, outside atomic.Int32
+	const hint = "/*+ DYNAMIC_SAMPLING(0) */ "
+	if strings.Contains(planSafetyQuery, "DYNAMIC_SAMPLING") {
+		t.Fatal("OceanBase hint reached MySQL")
+	}
+	f.probe = func(_ int64, q string, inTx bool) error {
+		if !strings.Contains(q, "information_schema.USER_PRIVILEGES") {
+			if strings.Contains(q, "DYNAMIC_SAMPLING") {
+				t.Error("sampling hint outside the safety check")
+			}
+			return nil
+		}
+		if !strings.HasPrefix(q, "SELECT "+hint) || strings.Replace(q, hint, "", 1) != planSafetyQuery {
+			t.Error("safety query lost its hint or changed the privilege, trigger or reference checks")
+		}
+		if inTx {
+			inside.Add(1)
+		} else {
+			outside.Add(1)
+		}
+		return nil
+	}
+	runner, _, err := f.engine.NewBoundRun(context.Background(), f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.fault = "safety_drops_marker"
+	out, err := runner.Run(context.Background())
+	if !errors.Is(err, ErrIdentity) || out.StructureStage != "ob_tx_binding" || inside.Load() == 0 || outside.Load() == 0 || f.writes.Load() != 0 {
+		t.Fatalf("binding guard: err=%v stage=%q inside=%d outside=%d writes=%d", err, out.StructureStage, inside.Load(), outside.Load(), f.writes.Load())
+	}
+}
+
 func TestOBWaveParallelPrepareAndWaveCallbacks(t *testing.T) {
 	f := obTest(t, true)
 	f.req.CatalogRecheckInterval = 30 * time.Second
@@ -137,7 +172,7 @@ func TestOBCatalogRecheckInterval(t *testing.T) {
 					catalogCount.Add(1)
 				case strings.HasPrefix(q, "EXPLAIN "):
 					explainCount.Add(1)
-				case inTx && q == planSafetyQuery:
+				case inTx && q == obPlanSafetyQuery:
 					inTxSafetyCount.Add(1)
 				}
 				return nil
