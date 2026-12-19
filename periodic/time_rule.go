@@ -40,7 +40,45 @@ func (p Plan) columnLocation() *time.Location {
 func (p Plan) wall(t time.Time) string {
 	return t.In(p.columnLocation()).Format("2006-01-02 15:04:05.999999")
 }
+func (p Plan) dateClock() bool {
+	return planBaseType(p.Time.SQLType) == "date"
+}
+
+func (p Plan) clockLiteral(t time.Time) string {
+	if p.dateClock() {
+		return t.UTC().Format(time.DateOnly)
+	}
+	return p.wall(t)
+}
+
+func parseDateClock(value any, timeRule string) (time.Time, error) {
+	switch v := value.(type) {
+	case time.Time:
+		_, offset := v.Zone()
+		expected := 0
+		if timeRule != "" {
+			expected = 8 * 3600
+		}
+		if v.IsZero() || offset != expected || v.Year() < 1000 || v.Year() > 9999 || v.Hour() != 0 || v.Minute() != 0 || v.Second() != 0 || v.Nanosecond() != 0 {
+			return time.Time{}, ErrCandidate
+		}
+		return time.Date(v.Year(), v.Month(), v.Day(), 0, 0, 0, 0, time.UTC), nil
+	case []byte:
+		return parseDateClock(string(v), timeRule)
+	case string:
+		if len(v) == len(time.DateOnly) {
+			if t, err := time.Parse(time.DateOnly, v); err == nil && t.Year() >= 1000 && t.Year() <= 9999 && t.Format(time.DateOnly) == v {
+				return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
+			}
+		}
+	}
+	return time.Time{}, ErrCandidate
+}
+
 func (p Plan) readClock(value any) (time.Time, error) {
+	if p.dateClock() {
+		return parseDateClock(value, p.Spec.Target.TimeRule)
+	}
 	if p.Spec.Target.TimeRule == "" {
 		return pageTimestamp(value)
 	}

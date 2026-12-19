@@ -36,6 +36,9 @@ func (p Plan) mysqlPredicate() (string, []any, error) {
 	if p.Spec.Target.unixClock() {
 		return col + " > 0 AND " + col + " < ?" + where, append([]any{p.Spec.unixCutoff()}, args...), nil
 	}
+	if p.dateClock() {
+		return col + " < ?" + where, append([]any{p.dateBoundary().Format(time.DateOnly)}, args...), nil
+	}
 	return col + " < ?" + where, append([]any{p.wall(p.Spec.CutoffUTC)}, args...), nil
 }
 
@@ -87,7 +90,7 @@ func (p Plan) mysqlCandidate(key any, value any) (Cursor, error) {
 		c.TimeUTC = stamp
 		for i, col := range p.PK {
 			if col.Name == p.Time.Name {
-				c.Key[i] = []byte(p.wall(stamp))
+				c.Key[i] = []byte(p.clockLiteral(stamp))
 			}
 		}
 	}
@@ -102,7 +105,7 @@ func (p Plan) mysqlAfter(c Cursor) any {
 		n, _ := p.unixCursor(c)
 		return n
 	}
-	return p.wall(c.TimeUTC)
+	return p.clockLiteral(c.TimeUTC)
 }
 
 func (s Spec) validFraction() bool {
