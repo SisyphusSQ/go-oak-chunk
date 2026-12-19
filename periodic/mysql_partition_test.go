@@ -205,6 +205,112 @@ func TestMySQLPartitionExplainProofAndPruning(t *testing.T) {
 		}
 	})
 
+	t.Run("mysql80_pruned_partition_confirmed_unforced", func(t *testing.T) {
+		var confirmCalls int
+		script := newMySQL80PartitionScript(
+			[][]driver.Value{
+				{"p2025Q1", "RANGE", "TO_DAYS(`created_at`)", nil},
+				{"p2025Q2", "RANGE", "TO_DAYS(`created_at`)", nil},
+			},
+			[][]driver.Value{
+				{"app/events#p#p2025q1", int64(1101)},
+				{"app/events#p#p2025q2", int64(1102)},
+			},
+			func(q string) driver.Rows {
+				if strings.Contains(q, "`p2025Q2`") {
+					if strings.Contains(q, "FORCE INDEX") {
+						return mysqlRows("id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+							[]driver.Value{int64(1), "SIMPLE", "events", nil, "index", "idx_ts", "idx_ts", "5", nil, int64(1), "100.00", "Using where; Using index"},
+						)
+					}
+					confirmCalls++
+					return mysqlRows("id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+						[]driver.Value{int64(1), "SIMPLE", nil, nil, nil, nil, nil, nil, nil, nil, nil, "no matching row in const table"},
+					)
+				}
+				return mysqlRows("id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+					[]driver.Value{int64(1), "SIMPLE", "events", "p2025Q1", "range", "idx_ts", "idx_ts", "5", nil, int64(10), "100.00", "Using where; Using index"},
+				)
+			},
+		)
+		conn := newScriptConn(t, script)
+		plan, err := eng.Plan(ctx, conn, partTestSpec(), CountRequest{Cap: 100, Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("expected MySQL 8.0 pruned partition to succeed, got %v", err)
+		}
+		if plan.Count.Rows != 3 || confirmCalls != 2 {
+			t.Fatalf("expected count=3 and confirmCalls=2 (select+count), got count=%d confirmCalls=%d", plan.Count.Rows, confirmCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name            string
+		forcedPossible  string
+		unforcedCols    string
+		unforcedRow     []driver.Value
+		wantConfirmCall bool
+	}{
+		{
+			name:            "mysql80_null_partition_unforced_range_rejected",
+			forcedPossible:  "idx_ts",
+			unforcedCols:    "id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+			unforcedRow:     []driver.Value{int64(1), "SIMPLE", "events", "p2025Q1", "range", "idx_ts", "idx_ts", "5", nil, int64(1), "100.00", "Using where; Using index"},
+			wantConfirmCall: true,
+		},
+		{
+			name:            "mysql80_null_partition_unforced_index_rejected",
+			forcedPossible:  "idx_ts",
+			unforcedCols:    "id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+			unforcedRow:     []driver.Value{int64(1), "SIMPLE", "events", nil, "index", "idx_ts", "idx_ts", "5", nil, int64(1), "100.00", "Using where; Using index"},
+			wantConfirmCall: true,
+		},
+		{
+			name:            "mysql80_null_partition_unforced_all_rejected",
+			forcedPossible:  "idx_ts",
+			unforcedCols:    "id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+			unforcedRow:     []driver.Value{int64(1), "SIMPLE", "events", "p2025Q1", "ALL", nil, nil, nil, nil, int64(10), "100.00", "Using where"},
+			wantConfirmCall: true,
+		},
+		{
+			name:            "mysql80_null_partition_unforced_missing_partitions_col_rejected",
+			forcedPossible:  "idx_ts",
+			unforcedCols:    "type,key,Extra",
+			unforcedRow:     []driver.Value{nil, nil, "no matching row in const table"},
+			wantConfirmCall: true,
+		},
+		{
+			name:            "mysql80_null_partition_unbounded_index_rejected",
+			forcedPossible:  "",
+			unforcedCols:    "id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+			unforcedRow:     []driver.Value{int64(1), "SIMPLE", nil, nil, nil, nil, nil, nil, nil, nil, nil, "no matching row in const table"},
+			wantConfirmCall: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var confirmCalls int
+			script := newMySQL80PartitionScript(
+				[][]driver.Value{{"p2025Q1", "RANGE", "TO_DAYS(`created_at`)", nil}},
+				[][]driver.Value{{"app/events#p#p2025q1", int64(1101)}},
+				func(q string) driver.Rows {
+					if strings.Contains(q, "FORCE INDEX") {
+						return mysqlRows("id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra",
+							[]driver.Value{int64(1), "SIMPLE", "events", nil, "index", tc.forcedPossible, "idx_ts", "5", nil, int64(1), "100.00", "Using where; Using index"},
+						)
+					}
+					confirmCalls++
+					return mysqlRows(tc.unforcedCols, tc.unforcedRow)
+				},
+			)
+			conn := newScriptConn(t, script)
+			if _, err := eng.Plan(ctx, conn, partTestSpec(), CountRequest{Cap: 100, Timeout: 5 * time.Second}); !errors.Is(err, ErrCount) {
+				t.Fatalf("expected ErrCount for %s, got %v", tc.name, err)
+			}
+			if (confirmCalls > 0) != tc.wantConfirmCall {
+				t.Fatalf("%s: confirmCalls=%d wantConfirm=%t", tc.name, confirmCalls, tc.wantConfirmCall)
+			}
+		})
+	}
+
 	for _, tc := range []struct {
 		name     string
 		parts    string
@@ -292,5 +398,32 @@ func TestMySQLPartitionRejectsNonPrimaryKeyIndex(t *testing.T) {
 	conn := newScriptConn(t, script)
 	if _, err := eng.Plan(context.Background(), conn, spec, CountRequest{Cap: 100, Timeout: 5 * time.Second}); !errors.Is(err, ErrPlan) {
 		t.Fatalf("expected Plan ErrPlan for non-PRIMARY KeyIndex on MySQLPartition, got %v", err)
+	}
+}
+
+func TestMySQLPartitionPageKeysCompositeOR(t *testing.T) {
+	ts1 := time.Date(2025, 12, 1, 10, 0, 0, 0, time.UTC)
+	ts2 := time.Date(2025, 12, 2, 10, 0, 0, 0, time.UTC)
+	p := MySQLPartitionPlan{
+		Plan: Plan{
+			Spec: partTestSpec(),
+			Time: Column{Name: "created_at", SQLType: "datetime", Precision: 0},
+			PK: []Column{
+				{Name: "id", SQLType: "bigint"},
+				{Name: "created_at", SQLType: "datetime", Precision: 0},
+			},
+		},
+		TableIDs: map[string]int64{"p2025Q1": 1101},
+	}
+	c1 := Cursor{Partition: "p2025Q1", TimeUTC: ts1, Key: [][]byte{[]byte("1"), []byte("2025-12-01 10:00:00")}}
+	c2 := Cursor{Partition: "p2025Q1", TimeUTC: ts2, Key: [][]byte{[]byte("2"), []byte("2025-12-02 10:00:00")}}
+	clause, args, err := partitionPageKeys(p, "p2025Q1", []Cursor{c1})
+	if err != nil || clause != "(`id`=? AND `created_at`=?)" || len(args) != 2 {
+		t.Fatalf("single tuple: clause=%q args=%v err=%v", clause, args, err)
+	}
+	clause, args, err = partitionPageKeys(p, "p2025Q1", []Cursor{c1, c2})
+	want := "((`id`=? AND `created_at`=?) OR (`id`=? AND `created_at`=?))"
+	if err != nil || clause != want || len(args) != 4 || args[0] != int64(1) || args[1] != "2025-12-01 10:00:00" || args[2] != int64(2) || args[3] != "2025-12-02 10:00:00" {
+		t.Fatalf("multi tuple: clause=%q args=%v err=%v", clause, args, err)
 	}
 }

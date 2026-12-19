@@ -5,6 +5,7 @@ package periodic
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,6 +269,106 @@ func TestMySQLUniqueKeyLocal(t *testing.T) {
 		var remaining int
 		if err := s.admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM uk_composite").Scan(&remaining); err != nil || remaining != 41 {
 			t.Fatalf("remaining composite UK rows = (%d, %v), want 41", remaining, err)
+		}
+	})
+
+	// 5. Empty (0-row) non-partitioned InnoDB tables: Plan and Run must succeed with exact 0.
+	execAdmin(`CREATE TABLE pk_empty (
+		id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+		created_at DATETIME NOT NULL,
+		KEY idx_created (created_at)
+	) ENGINE=InnoDB`)
+	execAdmin(`CREATE TABLE uk_empty (
+		biz_id BIGINT UNSIGNED NOT NULL,
+		created_at DATETIME NOT NULL,
+		UNIQUE KEY uk_biz (biz_id),
+		KEY idx_created (created_at)
+	) ENGINE=InnoDB`)
+	for _, tc := range []struct {
+		name     string
+		table    string
+		keyIndex string
+	}{
+		{"empty_pk_plan_and_run", "pk_empty", ""},
+		{"empty_uk_plan_and_run", "uk_empty", "uk_biz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := s.connect(t, "root", s.target.Schema)
+			target := s.target
+			target.Table = tc.table
+			spec := Spec{Target: target, Strategy: MySQLTime, TimeColumn: "created_at", CutoffUTC: cutoff, KeyIndex: tc.keyIndex}
+			plan, err := eng.Plan(ctx, conn, spec, CountRequest{Cap: 100, Timeout: 2 * time.Second})
+			if err != nil {
+				t.Fatalf("Plan %s failed: %v", tc.table, err)
+			}
+			if plan.Count.State != "exact" || plan.Count.Rows != 0 {
+				t.Fatalf("unexpected %s count: %+v", tc.table, plan.Count)
+			}
+			writer, err := eng.Acquire(ctx, conn, plan.Spec.Target, "lock-"+tc.table)
+			if err != nil {
+				t.Fatalf("Acquire %s failed: %v", tc.table, err)
+			}
+			defer func() { _ = eng.Release(ctx, conn, writer) }()
+			runner, err := eng.NewRun(ctx, conn, MySQLRequest{
+				Lag:        LagAdmission{Mode: LagConfirmedEmpty, EvidenceRef: "ev-empty", PolicyEnabled: true, InventoryVerified: true, AllowEmpty: true},
+				Binding:    Binding{TaskID: "empty", RunID: "r-" + tc.table, UnitID: "u-empty", ApprovedDigest: plan.Digest, Epoch: 1},
+				Plan:       plan,
+				Writer:     writer,
+				Window:     Window{Unlimited: true},
+				Remaining:  Limits{BatchSize: 2, RowsPerSec: 1000, Statement: 2 * time.Second, Receipt: 2 * time.Second},
+				NextNumber: 1,
+			}, MySQLHooks{
+				BeforeBatch: func(context.Context, Batch) error { return nil },
+				BeforeStatement: func(_ context.Context, b Batch) (StatementPermit, error) {
+					return StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil
+				},
+				AfterCommit: func(context.Context, Receipt) error { return nil },
+			})
+			if err != nil {
+				t.Fatalf("NewRun %s failed: %v", tc.table, err)
+			}
+			res, err := runner.Run(ctx)
+			if err != nil || res.Reason != oak.ControlledExhausted || res.ConfirmedRows != 0 || res.Batches != 0 {
+				t.Fatalf("Run %s = (%+v, %v), want exhausted 0 rows / 0 batches", tc.table, res, err)
+			}
+		})
+	}
+
+	// 6. MySQL 8.0+ INVISIBLE unique key and time index rejections.
+	t.Run("mysql8_invisible_indexes_rejected", func(t *testing.T) {
+		var version string
+		if err := s.admin.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(version, "8.") && !strings.HasPrefix(version, "9.") {
+			t.Skipf("INVISIBLE indexes require MySQL 8.0+ (got %s)", version)
+		}
+		execAdmin(`CREATE TABLE pk_inv_uk (
+			id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+			biz_id BIGINT UNSIGNED NOT NULL,
+			created_at DATETIME NOT NULL,
+			UNIQUE KEY uk_inv (biz_id) INVISIBLE,
+			KEY idx_created (created_at)
+		) ENGINE=InnoDB`)
+		execAdmin(`CREATE TABLE uk_inv_time (
+			biz_id BIGINT UNSIGNED NOT NULL,
+			created_at DATETIME NOT NULL,
+			UNIQUE KEY uk_biz (biz_id),
+			KEY idx_created (created_at) INVISIBLE
+		) ENGINE=InnoDB`)
+		for _, tc := range []struct {
+			table    string
+			keyIndex string
+		}{
+			{"pk_inv_uk", "uk_inv"},
+			{"uk_inv_time", "uk_biz"},
+		} {
+			conn := s.connect(t, "root", s.target.Schema)
+			target := s.target
+			target.Table = tc.table
+			if _, err := eng.Plan(ctx, conn, Spec{Target: target, Strategy: MySQLTime, TimeColumn: "created_at", CutoffUTC: cutoff, KeyIndex: tc.keyIndex}, CountRequest{Cap: 100, Timeout: 2 * time.Second}); !errors.Is(err, ErrStructure) {
+				t.Fatalf("table %s: err = %v, want ErrStructure", tc.table, err)
+			}
 		}
 	})
 }

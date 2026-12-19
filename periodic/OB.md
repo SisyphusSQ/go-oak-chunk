@@ -12,6 +12,8 @@ The SDK validates 4.2/4.3 OceanBase version strings and rejects unsupported shap
 
 ## OBProxy writer transactions
 
+On OceanBase 4.x, `oceanbase.GV$OB_PROCESSLIST.PROXY_SESSID` is `bigint(20) unsigned NULL`: direct OBServer sessions return SQL `NULL` (treated as `Proxy: 0` only when the single matching row is present with `COUNT(*) = 1` / `self = 1` and zero warnings), while OBProxy sessions return nonzero unsigned 64-bit values that can exceed `math.MaxInt64`. Negative, non-numeric or missing values are rejected. JSON deserialization of `OBRoute` still requires an explicit `"proxy"` field.
+
 For a writer with a nonzero verified proxy ID the driver must support isolation-aware BeginTx. Before each batch the engine reads the session isolation and requires an idle server session and a clear `ob_proxy_set_trx_executed` marker. It requests the same isolation (READ COMMITTED, REPEATABLE READ or SERIALIZABLE) with a one-transaction `SET TRANSACTION ISOLATION LEVEL` before `START TRANSACTION`. This asks ODP to use the coordinator for the transaction. It changes neither the session default nor proxy configuration. Direct writers retain their original transaction options.
 
 On OB 4.3.5.5 a direct SELECT of the hidden marker can fail with error 4016 after SET TRANSACTION, even after rollback. On the same exclusive connection, use `SHOW PROXYSESSION VARIABLES ALL LIKE 'ob_proxy_set_trx_executed'` to read the current ODP session's system value. Require one exact system variable with session, invisible and read-only flags. Missing support, insufficient access, a user variable, duplicate results or a malformed response fail closed. Do not retry a failed probe with weaker checks.

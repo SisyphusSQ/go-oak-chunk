@@ -157,6 +157,179 @@ func TestPageRejectsBadPlans(t *testing.T) {
 	}
 }
 
+func TestExplainPageEmptyAndStripForceIndex(t *testing.T) {
+	t.Run("stripForceIndex", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			in       string
+			wantSQL  string
+			wantRef  string
+			wantOkay bool
+		}{
+			{
+				name:     "single_index",
+				in:       "SELECT `id`, `ts` FROM `app`.`events` FORCE INDEX (`idx_ts`) WHERE `ts` < ? LIMIT ?",
+				wantSQL:  "SELECT `id`, `ts` FROM `app`.`events` WHERE `ts` < ? LIMIT ?",
+				wantRef:  "`app`.`events`",
+				wantOkay: true,
+			},
+			{
+				name:     "multi_index_partition",
+				in:       "SELECT `ts`, `id` FROM `app`.`events` PARTITION (`p202603`) FORCE INDEX (`idx_ts`, `PRIMARY`) WHERE `ts` < ? LIMIT ?",
+				wantSQL:  "SELECT `ts`, `id` FROM `app`.`events` PARTITION (`p202603`) WHERE `ts` < ? LIMIT ?",
+				wantRef:  "`app`.`events` PARTITION (`p202603`)",
+				wantOkay: true,
+			},
+			{
+				name:     "escaped_backtick_and_paren_in_index",
+				in:       "SELECT 1 FROM `a``b`.`t)1` FORCE INDEX (`idx``)1`) WHERE `ts` < ? LIMIT ?",
+				wantSQL:  "SELECT 1 FROM `a``b`.`t)1` WHERE `ts` < ? LIMIT ?",
+				wantRef:  "`a``b`.`t)1`",
+				wantOkay: true,
+			},
+			{
+				name:     "missing_force_index",
+				in:       "SELECT 1 FROM `app`.`events` WHERE `ts` < ? LIMIT ?",
+				wantOkay: false,
+			},
+			{
+				name:     "non_select",
+				in:       "DELETE FROM `app`.`events` FORCE INDEX (`idx_ts`) WHERE `ts` < ? LIMIT ?",
+				wantOkay: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotSQL, gotRef, ok := stripForceIndex(tc.in)
+				if ok != tc.wantOkay || gotSQL != tc.wantSQL || gotRef != tc.wantRef {
+					t.Fatalf("got (%q, %q, %t), want (%q, %q, %t)", gotSQL, gotRef, ok, tc.wantSQL, tc.wantRef, tc.wantOkay)
+				}
+			})
+		}
+	})
+
+	p := pageFixture()
+	query, args, err := p.pageSelect(nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name            string
+		forcedExtra     string
+		forcedPossible  string
+		unforcedRow     []driver.Value
+		probeErr        error
+		probeRows       [][]driver.Value
+		wantEmpty       bool
+		wantErr         error
+		wantUnforced    bool
+		wantProbeCalled bool
+	}{
+		{
+			name:           "unforced_empty_explain",
+			forcedExtra:    "Using where; Using index",
+			forcedPossible: p.Index,
+			unforcedRow:    []driver.Value{nil, nil, nil, nil, "no matching row in const table"},
+			wantEmpty:      true,
+			wantUnforced:   true,
+		},
+		{
+			name:            "empty_innodb_table_confirmed_zero_rows",
+			forcedExtra:     "Using where; Using index",
+			forcedPossible:  p.Index,
+			unforcedRow:     []driver.Value{"index", p.Index, p.Index, int64(1), "Using where; Using index"},
+			wantEmpty:       true,
+			wantUnforced:    true,
+			wantProbeCalled: true,
+		},
+		{
+			name:            "non_empty_tiny_table_rejected",
+			forcedExtra:     "Using where; Using index",
+			forcedPossible:  p.Index,
+			unforcedRow:     []driver.Value{"index", p.Index, p.Index, int64(1), "Using where; Using index"},
+			probeRows:       [][]driver.Value{{int64(1)}},
+			wantErr:         ErrStructure,
+			wantUnforced:    true,
+			wantProbeCalled: true,
+		},
+		{
+			name:            "probe_error_fails_closed",
+			forcedExtra:     "Using where; Using index",
+			forcedPossible:  p.Index,
+			unforcedRow:     []driver.Value{"index", p.Index, p.Index, int64(1), "Using where; Using index"},
+			probeErr:        errors.New("probe failed"),
+			wantErr:         ErrStructure,
+			wantUnforced:    true,
+			wantProbeCalled: true,
+		},
+		{
+			name:           "unforced_index_high_rows_rejected_without_probe",
+			forcedExtra:    "Using where; Using index",
+			forcedPossible: p.Index,
+			unforcedRow:    []driver.Value{"index", p.Index, p.Index, int64(10), "Using where; Using index"},
+			wantErr:        ErrStructure,
+			wantUnforced:   true,
+		},
+		{
+			name:           "unforced_all_rejected",
+			forcedExtra:    "Using where; Using index",
+			forcedPossible: p.Index,
+			unforcedRow:    []driver.Value{"ALL", nil, p.Index, int64(1), "Using where"},
+			wantErr:        ErrStructure,
+			wantUnforced:   true,
+		},
+		{
+			name:           "unforced_range_rejected_when_forced_is_index",
+			forcedExtra:    "Using where; Using index",
+			forcedPossible: p.Index,
+			unforcedRow:    []driver.Value{"range", p.Index, p.Index, int64(1), "Using where; Using index"},
+			wantErr:        ErrStructure,
+			wantUnforced:   true,
+		},
+		{
+			name:           "forced_index_filesort_rejected_without_confirm",
+			forcedExtra:    "Using where; Using filesort",
+			forcedPossible: p.Index,
+			wantErr:        ErrStructure,
+		},
+		{
+			name:           "forced_index_missing_possible_key_rejected_without_confirm",
+			forcedExtra:    "Using where; Using index",
+			forcedPossible: "",
+			wantErr:        ErrStructure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sawUnforced, sawProbe bool
+			conn := newScriptConn(t, &mysqlScript{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.HasPrefix(q, "EXPLAIN ") {
+					if strings.Contains(q, "FORCE INDEX") {
+						return mysqlRows("type,key,possible_keys,rows,Extra",
+							[]driver.Value{"index", p.Index, tc.forcedPossible, int64(1), tc.forcedExtra},
+						), nil
+					}
+					sawUnforced = true
+					return mysqlRows("type,key,possible_keys,rows,Extra", tc.unforcedRow), nil
+				}
+				if strings.HasPrefix(q, "SELECT ") && strings.HasSuffix(q, " FROM `app`.`events` LIMIT 1") {
+					sawProbe = true
+					if tc.probeErr != nil {
+						return nil, tc.probeErr
+					}
+					return mysqlRows("1", tc.probeRows...), nil
+				}
+				return nil, errors.New("unexpected query: " + q)
+			}})
+			empty, err := explainPage(context.Background(), conn, p.Index, query, args)
+			if empty != tc.wantEmpty || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("got (empty=%t, err=%v), want (empty=%t, err=%v)", empty, err, tc.wantEmpty, tc.wantErr)
+			}
+			if sawUnforced != tc.wantUnforced || sawProbe != tc.wantProbeCalled {
+				t.Fatalf("sawUnforced=%t (want %t), sawProbe=%t (want %t)", sawUnforced, tc.wantUnforced, sawProbe, tc.wantProbeCalled)
+			}
+		})
+	}
+}
+
 func TestPageRejectsInvalidRows(t *testing.T) {
 	p := pageFixture()
 	ts := p.Spec.CutoffUTC.Add(-time.Minute)

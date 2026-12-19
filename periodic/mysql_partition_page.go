@@ -58,55 +58,50 @@ func validatePartitionCursor(p MySQLPartitionPlan, c Cursor) error {
 }
 
 func explainPartitionPage(ctx context.Context, q mysqlQuery, index, part, query string, args []any) (bool, error) {
-	rows, err := q.QueryContext(ctx, "EXPLAIN "+query, args...)
+	fields, err := runExplainRow(ctx, q, query, args)
 	if err != nil {
-		return false, ErrStructure
+		return false, err
 	}
-	defer rows.Close()
-	names, err := rows.Columns()
-	if err != nil || !rows.Next() {
-		return false, ErrStructure
-	}
-	values := make([]sql.NullString, len(names))
-	dest := make([]any, len(names))
-	for i := range dest {
-		dest[i] = &values[i]
-	}
-	if rows.Scan(dest...) != nil || rows.Next() || rows.Err() != nil || rows.Close() != nil {
-		return false, ErrStructure
-	}
-	fields := map[string]string{}
-	for i, name := range names {
-		fields[strings.ToLower(name)] = values[i].String
-	}
-	access, hasType := fields["type"]
-	key, hasKey := fields["key"]
-	extra, hasExtra := fields["extra"]
 	parts, hasParts := fields["partitions"]
-	possible := fields["possible_keys"]
-	if !hasType || !hasKey || !hasExtra || !hasParts {
+	if !hasParts {
 		return false, ErrStructure
 	}
-	if access == "" && key == "" {
-		switch strings.ToLower(extra) {
-		case "impossible where", "impossible where noticed after reading const tables", "no matching row in const table", "no matching rows after partition pruning":
-			return true, nil
-		}
+	access, key, extra := fields["type"], fields["key"], fields["extra"]
+	if isEmptyExplain(access, key, extra) {
+		return true, nil
 	}
 	validAccess := access == "range" || access == "ref" || access == "const"
 	if !validAccess && access == "index" {
 		// On a RANGE/LIST partition where 100% of rows match the cutoff predicate,
 		// MySQL downgrades an ordered LIMIT-bounded range scan to type=index while
 		// still listing the proven time index in possible_keys.
-		for _, pk := range strings.Split(possible, ",") {
-			if strings.TrimSpace(pk) == index {
-				validAccess = true
-				break
-			}
-		}
+		validAccess = hasPossibleIndex(fields["possible_keys"], index)
 	}
-	if !strings.EqualFold(parts, part) || key != index || !validAccess ||
-		strings.Contains(strings.ToLower(extra), "filesort") || strings.Contains(strings.ToLower(extra), "temporary") {
+	if key != index || !validAccess || hasExplainSortOrTemp(extra) {
+		return false, ErrStructure
+	}
+	if parts == "" {
+		// On MySQL 8.0, FORCE INDEX prevents the optimizer from reporting a
+		// pruned RANGE partition as "no matching row in const table"; instead
+		// it emits partitions=NULL with type=index and key=index. Re-run
+		// EXPLAIN without FORCE INDEX and accept only a proven empty plan.
+		unforced, _, ok := stripForceIndex(query)
+		if !ok {
+			return false, ErrStructure
+		}
+		confirm, err := runExplainRow(ctx, q, unforced, args)
+		if err != nil {
+			return false, err
+		}
+		if _, ok := confirm["partitions"]; !ok {
+			return false, ErrStructure
+		}
+		if isEmptyExplain(confirm["type"], confirm["key"], confirm["extra"]) {
+			return true, nil
+		}
+		return false, ErrStructure
+	}
+	if !strings.EqualFold(parts, part) {
 		return false, ErrStructure
 	}
 	return false, nil
@@ -298,8 +293,19 @@ func partitionPageKeys(p MySQLPartitionPlan, part string, page []Cursor) (string
 	if n == 1 {
 		return p.keyList() + " IN " + mysqlTuple(len(page)), args, nil
 	}
-	tuple := mysqlTuple(n)
-	return "(" + p.keyList() + ") IN (" + tuple + strings.Repeat(","+tuple, len(page)-1) + ")", args, nil
+	// On MySQL 8.0, prepared statements with a composite row-value IN
+	// containing a DATETIME partition key silently return 0 rows on SELECT
+	// FOR UPDATE and fail DELETE with ERROR 1292 (uninitialized memory).
+	// Explicit OR conjunctions keep the same PRIMARY range plan safely.
+	cols := make([]string, n)
+	for i, col := range p.PK {
+		cols[i] = quoted(col.Name) + "=?"
+	}
+	term := "(" + strings.Join(cols, " AND ") + ")"
+	if len(page) == 1 {
+		return term, args, nil
+	}
+	return "(" + term + strings.Repeat(" OR "+term, len(page)-1) + ")", args, nil
 }
 
 func lockPartitionPage(ctx context.Context, tx *sql.Tx, p MySQLPartitionPlan, part string, page []Cursor) error {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -175,17 +177,97 @@ func pageAdvances(pk Column, prev, next Cursor) bool {
 	return false
 }
 
-// Verify the actual candidate SQL including any resume predicate. A valid
-// catalog index alone cannot rule out optimizer filesort or an index scan.
-func explainPage(ctx context.Context, q mysqlQuery, index, query string, args []any) (bool, error) {
+func isEmptyExplain(access, key, extra string) bool {
+	if access != "" || key != "" {
+		return false
+	}
+	switch strings.ToLower(extra) {
+	case "impossible where", "impossible where noticed after reading const tables", "no matching row in const table", "no matching rows after partition pruning":
+		return true
+	}
+	return false
+}
+
+func hasPossibleIndex(possible, index string) bool {
+	for _, pk := range strings.Split(possible, ",") {
+		if strings.TrimSpace(pk) == index {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplainSortOrTemp(extra string) bool {
+	lower := strings.ToLower(extra)
+	return strings.Contains(lower, "filesort") || strings.Contains(lower, "temporary")
+}
+
+// stripForceIndex removes the table-level FORCE INDEX (...) hint immediately
+// before WHERE while respecting backtick-quoted identifiers.
+func stripForceIndex(query string) (unforced, tableRef string, ok bool) {
+	if !strings.HasPrefix(query, "SELECT ") {
+		return "", "", false
+	}
+	const fromMark = " FROM "
+	const forceMark = " FORCE INDEX ("
+	const whereMark = " WHERE "
+	inTick := false
+	fromEnd := -1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '`' {
+			if inTick && i+1 < len(query) && query[i+1] == '`' {
+				i++
+				continue
+			}
+			inTick = !inTick
+			continue
+		}
+		if inTick {
+			continue
+		}
+		if fromEnd < 0 && strings.HasPrefix(query[i:], fromMark) {
+			fromEnd = i + len(fromMark)
+			i = fromEnd - 1
+			continue
+		}
+		if fromEnd >= 0 && strings.HasPrefix(query[i:], forceMark) {
+			tableRef = query[fromEnd:i]
+			if tableRef == "" {
+				return "", "", false
+			}
+			j := i + len(forceMark)
+			hintTick := false
+			for ; j < len(query); j++ {
+				if query[j] == '`' {
+					if hintTick && j+1 < len(query) && query[j+1] == '`' {
+						j++
+						continue
+					}
+					hintTick = !hintTick
+					continue
+				}
+				if !hintTick && query[j] == ')' {
+					if !strings.HasPrefix(query[j+1:], whereMark) {
+						return "", "", false
+					}
+					return query[:i] + query[j+1:], tableRef, true
+				}
+			}
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+func runExplainRow(ctx context.Context, q mysqlQuery, query string, args []any) (map[string]string, error) {
 	rows, err := q.QueryContext(ctx, "EXPLAIN "+query, args...)
 	if err != nil {
-		return false, ErrStructure
+		return nil, ErrStructure
 	}
 	defer rows.Close()
 	names, err := rows.Columns()
 	if err != nil || !rows.Next() {
-		return false, ErrStructure
+		return nil, ErrStructure
 	}
 	values := make([]sql.NullString, len(names))
 	dest := make([]any, len(names))
@@ -193,28 +275,74 @@ func explainPage(ctx context.Context, q mysqlQuery, index, query string, args []
 		dest[i] = &values[i]
 	}
 	if rows.Scan(dest...) != nil || rows.Next() || rows.Err() != nil || rows.Close() != nil {
-		return false, ErrStructure
+		return nil, ErrStructure
 	}
-	fields := map[string]string{}
+	fields := make(map[string]string, len(names))
 	for i, name := range names {
 		fields[strings.ToLower(name)] = values[i].String
 	}
-	access, hasType := fields["type"]
-	key, hasKey := fields["key"]
-	extra, hasExtra := fields["extra"]
-	if !hasType || !hasKey || !hasExtra {
-		return false, ErrStructure
+	if _, hasType := fields["type"]; !hasType {
+		return nil, ErrStructure
 	}
-	if access == "" && key == "" {
-		switch strings.ToLower(extra) {
-		case "impossible where", "impossible where noticed after reading const tables", "no matching row in const table", "no matching rows after partition pruning":
+	if _, hasKey := fields["key"]; !hasKey {
+		return nil, ErrStructure
+	}
+	if _, hasExtra := fields["extra"]; !hasExtra {
+		return nil, ErrStructure
+	}
+	return fields, nil
+}
+
+// Verify the actual candidate SQL including any resume predicate. A valid
+// catalog index alone cannot rule out optimizer filesort or an index scan.
+func explainPage(ctx context.Context, q mysqlQuery, index, query string, args []any) (bool, error) {
+	fields, err := runExplainRow(ctx, q, query, args)
+	if err != nil {
+		return false, err
+	}
+	access, key, extra := fields["type"], fields["key"], fields["extra"]
+	if isEmptyExplain(access, key, extra) {
+		return true, nil
+	}
+	if key == index && (access == "range" || access == "ref" || access == "const") && !hasExplainSortOrTemp(extra) {
+		return false, nil
+	}
+	// On an empty (0-row) non-partitioned InnoDB table, MySQL 5.7 and 8.0 both
+	// report type=index, rows=1 for the indexed scan even without FORCE INDEX.
+	// Confirm emptiness directly before accepting; never admit type=index on a
+	// non-empty table.
+	if key == index && access == "index" && hasPossibleIndex(fields["possible_keys"], index) && !hasExplainSortOrTemp(extra) {
+		unforced, tableRef, ok := stripForceIndex(query)
+		if !ok {
+			return false, ErrStructure
+		}
+		confirm, err := runExplainRow(ctx, q, unforced, args)
+		if err != nil {
+			return false, err
+		}
+		cAccess, cKey, cExtra := confirm["type"], confirm["key"], confirm["extra"]
+		if isEmptyExplain(cAccess, cKey, cExtra) {
 			return true, nil
 		}
+		cRows := strings.TrimSpace(confirm["rows"])
+		if cKey == index && cAccess == "index" && hasPossibleIndex(confirm["possible_keys"], index) &&
+			!hasExplainSortOrTemp(cExtra) && (cRows == "0" || cRows == "1") {
+			probe := "SELECT 1 FROM " + tableRef + " LIMIT 1"
+			if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+				if time.Until(deadline) < time.Millisecond {
+					return false, ErrStructure
+				}
+				ms := max(int64(1), min(time.Until(deadline).Milliseconds(), int64(4294967295)))
+				probe = fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ 1 FROM %s LIMIT 1", ms, tableRef)
+			}
+			var one int
+			err = q.QueryRowContext(ctx, probe).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+				return true, nil
+			}
+		}
 	}
-	if key != index || (access != "range" && access != "ref" && access != "const") || strings.Contains(strings.ToLower(extra), "filesort") || strings.Contains(strings.ToLower(extra), "temporary") {
-		return false, ErrStructure
-	}
-	return false, nil
+	return false, ErrStructure
 }
 
 func mysqlTuple(n int) string { return "(?" + strings.Repeat(",?", n-1) + ")" }
