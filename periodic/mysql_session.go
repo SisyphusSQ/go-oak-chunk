@@ -41,17 +41,13 @@ func inspectIdentity(ctx context.Context, q mysqlQuery, target Target) (Session,
 	if target.AccountDigest != "" && target.AccountDigest != digest {
 		return Session{}, ErrIdentity
 	}
-	catalog := ""
-	v := strings.ToLower(version)
-	switch {
-	case strings.Contains(v, "tidb"), strings.Contains(v, "oceanbase"), strings.Contains(v, "mariadb"):
+	release := mysqlRelease(version)
+	if release == nil {
 		return Session{}, ErrIdentity
-	case strings.HasPrefix(v, "5.7."):
-		catalog = "INNODB_SYS_TABLES"
-	case strings.HasPrefix(v, "8."):
+	}
+	catalog := "INNODB_SYS_TABLES"
+	if release[1] == "8.0" {
 		catalog = "INNODB_TABLES"
-	default:
-		return Session{}, ErrIdentity
 	}
 	// These ASCII identifiers require no InnoDB filename escaping. A missing
 	// catalog row (including unsupported partition layouts) is not a proof.
