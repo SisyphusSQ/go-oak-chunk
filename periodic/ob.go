@@ -34,20 +34,31 @@ type OBPlan struct {
 // OBRequest.Writers corresponds positionally to NewRun's pinned connections.
 // Resume has one entry per partition with durable progress, "" for OBPrimary and OBTime.
 type OBRequest struct {
-	Binding    Binding
-	Plan       OBPlan
-	Writers    []Session
-	Window     Window
-	Remaining  Limits
-	Resume     map[string]Cursor
-	NextNumber int
-	Confirmed  int64
+	// IndependentPartitions requires OBPartition and both atomic wave hooks.
+	// The callback receives only stage names and durations, on the coordinator.
+	IndependentPartitions bool
+	OnPhaseTiming         func(phase string, elapsed time.Duration) `json:"-"`
+	Binding               Binding
+	Plan                  OBPlan
+	Writers               []Session
+	Window                Window
+	Remaining             Limits
+	Resume                map[string]Cursor
+	NextNumber            int
+	Confirmed             int64
 	// CandidateTimeout optionally bounds a candidate read independently.
 	CandidateTimeout time.Duration
 	// CatalogRecheckInterval optionally bounds how often full OB catalog,
 	// per-backend session/safety checks, and per-partition EXPLAIN rechecks
 	// repeat across waves. Zero preserves per-batch full rechecks. Max 1 minute.
 	CatalogRecheckInterval time.Duration
+}
+
+// WithIndependentPartitions lets adapters opt in before either NewRun or
+// NewBoundRun without replacing the identity-verifying initializer.
+func (OBEngine) WithIndependentPartitions(req OBRequest, observe func(string, time.Duration)) OBRequest {
+	req.IndependentPartitions, req.OnPhaseTiming = true, observe
+	return req
 }
 
 type OBHooks struct {

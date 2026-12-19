@@ -85,7 +85,40 @@ Catalog checks require visibility of the user tenant, physical table locations, 
 
 ## Batches and recovery
 
-Each wave reserves a shared row budget before parallel reads. Each writer holds at most one partition batch. The global rate applies to affected rows across the wave, with an initial burst of at most one wave. The engine does not read the next wave until all in-flight transactions and callbacks finish. Use a non-nil remaining row or duration pointer for a hard limit. Zero exhausts that budget, nil means explicitly unlimited. The statement batch ceiling is 1,000 rows (100 on the ordinary unlimited-window path). The optional candidate timeout defaults to one minute for partition reads and the statement timeout for ordinary reads.
+By default each wave reserves a shared row budget before parallel reads. Each writer holds at most one partition batch. The global rate applies to affected rows across the wave, with an initial burst of at most one wave. The engine does not read the next wave until all in-flight transactions and callbacks finish. Use a non-nil remaining row or duration pointer for a hard limit. Zero exhausts that budget, nil means explicitly unlimited. The statement batch ceiling is 1,000 rows (100 on the ordinary unlimited-window path). The optional candidate timeout defaults to one minute for partition reads and the statement timeout for ordinary reads.
+
+### Independent partition progress
+
+For `OBPartition` with both atomic wave hooks, opt in before calling either `NewRun` or `NewBoundRun`. Keep the individual receipt callback for failure settlement. Existing callers continue to use waves.
+
+```go
+req = engine.WithIndependentPartitions(req, func(phase string, elapsed time.Duration) {
+    // Update bounded in-memory statistics. The callback runs synchronously.
+})
+```
+
+One coordinator reserves the remaining row budget before starting each read. Each writer has at most one page in flight, and a partition cannot occupy more than one writer. Readers and transaction preparation proceed independently. A writer that has a pinned and verified transaction can receive a batch number and a permit while another partition is still reading. The coordinator rejects duplicate backends across outstanding and new transactions. The original time, session, identity, transaction route and pre-commit checks still apply.
+
+Callbacks remain serialized. The registration hook receives the currently ready subset in issue order. The receipt hook receives a contiguous committed prefix, which may span several registrations or cover only part of one. Its partition order can differ from the plan order. A durable prefix frees the associated slots immediately. A later commit waiting for an earlier receipt cannot advance its checkpoint. On failure, admission stops and local operations join. Known commits after a gap produce only deferred evidence. A confirmed lock-wait retry still requires a durable release, a fresh page and a new authorization.
+
+When enabled, the transaction age guard applies to each newly registered subset before dispatch. An expired subset stops admission and rolls back without issuing DELETE. The coordinator joins earlier writes and settles their receipts first. An unresolved earlier receipt also freezes the expired reservations. A successful refresh always rereads the candidates under a new permit.
+
+One rate bucket covers all writers. It holds at most one batch per writer and refills at the configured aggregate row rate. Reserve capacity for the actual candidate count before opening a transaction. Dispatched attempts spend that capacity even for short deletes or rollbacks. Hard row budgets account for acknowledged rows and all outstanding reservations. Only durable settlement frees an issued reservation.
+
+The observer receives no SQL, bindings, keys or partition identifiers. Timing spans can overlap. The names and observation units are fixed.
+
+| Phase | Observation |
+| --- | --- |
+| `candidate` | One candidate read, including any required EXPLAIN, empty page or failure |
+| `throttle` | Time actually spent waiting for aggregate capacity before preparation |
+| `prepare` | One transaction setup, including due catalog checks and route pinning |
+| `permit` | One atomic approval and registration callback for a ready subset |
+| `delete` | One DELETE execution attempt |
+| `commit` | One transaction COMMIT attempt |
+| `receipt_wait` | Time from writer completion to ordered settlement |
+| `receipt` | One commit receipt or deferred evidence callback |
+
+### Shared safety contract
 
 Callbacks are serialized. BeforeStatement must atomically reserve the proposed limit, register the number and recheck the current lease, cutoff, approval, cancellation and window. Return a matching StatementPermit only after durable registration and authorization. Preparation alone never allows writing. Each short transaction rechecks the pinned identity, safety constraints and table/index/tablet shape, then applies the original filters and window to the exact candidate keys. No transaction is retried internally.
 

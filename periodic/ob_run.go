@@ -222,6 +222,12 @@ func validateOBStart(ctx context.Context, conns []*sql.Conn, req OBRequest, h OB
 		return ErrIdentity
 	}
 	switch {
+	case req.IndependentPartitions && req.Plan.Spec.Strategy != OBPartition:
+		return ErrPlan
+	case req.IndependentPartitions && h.BeforeStatementWave == nil:
+		return ErrBeforeStatement
+	case req.IndependentPartitions && h.AfterCommitWave == nil:
+		return ErrAfterCommit
 	case h.BeforeBatch == nil:
 		return ErrBeforeBatch
 	case h.BeforeStatement == nil:
@@ -318,6 +324,7 @@ type obJob struct {
 	beginRequested time.Time
 	txStarted      time.Time
 	txLimit        time.Duration
+	commitElapsed  time.Duration
 	deleteDiag     OBDeleteDiagnostic
 	commitDiag     OBCommitDiagnostic
 	lockWait       bool
@@ -336,6 +343,24 @@ type obJob struct {
 	effect         Effect
 	phase          string
 	err            error
+}
+
+func (r *obRun) readOBJob(ctx context.Context, j *obJob, after *Cursor) {
+	defer func() {
+		if recover() != nil {
+			j.err = ErrCandidate
+		}
+	}()
+	op, cancel := context.WithTimeout(ctx, r.req.CandidateTimeout)
+	defer cancel()
+	verifyExplain := r.explainDue(j.part, after != nil)
+	j.page, j.err = obReadPageWithExplain(op, j.conn, r.req.Plan, j.part, after, j.limit, verifyExplain)
+	if op.Err() != nil {
+		j.err = op.Err()
+	}
+	if j.err == nil && verifyExplain {
+		r.markExplainVerified(j.part, after != nil)
+	}
 }
 
 // Reserve before starting a read. A partition occurs at most once in a wave.
@@ -361,28 +386,14 @@ func (r *obRun) obWave(ctx context.Context, queue []string, out *OBResult) ([]ob
 		credit -= int64(limit)
 		j := &jobs[i]
 		j.part, j.conn, j.writer, j.limit = queue[i], r.conns[i], r.req.Writers[i], limit
+		var after *Cursor
+		if c, ok := out.Cursors[j.part]; ok {
+			after = &c
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() {
-				if recover() != nil {
-					j.err = ErrCandidate
-				}
-			}()
-			var after *Cursor
-			if c, ok := out.Cursors[j.part]; ok {
-				after = &c
-			}
-			op, cancel := context.WithTimeout(ctx, r.req.CandidateTimeout)
-			defer cancel()
-			verifyExplain := r.explainDue(j.part, after != nil)
-			j.page, j.err = obReadPageWithExplain(op, j.conn, r.req.Plan, j.part, after, j.limit, verifyExplain)
-			if op.Err() != nil {
-				j.err = op.Err()
-			}
-			if j.err == nil && verifyExplain {
-				r.markExplainVerified(j.part, after != nil)
-			}
+			r.readOBJob(ctx, j, after)
 		}()
 	}
 	wg.Wait()
@@ -439,6 +450,10 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 	if req.Remaining.Duration != nil && *req.Remaining.Duration == 0 {
 		out.Reason = oak.ControlledBudgetReached
 		return out, nil
+	}
+	if req.IndependentPartitions {
+		err = r.runIndependent(ctx, &out)
+		return out, err
 	}
 	queue := slices.Clone(req.Plan.Partitions)
 	for len(queue) > 0 {
@@ -914,6 +929,31 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	return op, cancel, r.control.checkTime(op)
 }
 
+func (r *obRun) issueOBJob(ctx context.Context, j *obJob, out *OBResult) (retErr error) {
+	defer func() {
+		if recover() != nil {
+			retErr = ErrBeforeBatch
+		}
+	}()
+	next := copyCursor(j.page[len(j.page)-1])
+	next.Version, next.RunID, next.Digest = r.req.Plan.Version, r.req.Binding.RunID, r.req.Plan.Digest
+	next.Number, next.Confirmed = out.NextNumber, out.CommittedRows
+	b := oak.ControlledBatch{Number: out.NextNumber, Limit: len(j.page), CommittedRows: out.CommittedRows}
+	digest, err := planHash(r.req.Binding, b, j.page)
+	if err != nil {
+		return err
+	}
+	j.batch = Batch{ControlledBatch: b, Binding: r.req.Binding, Writer: j.writer, CandidateDigest: digest, Next: next}
+	out.NextNumber++
+	if err = r.control.checkTime(ctx); err != nil {
+		return err
+	}
+	if err = r.hooks.BeforeBatch(ctx, copyBatch(j.batch)); err != nil {
+		return hookFailure{err}
+	}
+	return nil
+}
+
 func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult) error {
 	active := make([]*obJob, 0, len(jobs))
 	for i := range jobs {
@@ -950,31 +990,8 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	// Step 1: Allocate deterministic batch numbers and run BeforeBatch serially in issue order.
 	for idx, j := range active {
 		j.effect, j.phase = NoWrite, "prepare"
-		next := copyCursor(j.page[len(j.page)-1])
-		next.Version, next.RunID, next.Digest = r.req.Plan.Version, r.req.Binding.RunID, r.req.Plan.Digest
-		next.Number, next.Confirmed = out.NextNumber, out.CommittedRows
-		b := oak.ControlledBatch{Number: out.NextNumber, Limit: len(j.page), CommittedRows: out.CommittedRows}
-		digest, err := planHash(r.req.Binding, b, j.page)
-		if err != nil {
+		if err := r.issueOBJob(ctx, j, out); err != nil {
 			j.err = err
-			for _, prev := range active[:idx] {
-				prev.peerStopped = true
-				prev.err = ErrBeforeStatement
-			}
-			return r.obSettle(ctx, jobs, out)
-		}
-		j.batch = Batch{ControlledBatch: b, Binding: r.req.Binding, Writer: j.writer, CandidateDigest: digest, Next: next}
-		out.NextNumber++
-		if err = r.control.checkTime(ctx); err != nil {
-			j.err = err
-			for _, prev := range active[:idx] {
-				prev.peerStopped = true
-				prev.err = ErrBeforeStatement
-			}
-			return r.obSettle(ctx, jobs, out)
-		}
-		if err = r.hooks.BeforeBatch(ctx, copyBatch(j.batch)); err != nil {
-			j.err = hookFailure{err}
 			for _, prev := range active[:idx] {
 				prev.peerStopped = true
 				prev.err = ErrBeforeStatement
@@ -1037,43 +1054,8 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 		return r.obSettle(ctx, jobs, out)
 	}
 
-	// Step 4: Single atomic wave registration via BeforeStatementWave.
-	waveBatches := make([]Batch, len(active))
-	var earliestDeadline time.Time
-	for idx, j := range active {
-		j.guardEntered = true
-		j.phase = "guard"
-		waveBatches[idx] = copyBatch(j.batch)
-		if d, ok := ops[idx].Deadline(); ok && (earliestDeadline.IsZero() || d.Before(earliestDeadline)) {
-			earliestDeadline = d
-		}
-	}
-	guardCtx, guardCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
-	if !earliestDeadline.IsZero() {
-		var deadlineCancel context.CancelFunc
-		guardCtx, deadlineCancel = context.WithDeadline(guardCtx, earliestDeadline)
-		defer deadlineCancel()
-	}
-	permits, guardErr := r.hooks.BeforeStatementWave(guardCtx, waveBatches)
-	guardCancel()
-	var waveGuardFailure error
-	if guardErr != nil {
-		waveGuardFailure = hookFailure{guardErr}
-	} else if len(permits) != len(active) {
-		waveGuardFailure = ErrBeforeStatement
-	} else {
-		for idx, j := range active {
-			p := permits[idx]
-			if p.Batch != j.batch.ControlledBatch || !p.Registered || !p.Authorized {
-				waveGuardFailure = ErrBeforeStatement
-				break
-			}
-		}
-	}
-	if waveGuardFailure == nil {
-		waveGuardFailure = r.control.checkTime(ctx)
-	}
-	if waveGuardFailure != nil {
+	earliestDeadline := obEarliestDeadline(ops)
+	if waveGuardFailure := r.registerOBWave(ctx, active, earliestDeadline); waveGuardFailure != nil {
 		active[0].err = waveGuardFailure
 		for idx := 1; idx < len(active); idx++ {
 			active[idx].peerStopped = true
@@ -1126,6 +1108,60 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	}
 	writeWG.Wait()
 	return r.obSettle(ctx, jobs, out)
+}
+
+func obEarliestDeadline(ops []context.Context) time.Time {
+	var earliest time.Time
+	for _, op := range ops {
+		if d, ok := op.Deadline(); ok && (earliest.IsZero() || d.Before(earliest)) {
+			earliest = d
+		}
+	}
+	return earliest
+}
+
+func (r *obRun) registerOBWave(ctx context.Context, active []*obJob, earliestDeadline time.Time) (retErr error) {
+	defer func() {
+		if recover() != nil {
+			retErr = ErrBeforeStatement
+		}
+	}()
+	if r.req.OnPhaseTiming != nil {
+		defer r.phaseTimer("permit")()
+	}
+	waveBatches := make([]Batch, len(active))
+	for idx, j := range active {
+		j.guardEntered = true
+		j.phase = "guard"
+		waveBatches[idx] = copyBatch(j.batch)
+	}
+	guardCtx, guardCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	defer guardCancel()
+	if !earliestDeadline.IsZero() {
+		var deadlineCancel context.CancelFunc
+		guardCtx, deadlineCancel = context.WithDeadline(guardCtx, earliestDeadline)
+		defer deadlineCancel()
+	}
+	permits, guardErr := r.hooks.BeforeStatementWave(guardCtx, waveBatches)
+	var waveGuardFailure error
+	if guardErr != nil {
+		waveGuardFailure = hookFailure{guardErr}
+	} else if len(permits) != len(active) {
+		waveGuardFailure = ErrBeforeStatement
+	} else {
+		for idx, j := range active {
+			p := permits[idx]
+			if p.Batch != j.batch.ControlledBatch || !p.Registered || !p.Authorized {
+				waveGuardFailure = ErrBeforeStatement
+				break
+			}
+		}
+	}
+	if waveGuardFailure == nil {
+		waveGuardFailure = r.control.checkTime(ctx)
+	}
+
+	return waveGuardFailure
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
@@ -1240,8 +1276,10 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	j.phase = "commit"
 	commitStart := time.Now()
-	if cause := tx.Commit(); cause != nil {
-		j.commitDiag = obCommitDiagnostic(cause, commitStart.Sub(j.txStarted), time.Since(commitStart))
+	cause := tx.Commit()
+	j.commitElapsed = time.Since(commitStart)
+	if cause != nil {
+		j.commitDiag = obCommitDiagnostic(cause, commitStart.Sub(j.txStarted), j.commitElapsed)
 		return ErrCommitUnknown
 	}
 	j.effect = Committed
@@ -1249,6 +1287,9 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 }
 
 func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
+	if r.req.OnPhaseTiming != nil {
+		defer r.phaseTimer("receipt")()
+	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
 	defer func() {
@@ -1264,6 +1305,9 @@ func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 }
 
 func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err error) {
+	if r.req.OnPhaseTiming != nil {
+		defer r.phaseTimer("receipt")()
+	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
 	defer func() {
@@ -1285,7 +1329,13 @@ func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err erro
 // Settle known outcomes in issue order. Even a successful later commit
 // cannot make an earlier missing receipt disappear from a durable checkpoint.
 func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error {
-	if r.hooks.AfterCommitWave != nil {
+	return r.obSettleAfter(ctx, jobs, out, nil)
+}
+
+// A previous receipt failure is a durable gap even if later in-flight
+// transactions succeeded. Their callbacks may only record deferred evidence.
+func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, failure error) error {
+	if failure == nil && r.hooks.AfterCommitWave != nil {
 		committed := make([]*obJob, 0, len(jobs))
 		allClean := true
 		for i := range jobs {
@@ -1333,7 +1383,6 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 			return nil
 		}
 	}
-	var failure error
 	peerStopped := false
 	release, terminal := r.lockWaitCandidate(jobs)
 	for i := range jobs {
