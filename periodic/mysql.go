@@ -43,6 +43,7 @@ type Spec struct {
 	CutoffUTC        time.Time
 	Filters          []Filter
 	TiDBScan         *TiDBScan `json:",omitempty"`
+	KeyIndex         string    `json:",omitempty"`
 }
 type CountRequest struct {
 	Cap     int64

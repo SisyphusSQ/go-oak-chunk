@@ -253,13 +253,14 @@ func (p Plan) pageSelect(after *Cursor, limit int) (string, []any, error) {
 			}
 		}
 		suffix := mysqlOrderSuffix(names, p.Time.Name, p.Prefix)
-		// With a PK equality prefix, MySQL 5.7 needs PRIMARY visible to
+		// With a key equality prefix, MySQL 5.7 needs the key index visible to
 		// recognize its constant key parts and avoid a filesort. EXPLAIN
 		// must still prove that the selected time index is actually used.
-		if p.Index != "PRIMARY" && slices.ContainsFunc(p.Prefix, func(v string) bool {
+		keyIdx := p.Spec.keyIndex()
+		if p.Index != keyIdx && slices.ContainsFunc(p.Prefix, func(v string) bool {
 			return slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(name, v) })
 		}) {
-			indexHint += ", `PRIMARY`"
+			indexHint += ", " + quoted(keyIdx)
 		}
 		if after != nil {
 			// MySQL 5.7 may scan the entire index for a row comparison
@@ -394,7 +395,7 @@ func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
 	if len(expected) != len(page) {
 		return ErrCandidate
 	}
-	query := "SELECT " + p.keyList() + " FROM " + pageTable(p) + " FORCE INDEX (`PRIMARY`) WHERE " + clause + " LIMIT ? FOR UPDATE"
+	query := "SELECT " + p.keyList() + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Spec.keyIndex()) + ") WHERE " + clause + " LIMIT ? FOR UPDATE"
 	rows, err := tx.QueryContext(ctx, query, append(keys, len(page)+1)...)
 	if err != nil {
 		return ErrStructure

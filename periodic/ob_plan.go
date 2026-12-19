@@ -20,6 +20,8 @@ WHERE t.TABLE_SCHEMA=? AND t.TABLE_NAME=? AND t.TABLE_TYPE='BASE TABLE'
 AND UPPER(t.ENGINE) IN ('OCEANBASE','INNODB') ORDER BY c.ORDINAL_POSITION`
 	obPrimarySQL = `SELECT SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,COLLATION FROM information_schema.STATISTICS
 WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX`
+	obUniqueKeySQL = `SELECT SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,COLLATION,NON_UNIQUE,INDEX_TYPE,IS_VISIBLE,COMMENT FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX`
 	obLocalIndexSQL = `SELECT INDEX_NAME FROM oceanbase.DBA_PART_INDEXES
 WHERE OWNER=? AND TABLE_NAME=? AND LOCALITY='LOCAL'`
 	obIndexIDSQL = `SELECT INDEX_NAME,MIN(TABLE_ID) idx_id,COUNT(DISTINCT TABLE_ID)
@@ -96,6 +98,9 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	if err := obSpec(s); err != nil {
 		return OBPlan{}, err
 	}
+	if strings.EqualFold(s.KeyIndex, "PRIMARY") {
+		s.KeyIndex = ""
+	}
 	t := s.Target
 	if err := obCheckSafety(ctx, q, t); err != nil {
 		return OBPlan{}, err
@@ -130,9 +135,6 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return OBPlan{}, obReadFailure(ctx, "ob_init_columns", ErrStructure, err)
 	}
-	if len(keys) == 0 || len(keys) > 64 {
-		return OBPlan{}, ErrStructure
-	}
 	generated := func(c planColumn) bool { return slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") }
 	clock := cols[s.TimeColumn]
 	base := planBaseType(clock.SQLType)
@@ -166,33 +168,9 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 			return OBPlan{}, ErrStructure
 		}
 	}
-	rows, err = q.QueryContext(ctx, obPrimarySQL, t.Schema, t.Table)
+	p.PK, err = obKeyColumns(ctx, q, s, cols, keys)
 	if err != nil {
-		return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, dir string
-		var ord int
-		var prefix sql.NullInt64
-		if err := rows.Scan(&ord, &name, &prefix, &dir); err != nil {
-			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, err)
-		}
-		if !sessionIdentifier.MatchString(name) || !keys[name] || ord != len(p.PK)+1 || prefix.Valid || dir != "A" {
-			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
-		}
-		c := cols[name]
-		if c.Nullable != "NO" || generated(c) || name != s.TimeColumn && !obPlanPK(s.Strategy, c) {
-			return OBPlan{}, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
-		}
-		p.PK = append(p.PK, c.Column)
-		delete(keys, name)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return OBPlan{}, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
-	}
-	if len(keys) > 0 {
-		return OBPlan{}, ErrStructure
+		return OBPlan{}, err
 	}
 	var shape string
 	switch s.Strategy {
@@ -223,12 +201,103 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 			return OBPlan{}, err
 		}
 	}
-	p.Shape, err = planHash(t.TableID, cols, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+	if s.usesUniqueKey() {
+		p.Shape, err = planHash(t.TableID, cols, s.KeyIndex, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+	} else {
+		p.Shape, err = planHash(t.TableID, cols, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+	}
 	if err != nil {
 		return OBPlan{}, err
 	}
 	p.Digest, err = planHash(p.Version, s, p.Shape)
 	return p, err
+}
+
+// obKeyColumns validates and returns the ordered key columns for either the
+// declared PRIMARY KEY or an explicitly requested non-null UNIQUE KEY.
+func obKeyColumns(ctx context.Context, q mysqlQuery, s Spec, cols map[string]planColumn, priKeys map[string]bool) ([]Column, error) {
+	t := s.Target
+	generated := func(c planColumn) bool { return slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") }
+	if !s.usesUniqueKey() {
+		if len(priKeys) == 0 || len(priKeys) > 64 {
+			return nil, ErrStructure
+		}
+		rows, err := q.QueryContext(ctx, obPrimarySQL, t.Schema, t.Table)
+		if err != nil {
+			return nil, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+		}
+		defer rows.Close()
+		var pk []Column
+		for rows.Next() {
+			var name, dir string
+			var ord int
+			var prefix sql.NullInt64
+			if err := rows.Scan(&ord, &name, &prefix, &dir); err != nil {
+				return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, err)
+			}
+			if !sessionIdentifier.MatchString(name) || !priKeys[name] || ord != len(pk)+1 || prefix.Valid || dir != "A" {
+				return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+			}
+			c := cols[name]
+			if c.Nullable != "NO" || generated(c) || name != s.TimeColumn && !obPlanPK(s.Strategy, c) {
+				return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+			}
+			pk = append(pk, c.Column)
+			delete(priKeys, name)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+		}
+		if len(priKeys) > 0 {
+			return nil, ErrStructure
+		}
+		return pk, nil
+	}
+
+	rows, err := q.QueryContext(ctx, obUniqueKeySQL, t.Schema, t.Table, s.KeyIndex)
+	if err != nil {
+		return nil, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+	}
+	defer rows.Close()
+	var pk []Column
+	seen := make(map[string]bool)
+	size := 0
+	for rows.Next() {
+		var name, dir, indexType, visible, comment string
+		var ord, nonUnique int
+		var prefix sql.NullInt64
+		if err := rows.Scan(&ord, &name, &prefix, &dir, &nonUnique, &indexType, &visible, &comment); err != nil {
+			return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, err)
+		}
+		if len(pk) >= 8 || !sessionIdentifier.MatchString(name) || seen[name] || ord != len(pk)+1 ||
+			prefix.Valid || dir != "A" || nonUnique != 0 || indexType != "BTREE" || visible != "YES" || comment != "VALID" {
+			return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+		}
+		c, ok := cols[name]
+		if !ok || c.Nullable != "NO" || generated(c) {
+			return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+		}
+		if name != s.TimeColumn {
+			if !obPlanPK(s.Strategy, c) {
+				return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+			}
+			if mysqlIntegerBits(c.SQLType) == 0 {
+				size += c.MaxBytes
+				if size > 2048 {
+					return nil, obCloseRows(ctx, "ob_init_primary", rows, ErrStructure, nil)
+				}
+			}
+		}
+		seen[name] = true
+		pk = append(pk, c.Column)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, obReadFailure(ctx, "ob_init_primary", ErrStructure, err)
+	}
+	if len(pk) < 1 || len(pk) > 8 || (len(pk) == 1 && pk[0].Name == s.TimeColumn) {
+		return nil, ErrStructure
+	}
+	return pk, nil
 }
 
 func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error) {
@@ -287,6 +356,15 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	var id int64
 	var fields []string
 	valid := false
+	matched := func() bool {
+		if !valid {
+			return false
+		}
+		if p.Spec.usesUniqueKey() {
+			return len(fields) == len(order)
+		}
+		return true
+	}
 	for rows.Next() {
 		var index string
 		var col sql.NullString
@@ -300,7 +378,7 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 			continue
 		}
 		if index != name {
-			if valid {
+			if matched() {
 				break
 			}
 			name, id = index, physical
@@ -313,7 +391,7 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 	}
-	if !valid {
+	if !matched() {
 		return "", ErrStructure
 	}
 	p.Index, p.IndexID, p.Prefix = name, id, fields

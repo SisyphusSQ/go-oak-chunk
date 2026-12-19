@@ -139,6 +139,17 @@ func validFilterColumn(f Filter, c Column, timeCol string) bool {
 	return false
 }
 
+func (s Spec) keyIndex() string {
+	if s.KeyIndex == "" || strings.EqualFold(s.KeyIndex, "PRIMARY") {
+		return "PRIMARY"
+	}
+	return s.KeyIndex
+}
+
+func (s Spec) usesUniqueKey() bool {
+	return s.keyIndex() != "PRIMARY"
+}
+
 func validateSpec(spec Spec) error { return validateSpecFor(spec, MySQLTime) }
 func validateSpecFor(spec Spec, strategy Strategy) error {
 	_, off := spec.CutoffUTC.Zone()
@@ -146,6 +157,12 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 		!sessionIdentifier.MatchString(spec.Target.Schema) || !sessionIdentifier.MatchString(spec.Target.Table) ||
 		!utf8.ValidString(spec.Target.Resource) || !utf8.ValidString(spec.Target.ServerUUID) ||
 		off != 0 || !spec.validFraction() || spec.CutoffUTC.Year() < 1000 || spec.CutoffUTC.Year() > 9999 {
+		return ErrPlan
+	}
+	if spec.KeyIndex != "" && !sessionIdentifier.MatchString(spec.KeyIndex) {
+		return ErrPlan
+	}
+	if spec.usesUniqueKey() && strategy != MySQLTime && strategy != OBPartition {
 		return ErrPlan
 	}
 	if spec.Target.unixClock() {
@@ -180,6 +197,15 @@ func (MySQLEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count Co
 	p, err := inspectPlan(op, conn, spec)
 	if err != nil {
 		return Plan{}, err
+	}
+	if p.Spec.usesUniqueKey() {
+		query, args, err := p.pageSelect(nil, 1)
+		if err != nil {
+			return Plan{}, err
+		}
+		if _, err := explainPage(op, conn, p.Index, query, args); err != nil {
+			return Plan{}, sessionError(op, err)
+		}
 	}
 	p.Count, err = boundedCount(op, conn, p, count.Cap)
 	if err != nil {
@@ -302,11 +328,18 @@ type planColumn struct {
 }
 
 func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColumn, error) {
+	return planColumnsFor(ctx, q, s, nil)
+}
+
+func planColumnsFor(ctx context.Context, q mysqlQuery, s Spec, extraCols []string) (map[string]planColumn, error) {
 	args := []any{s.Target.Schema, s.Target.Table, s.Target.Schema, s.Target.Table, s.TimeColumn}
 	for _, f := range s.Filters {
 		args = append(args, f.Field)
 	}
-	rows, err := q.QueryContext(ctx, planColumnsQuery+strings.Repeat(",?", len(s.Filters))+"))", args...)
+	for _, col := range extraCols {
+		args = append(args, col)
+	}
+	rows, err := q.QueryContext(ctx, planColumnsQuery+strings.Repeat(",?", len(s.Filters)+len(extraCols))+"))", args...)
 	if err != nil {
 		return nil, ErrStructure
 	}
@@ -359,6 +392,9 @@ func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColu
 const planIndexesQuery = `SELECT INDEX_NAME,SEQ_IN_INDEX,COLUMN_NAME,INDEX_TYPE,SUB_PART,COLLATION /*!80000 ,IS_VISIBLE */
  FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`
 
+const planUniqueIndexesQuery = `SELECT INDEX_NAME,SEQ_IN_INDEX,COLUMN_NAME,INDEX_TYPE,SUB_PART,COLLATION,NON_UNIQUE /*!80000 ,IS_VISIBLE */
+ FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX`
+
 func planIndexes(ctx context.Context, q mysqlQuery, t Target, fields int) (map[string][]string, error) {
 	rows, err := q.QueryContext(ctx, planIndexesQuery, t.Schema, t.Table)
 	if err != nil {
@@ -391,6 +427,47 @@ func planIndexes(ctx context.Context, q mysqlQuery, t Target, fields int) (map[s
 		indexes[name] = append(prior, col.String)
 	}
 	if rows.Err() != nil || len(indexes["PRIMARY"]) < 1 || len(indexes["PRIMARY"]) > 8 {
+		return nil, ErrStructure
+	}
+	return indexes, nil
+}
+
+func planUniqueIndexes(ctx context.Context, q mysqlQuery, t Target, keyIndex string, fields int) (map[string][]string, error) {
+	rows, err := q.QueryContext(ctx, planUniqueIndexesQuery, t.Schema, t.Table)
+	if err != nil {
+		return nil, ErrStructure
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil || len(names) != fields+1 {
+		return nil, ErrStructure
+	}
+	indexes := map[string][]string{}
+	notUnique := map[string]bool{}
+	for rows.Next() {
+		var name, kind string
+		var seq, nonUnique int
+		var col, dir sql.NullString
+		var sub sql.NullInt64
+		visible := "YES"
+		dest := []any{&name, &seq, &col, &kind, &sub, &dir, &nonUnique}
+		if len(names) == 8 {
+			dest = append(dest, &visible)
+		}
+		if rows.Scan(dest...) != nil {
+			return nil, ErrStructure
+		}
+		if nonUnique != 0 {
+			notUnique[name] = true
+		}
+		prior, exists := indexes[name]
+		if (exists && prior == nil) || seq != len(prior)+1 || !sessionIdentifier.MatchString(name) || kind != "BTREE" || visible != "YES" || sub.Valid || dir.String != "A" || !sessionIdentifier.MatchString(col.String) {
+			indexes[name] = nil
+			continue
+		}
+		indexes[name] = append(prior, col.String)
+	}
+	if rows.Err() != nil || notUnique[keyIndex] || len(indexes[keyIndex]) < 1 || len(indexes[keyIndex]) > 8 {
 		return nil, ErrStructure
 	}
 	return indexes, nil
@@ -539,23 +616,40 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if ctx == nil || q == nil || validateSpec(s) != nil {
 		return Plan{}, ErrPlan
 	}
+	if strings.EqualFold(s.KeyIndex, "PRIMARY") {
+		s.KeyIndex = ""
+	}
 	fields, err := planSafety(ctx, q, s.Target)
 	if err != nil {
 		return Plan{}, sessionError(ctx, err)
 	}
-	cols, err := planColumns(ctx, q, s)
-	if err != nil {
-		return Plan{}, sessionError(ctx, err)
+	var cols map[string]planColumn
+	var indexes map[string][]string
+	keyIdx := s.keyIndex()
+	if s.usesUniqueKey() {
+		indexes, err = planUniqueIndexes(ctx, q, s.Target, keyIdx, fields)
+		if err != nil {
+			return Plan{}, sessionError(ctx, err)
+		}
+		cols, err = planColumnsFor(ctx, q, s, indexes[keyIdx])
+		if err != nil {
+			return Plan{}, sessionError(ctx, err)
+		}
+	} else {
+		cols, err = planColumns(ctx, q, s)
+		if err != nil {
+			return Plan{}, sessionError(ctx, err)
+		}
+		indexes, err = planIndexes(ctx, q, s.Target, fields)
+		if err != nil {
+			return Plan{}, sessionError(ctx, err)
+		}
 	}
-	indexes, err := planIndexes(ctx, q, s.Target, fields)
-	if err != nil {
-		return Plan{}, sessionError(ctx, err)
-	}
-	pk, err := mysqlPlanKeys(s, indexes["PRIMARY"], cols)
+	pk, err := mysqlPlanKeys(s, indexes[keyIdx], cols)
 	if err != nil {
 		return Plan{}, err
 	}
-	index, prefix := choosePlanIndex(s, indexes, indexes["PRIMARY"])
+	index, prefix := choosePlanIndex(s, indexes, indexes[keyIdx])
 	if index == "" {
 		return Plan{}, ErrStructure
 	}
@@ -568,11 +662,15 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if !p.validMySQLClockRule() {
 		return Plan{}, ErrStructure
 	}
-	var keyShape any = p.PK
-	if len(p.PK) == 1 {
-		keyShape = p.PK[0].Name
+	if s.usesUniqueKey() {
+		p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, s.KeyIndex, p.PK, index, indexes[index])
+	} else {
+		var keyShape any = p.PK
+		if len(p.PK) == 1 {
+			keyShape = p.PK[0].Name
+		}
+		p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index])
 	}
-	p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index])
 	if err != nil {
 		return Plan{}, err
 	}
