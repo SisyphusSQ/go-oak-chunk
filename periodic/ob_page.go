@@ -106,6 +106,13 @@ func obExplain(ctx context.Context, q mysqlQuery, p OBPlan, body string, args []
 				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" || !obSingle.MatchString(text) || strings.Count(text, "partitions(") != 1 {
 					return ErrStructure
 				}
+			} else if p.Spec.Strategy == OBTime {
+				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" {
+					return ErrStructure
+				}
+				if strings.Contains(text, "partitions(") && (strings.Count(text, "partitions(") != 1 || !obSingle.MatchString(text)) {
+					return ErrStructure
+				}
 			} else if f[3] != p.Spec.Target.Table || !count && (!strings.Contains(text, "range_key(["+p.Spec.Target.Table+"."+p.PK[0].Name+"])") || !strings.Contains(text, "is_index_back=false") || strings.Contains(text, "is_index_back=true")) {
 				return ErrStructure
 			}
@@ -173,7 +180,10 @@ func obKeys(p OBPlan, c Cursor) ([]any, error) {
 }
 
 func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, error) {
-	if limit < 1 || len(p.PK) == 0 || p.Spec.Strategy == OBPartition && p.Tablets[part] <= 0 || p.Spec.Strategy == OBPrimary && part != "" {
+	if limit < 1 || len(p.PK) == 0 ||
+		p.Spec.Strategy == OBPartition && p.Tablets[part] <= 0 ||
+		(p.Spec.Strategy == OBPrimary || p.Spec.Strategy == OBTime) && part != "" ||
+		p.Spec.Strategy == OBTime && p.Tablets[""] <= 0 {
 		return "", nil, ErrCursor
 	}
 	pred, args, err := p.mysqlPredicate()
@@ -193,19 +203,29 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 		}
 	}
 	tuple := []any{}
-	if after != nil && part != "" {
+	orderCols := []string{clock}
+	if after != nil && (part != "" || p.Spec.Strategy == OBTime) {
 		tuple = append(tuple, p.mysqlAfter(*after))
 	}
 	for i, col := range p.PK {
 		if col.Name != p.Time.Name {
 			names = append(names, quoted(col.Name))
-			if after != nil {
+			if p.Spec.Strategy == OBTime {
+				if mysqlOrderPart(col.Name, p.Time.Name, p.Prefix) {
+					orderCols = append(orderCols, quoted(col.Name))
+					if after != nil {
+						tuple = append(tuple, prior[i])
+					}
+				}
+			} else if after != nil {
 				tuple = append(tuple, prior[i])
 			}
 		}
 	}
 	order := strings.Join(names, ",")
-	if part == "" {
+	if p.Spec.Strategy == OBTime {
+		order = strings.Join(orderCols, ",")
+	} else if part == "" {
 		order = quoted(p.PK[0].Name)
 	}
 	body := strings.Join(names, ",") + " FROM " + obSource(p, part) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + pred
@@ -221,7 +241,7 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 }
 
 func obAdvances(p OBPlan, prev, c Cursor) bool {
-	if p.Spec.Strategy == OBPartition {
+	if p.Spec.Strategy == OBPartition || p.Spec.Strategy == OBTime {
 		if p.Spec.Target.unixClock() {
 			a, errA := p.unixCursor(prev)
 			b, errB := p.unixCursor(c)
@@ -236,6 +256,9 @@ func obAdvances(p OBPlan, prev, c Cursor) bool {
 		}
 	}
 	for i, col := range p.PK {
+		if p.Spec.Strategy == OBTime && !mysqlOrderPart(col.Name, p.Time.Name, p.Prefix) {
+			continue
+		}
 		if col.Name != p.Time.Name && !bytes.Equal(prev.Key[i], c.Key[i]) {
 			return pageAdvances(col, Cursor{Key: prev.Key[i:]}, Cursor{Key: c.Key[i:]})
 		}

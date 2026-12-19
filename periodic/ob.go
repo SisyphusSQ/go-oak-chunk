@@ -6,9 +6,14 @@ import (
 	"time"
 )
 
-// OBPrimary is the single integer-PK OceanBase path. OBPartition is the
-// explicit, local-index partition path. Neither mode falls back to the other.
-const OBPrimary Strategy = "ob.primary.v1"
+// OBPrimary is the single integer-PK OceanBase path. OBTime is the
+// non-partitioned OceanBase secondary time-index path (1-8 PK columns).
+// OBPartition is the explicit, local-index partition path. No mode falls back
+// to another.
+const (
+	OBPrimary Strategy = "ob.primary.v1"
+	OBTime    Strategy = "ob.time.v1"
+)
 
 // OBEngine borrows preconfigured OceanBase MySQL-mode connections. The caller
 // owns tenant routing, the platform lease, physical quarantine and close.
@@ -27,7 +32,7 @@ type OBPlan struct {
 }
 
 // OBRequest.Writers corresponds positionally to NewRun's pinned connections.
-// Resume has one entry per partition with durable progress, "" for OBPrimary.
+// Resume has one entry per partition with durable progress, "" for OBPrimary and OBTime.
 type OBRequest struct {
 	Binding    Binding
 	Plan       OBPlan

@@ -1,10 +1,11 @@
 # OceanBase periodic cleanup
 
-`periodic.OBEngine{}` implements `OBAPI` for OceanBase MySQL-mode user tenants. It has two explicit strategies.
+`periodic.OBEngine{}` implements `OBAPI` for OceanBase MySQL-mode user tenants. It has three explicit strategies.
 
 | Strategy | Ordering | Sessions |
 |---|---|---|
 | `OBPrimary` | Single integer primary key, strict fixed UTC cutoff in the predicate | One |
+| `OBTime` | Non-partitioned table time and remaining primary-key columns (1–8 non-null PK cols), backed by a visible ascending BTREE secondary time index | One |
 | `OBPartition` | Per-partition time and all remaining primary-key columns, backed by a visible local index | One to eight, up to the number of partitions |
 
 The SDK validates 4.2/4.3 OceanBase version strings and rejects unsupported shapes. Deployment compatibility still requires testing the actual server's catalog and EXPLAIN format. The local tests use scripted drivers only.
@@ -104,4 +105,4 @@ GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go test -mod=readonly -ra
 GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go vet -mod=readonly ./periodic
 ```
 
-For OBPartition, each CHAR or VARCHAR primary-key component may declare up to 1024 bytes. Binary components retain the 512-byte limit. Cursor and DELETE bindings must fit both the declared octet length and character width. OBPrimary still requires one integer key.
+For OBPartition, each CHAR or VARCHAR primary-key component may declare up to 1024 bytes. Binary components retain the 512-byte limit. For OBTime (non-partitioned secondary time index), 1–8 non-null primary-key columns are supported with 512 bytes per CHAR/VARCHAR/BINARY/VARBINARY component and 2048 bytes total across non-integer primary-key components (aligned with MySQLTime). Cursor and DELETE bindings must fit both the declared octet length and character width. OBPrimary still requires one integer key.

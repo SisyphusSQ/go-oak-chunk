@@ -35,10 +35,13 @@ WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_NAME`
 	obTabletLocsSQL = `SELECT PARTITION_NAME,MIN(TABLET_ID),COUNT(DISTINCT TABLET_ID)
 FROM oceanbase.DBA_OB_TABLE_LOCATIONS
 WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=? GROUP BY PARTITION_NAME`
+	obSingleTabletSQL = `SELECT IF(COUNT(DISTINCT TABLET_ID)=1,MIN(TABLET_ID),0)
+FROM oceanbase.DBA_OB_TABLE_LOCATIONS
+WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=?`
 )
 
 func obSpec(s Spec) error {
-	if s.Strategy != OBPrimary && s.Strategy != OBPartition {
+	if s.Strategy != OBPrimary && s.Strategy != OBTime && s.Strategy != OBPartition {
 		return ErrPlan
 	}
 	return validateSpecFor(s, s.Strategy)
@@ -192,11 +195,29 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		return OBPlan{}, ErrStructure
 	}
 	var shape string
-	if s.Strategy == OBPrimary {
+	switch s.Strategy {
+	case OBPrimary:
 		if len(p.PK) != 1 || p.PK[0].Name == s.TimeColumn || mysqlIntegerBits(p.PK[0].SQLType) == 0 {
 			return OBPlan{}, ErrStructure
 		}
-	} else {
+	case OBTime:
+		if len(p.PK) < 1 || len(p.PK) > 8 || (len(p.PK) == 1 && p.PK[0].Name == s.TimeColumn) {
+			return OBPlan{}, ErrStructure
+		}
+		var nonIntBytes int
+		for _, col := range p.PK {
+			if col.Name != s.TimeColumn && mysqlIntegerBits(col.SQLType) == 0 {
+				nonIntBytes += col.MaxBytes
+				if nonIntBytes > 2048 {
+					return OBPlan{}, ErrStructure
+				}
+			}
+		}
+		shape, err = obCatalogTime(ctx, q, &p)
+		if err != nil {
+			return OBPlan{}, err
+		}
+	default:
 		shape, err = obCatalogParts(ctx, q, &p)
 		if err != nil {
 			return OBPlan{}, err
@@ -367,6 +388,95 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		p.Tablets[part] = loc.id
 	}
 	return shape, nil
+}
+
+func obCatalogTime(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error) {
+	t := p.Spec.Target
+	partRows, err := q.QueryContext(ctx, obPartitionsSQL, t.Schema, t.Table)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	defer partRows.Close()
+	for partRows.Next() {
+		var part, method, expr, sub sql.NullString
+		if err := partRows.Scan(&part, &method, &expr, &sub); err != nil {
+			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, err)
+		}
+		if part.Valid || method.Valid || expr.Valid || sub.Valid {
+			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, nil)
+		}
+	}
+	if err := errors.Join(partRows.Err(), partRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+
+	var tablet int64
+	if err := q.QueryRowContext(ctx, obSingleTabletSQL, t.Schema, t.Table, t.TableID).Scan(&tablet); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if tablet < 1 {
+		return "", ErrStructure
+	}
+	p.Partitions = []string{""}
+	p.Tablets = map[string]int64{"": tablet}
+
+	idRows, err := q.QueryContext(ctx, obIndexIDSQL, t.Schema, t.TableID)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	defer idRows.Close()
+	idxID := map[string]int64{}
+	for idRows.Next() {
+		var index string
+		var physical, count int64
+		if err := idRows.Scan(&index, &physical, &count); err != nil {
+			return "", obCloseRows(ctx, "ob_init_index", idRows, ErrStructure, err)
+		}
+		if count == 1 && physical > 0 && index != "" {
+			idxID[index] = physical
+		}
+	}
+	if err := errors.Join(idRows.Err(), idRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+
+	rows, err := q.QueryContext(ctx, obIndexColsSQL, t.Schema, t.Table)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	defer rows.Close()
+	indexes := map[string][]string{}
+	for rows.Next() {
+		var index string
+		var col sql.NullString
+		var n int
+		var good sql.NullBool
+		if err := rows.Scan(&index, &n, &col, &good); err != nil {
+			return "", obCloseRows(ctx, "ob_init_index", rows, ErrStructure, err)
+		}
+		if index == "PRIMARY" || idxID[index] <= 0 {
+			continue
+		}
+		prior, exists := indexes[index]
+		if (exists && prior == nil) || n != len(prior)+1 || !sessionIdentifier.MatchString(index) || !good.Valid || !good.Bool || !col.Valid || !sessionIdentifier.MatchString(col.String) {
+			indexes[index] = nil
+			continue
+		}
+		indexes[index] = append(prior, col.String)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+	}
+	pkNames := make([]string, len(p.PK))
+	for i, col := range p.PK {
+		pkNames[i] = col.Name
+	}
+	best, prefix := choosePlanIndex(p.Spec, indexes, pkNames)
+	if best == "" || idxID[best] <= 0 {
+		return "", ErrStructure
+	}
+	p.Index, p.IndexID, p.Prefix = best, idxID[best], prefix
+	return "non-partitioned\x00" + strings.Join(indexes[best], "\x00"), nil
 }
 
 // Plan proves an ordered access path on every partition and caps the aggregate
