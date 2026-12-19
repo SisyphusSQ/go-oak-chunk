@@ -12,6 +12,7 @@ import (
 
 // mysqlScript is deliberately connector-only. It never consults a DSN.
 type mysqlScript struct {
+	observeSQL              func(context.Context, string)
 	query                   func(string, []driver.NamedValue) (driver.Rows, error)
 	exec                    func(string, []driver.NamedValue) (driver.Result, error)
 	begin, commit, rollback func() error
@@ -49,6 +50,9 @@ func (s *mysqlScript) QueryContext(ctx context.Context, q string, a []driver.Nam
 	if s.query == nil {
 		return nil, errors.New("unexpected query")
 	}
+	if s.observeSQL != nil {
+		s.observeSQL(ctx, q)
+	}
 	return s.query(q, a)
 }
 func (s *mysqlScript) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
@@ -57,6 +61,9 @@ func (s *mysqlScript) ExecContext(ctx context.Context, q string, a []driver.Name
 	}
 	if s.exec == nil {
 		return nil, errors.New("unexpected exec")
+	}
+	if s.observeSQL != nil {
+		s.observeSQL(ctx, q)
 	}
 	return s.exec(q, a)
 }

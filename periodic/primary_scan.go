@@ -205,7 +205,7 @@ func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, l
 
 func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int) (PrimaryEvent, []Cursor, error) {
 	started := time.Now()
-	op, cancel := context.WithTimeout(ctx, min(r.req.Remaining.Statement, r.scan.Duration-c.Elapsed))
+	op, cancel := r.readContext(ctx, c.Elapsed)
 	defer cancel()
 	tx, err := r.conn.BeginTx(op, nil)
 	if err != nil {
