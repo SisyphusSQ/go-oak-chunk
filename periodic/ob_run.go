@@ -125,7 +125,7 @@ func obValidate(req OBRequest) error {
 }
 
 func obMatch(a, b OBPlan) bool {
-	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
+	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && a.Subpartitioned == b.Subpartitioned && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
 }
 
 func obCatalogRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan, string, error) {

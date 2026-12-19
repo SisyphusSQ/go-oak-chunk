@@ -24,11 +24,18 @@ type OBEngine struct{}
 // Consumers must not infer this capability from the module version.
 func (OBEngine) VerifiesProxyDeleteRoute() bool { return true }
 
+// OBPlan.Partitions and Tablets are keyed by physical leaf: level-one
+// partition names, or subpartition names when Subpartitioned is true. On
+// OceanBase MySQL mode a subpartition is addressed with PARTITION (`sp`);
+// SUBPARTITION (`sp`) is a syntax error on OB CE 4.3.5.2.
 type OBPlan struct {
 	Plan
 	Partitions []string
 	Tablets    map[string]int64
 	IndexID    int64
+	// Subpartitioned marks a two-level table. It is bound into Shape and
+	// Digest only when true, so one-level plans keep their original digests.
+	Subpartitioned bool `json:",omitempty"`
 }
 
 // OBRequest.Writers corresponds positionally to NewRun's pinned connections.
