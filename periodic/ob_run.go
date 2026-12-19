@@ -13,6 +13,7 @@ import (
 	"time"
 
 	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+	mysql "github.com/go-sql-driver/mysql"
 )
 
 var _ OBAPI = OBEngine{}
@@ -33,6 +34,7 @@ type obRun struct {
 	metaMu           sync.Mutex
 	verifiedBackends map[uint64]time.Time
 	explainCheckedAt map[obExplainKey]time.Time
+	lockWait         obLockWaitBudget
 }
 
 func (r *obRun) currentTime() time.Time {
@@ -308,6 +310,9 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 type obJob struct {
 	waveIDs        map[uint64]bool
 	tx             *sql.Tx
+	txStarted      time.Time
+	deleteDiag     OBDeleteDiagnostic
+	lockWait       bool
 	isolation      sql.IsolationLevel
 	txID           uint64
 	guardEntered   bool
@@ -344,6 +349,7 @@ func (r *obRun) obWave(ctx context.Context, queue []string, out *OBResult) ([]ob
 	var wg sync.WaitGroup
 	for i := range jobs {
 		limit := min(l.BatchSize, int((credit+int64(n-i)-1)/int64(n-i)))
+		limit = r.lockWait.limit(queue[i], limit)
 		credit -= int64(limit)
 		j := &jobs[i]
 		j.part, j.conn, j.writer, j.limit = queue[i], r.conns[i], r.req.Writers[i], limit
@@ -448,6 +454,10 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 			return out, err
 		}
 		if err = r.obDispatch(ctx, jobs, &out); err != nil {
+			return out, err
+		}
+		if err = r.afterLockWait(ctx, jobs); err != nil {
+			out.Phase, out.Last, out.LastReceipt = "select", nil, nil
 			return out, err
 		}
 		if maxRows := req.Remaining.Rows; maxRows != nil && out.CommittedRows-req.Confirmed >= *maxRows {
@@ -634,6 +644,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		return op, cancel, sessionError(op, ErrWrite)
 	}
 	j.tx = tx
+	j.txStarted = time.Now()
 	j.phase = "structure"
 	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
 		j.structureStage = "ob_batch_pin"
@@ -804,6 +815,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		return op, cancel, sessionError(op, ErrWrite)
 	}
 	j.tx = tx
+	j.txStarted = time.Now()
 	j.phase = "structure"
 	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
 		j.structureStage = "ob_batch_pin"
@@ -1140,17 +1152,38 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return ErrBeforeStatement
 	}
 	j.phase, j.effect = "execute", Unknown
+	start := time.Now()
 	res, err := tx.ExecContext(ctx, body, args...)
-	if err == nil {
+	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
+	if err != nil {
+		var server *mysql.MySQLError
+		// A wrapped or joined error can carry cancellation or another cause.
+		// Only a direct server reply is actionable. Diagnostics are broader.
+		direct, ok := err.(*mysql.MySQLError)
+		j.lockWait = ok && direct != nil && direct.Number == 1205 && ctx.Err() == nil
+		switch {
+		case errors.As(err, &server) && server != nil && server.Number != 0:
+			j.deleteDiag.Kind, j.deleteDiag.ErrorNumber = "server", server.Number
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+			j.deleteDiag.Kind = "deadline"
+		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+			j.deleteDiag.Kind = "canceled"
+		default:
+			j.deleteDiag.Kind = "execute"
+		}
+	} else {
 		j.n, err = res.RowsAffected()
 		if j.n < 0 || j.n > int64(len(j.page)) {
 			err = ErrWrite
 		}
-		if err == nil && r.req.Plan.Spec.RequireFullBatch && j.n != int64(len(j.page)) {
+		if err != nil {
+			j.deleteDiag.Kind = "rows_affected"
+		} else if r.req.Plan.Spec.RequireFullBatch && j.n != int64(len(j.page)) {
+			j.deleteDiag.Kind = "partial_batch"
 			err = ErrPartialBatch
 		}
 	}
-	if err != nil && !errors.Is(err, ErrPartialBatch) {
+	if err != nil && err != ErrPartialBatch {
 		err = sessionError(ctx, ErrWrite)
 	}
 	// Even a failed DELETE or RowsAffected call may have changed the
@@ -1185,6 +1218,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 			return errors.Join(err, ErrCommitUnknown, rb)
 		}
 		j.effect = RolledBack
+		j.lockWait = j.lockWait && ctx.Err() == nil
 		return err
 	}
 	j.phase = "commit"
@@ -1282,12 +1316,23 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 	}
 	var failure error
 	peerStopped := false
+	release := r.lockWaitCandidate(jobs)
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
 			continue
 		}
 		ack := NotDue
+		if j == release && failure == nil && r.control.checkTime(ctx) == nil {
+			// Acknowledge in issue order. Later peers may only advance their
+			// watermarks when all preceding receipts, including this one, exist.
+			releaseErr := r.releaseLockWait(ctx, j)
+			if releaseErr == nil {
+				continue
+			}
+			j.err = errors.Join(j.err, releaseErr)
+			ack = Unconfirmed
+		}
 		var receipt *Receipt
 		deferred := failure != nil && j.effect == Committed
 		if j.effect == Committed {
@@ -1318,7 +1363,7 @@ func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error
 				if out.Dispositions == nil {
 					out.Dispositions = make(map[int]OBDisposition)
 				}
-				out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: !j.guardEntered, Effect: j.effect, Ack: ack, Phase: j.phase}
+				out.Dispositions[j.batch.Number] = OBDisposition{BeforeGuard: !j.guardEntered, Effect: j.effect, Ack: ack, Phase: j.phase, Delete: j.deleteDiag}
 			}
 			if j.effect == Unknown || ack == Unconfirmed || errors.Is(j.err, ErrRollback) {
 				out.Frozen = true
