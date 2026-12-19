@@ -23,7 +23,19 @@ const tidbColumnsSQL = `SELECT c.COLUMN_NAME,c.COLUMN_TYPE,COALESCE(c.COLLATION_
  WHERE c.TABLE_SCHEMA=? AND c.TABLE_NAME=? AND (s.SEQ_IN_INDEX IS NOT NULL OR c.COLUMN_NAME IN ('_tidb_rowid',?`
 
 func tidbValidSpec(s Spec) bool {
-	if s.Target.temporalZone() == "" || !s.TiDBScan.valid() || s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) || s.CutoffUTC.Nanosecond() != 0 {
+	if s.Strategy != TiDBTuple || !sessionIdentifier.MatchString(s.TimeColumn) || !validBound(s.CutoffUTC) {
+		return false
+	}
+	if s.Target.unixClock() {
+		if s.TiDBScan != nil || !s.validFraction() || s.unixCutoff() <= 0 {
+			return false
+		}
+		for _, f := range s.Filters {
+			if strings.EqualFold(f.Field, s.TimeColumn) {
+				return false
+			}
+		}
+	} else if s.Target.temporalZone() == "" || !s.TiDBScan.valid() || s.CutoffUTC.Nanosecond() != 0 {
 		return false
 	}
 	_, _, err := filterSQL(s.Filters, s.TimeColumn)
@@ -42,8 +54,12 @@ func tidbCutoff(p Plan) string {
 	return p.wall(p.Spec.CutoffUTC)
 }
 
-func tidbValidTime(c Column) bool {
-	switch planBaseType(c.SQLType) {
+func tidbValidTime(c Column, unix bool) bool {
+	base := planBaseType(c.SQLType)
+	if unix {
+		return base == "bigint"
+	}
+	switch base {
 	case "date":
 		return c.Precision == 0
 	case "datetime", "timestamp":
@@ -144,7 +160,7 @@ func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan,
 	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
 		return Plan{}, ErrStructure
 	}
-	if len(p.PK) == 0 || len(p.PK) > 16 || !tidbValidTime(p.Time) {
+	if len(p.PK) == 0 || len(p.PK) > 16 || !tidbValidTime(p.Time, p.Spec.Target.unixClock()) {
 		return Plan{}, ErrStructure
 	}
 	for _, f := range s.Filters {

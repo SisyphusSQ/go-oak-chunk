@@ -26,7 +26,7 @@ type tidbFixture struct {
 	hooks                                                       TiDBHooks
 	events                                                      []string
 	iso, hidden, single                                         bool
-	version, timeType, fault                                    string
+	version, timeType, fault, zone                              string
 	connection                                                  int64
 	trx                                                         bool
 	high, reads, writes, receipts, commits, rollbacks, warnings int
@@ -103,7 +103,10 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		if f.trx && f.fault == "identity" {
 			id++
 		}
-		zone := "+00:00"
+		zone := f.zone
+		if zone == "" {
+			zone = "+00:00"
+		}
 		if f.fault == "zone" {
 			zone = "-05:00"
 		}
@@ -262,18 +265,27 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 func (f *tidbFixture) exec(q string, a []driver.NamedValue) (driver.Result, error) {
 	f.events = append(f.events, "delete")
 	f.writes++
-	if !f.trx || !strings.HasPrefix(q, "DELETE FROM `app`.`events` WHERE `ts` < ? AND `tag` = ?") || a[1].Value != int64(42) || !strings.HasSuffix(q, " LIMIT ?") {
-		f.t.Fatal(q, a)
+	if f.timeType == "bigint(20)" {
+		if !f.trx || !strings.HasPrefix(q, "DELETE FROM `app`.`events` WHERE `ts` > 0 AND `ts` < ? AND `tag` = ?") || a[1].Value != int64(42) || !strings.HasSuffix(q, " LIMIT ?") {
+			f.t.Fatal(q, a)
+		}
+		if a[0].Value != f.req.Plan.Spec.unixCutoff() {
+			f.t.Fatal(a)
+		}
+	} else {
+		if !f.trx || !strings.HasPrefix(q, "DELETE FROM `app`.`events` WHERE `ts` < ? AND `tag` = ?") || a[1].Value != int64(42) || !strings.HasSuffix(q, " LIMIT ?") {
+			f.t.Fatal(q, a)
+		}
+		if f.iso || f.timeType == "date" {
+			if a[0].Value != "2026-01-02" {
+				f.t.Fatal(a)
+			}
+		} else if a[0].Value != "2026-01-02 12:00:00" {
+			f.t.Fatal(a)
+		}
 	}
 	if !f.req.Window.Unlimited && !strings.Contains(q, "UTC_TIMESTAMP(6) >= ? AND UTC_TIMESTAMP(6) < ?") {
 		f.t.Fatal("missing window")
-	}
-	if f.iso || f.timeType == "date" {
-		if a[0].Value != "2026-01-02" {
-			f.t.Fatal(a)
-		}
-	} else if a[0].Value != "2026-01-02 12:00:00" {
-		f.t.Fatal(a)
 	}
 	if f.fault == "write" || f.fault == "rollback" {
 		return nil, errors.New("target unavailable")
@@ -750,6 +762,108 @@ func TestTiDBBoundedISOPrefix(t *testing.T) {
 			}
 			if tc.want == nil && (p.Count.State != tc.state || p.Count.Rows != tc.rows || p.Digest == "") {
 				t.Fatal(p.Count)
+			}
+		})
+	}
+}
+
+func TestTiDBUnixContract(t *testing.T) {
+	ctx := context.Background()
+	e := TiDBEngine{}
+	for _, rule := range []string{UnixSeconds, UnixMilliseconds} {
+		t.Run(rule, func(t *testing.T) {
+			f := newTiDBFixture(t)
+			f.zone = "+08:00"
+			f.timeType = "bigint(20)"
+			cutoff := time.Date(2026, 3, 15, 8, 30, 0, 0, time.UTC)
+			if rule == UnixMilliseconds {
+				cutoff = cutoff.Add(456 * time.Millisecond)
+			}
+			spec := Spec{
+				Strategy:   TiDBTuple,
+				Target:     Target{Resource: "fixture", ServerUUID: TiDBClusterIdentity, Schema: "app", Table: "events", TimeRule: rule},
+				TimeColumn: "ts",
+				CutoffUTC:  cutoff,
+				Filters:    []Filter{{Field: "tag", Op: "=", ValueType: "integer", Values: []string{"42"}}},
+			}
+			p, err := e.Plan(ctx, f.conn, spec, CountRequest{Cap: 1, Timeout: time.Second})
+			if err != nil || p.Version != string(TiDBTuple) || p.Digest == "" {
+				t.Fatalf("plan failed: p=%+v err=%v", p, err)
+			}
+			stmt, args, err := tidbSelect(p, nil, 10, false, false)
+			if err != nil || !strings.Contains(stmt, "`ts` > 0 AND `ts` < ?") {
+				t.Fatalf("unexpected select SQL: %q err=%v", stmt, err)
+			}
+			if args[2] != spec.unixCutoff() {
+				t.Fatalf("unexpected unix cutoff arg: got %v want %d", args[2], spec.unixCutoff())
+			}
+
+			// Unit change must produce a distinct digest.
+			otherSpec := spec
+			if rule == UnixSeconds {
+				otherSpec.Target.TimeRule = UnixMilliseconds
+			} else {
+				otherSpec.Target.TimeRule = UnixSeconds
+				otherSpec.CutoffUTC = cutoff.Truncate(time.Second)
+			}
+			otherPlan, err := e.Plan(ctx, f.conn, otherSpec, CountRequest{Cap: 1, Timeout: time.Second})
+			if err != nil || otherPlan.Digest == p.Digest {
+				t.Fatalf("expected distinct digest across unix units: err=%v", err)
+			}
+
+			// Non-+08:00 session must be rejected for Unix rules.
+			f.zone = "+00:00"
+			if _, err := e.Plan(ctx, f.conn, spec, CountRequest{Cap: 1, Timeout: time.Second}); !errors.Is(err, ErrIdentity) {
+				t.Fatalf("expected ErrIdentity for +00:00 unix session, got %v", err)
+			}
+			f.zone = "+08:00"
+
+			// Non-BIGINT column must be rejected under Unix rule.
+			for _, badType := range []string{"int(11)", "datetime(6)", "timestamp", "date", "varchar(32)", "decimal(20,0)"} {
+				f.timeType = badType
+				if _, err := e.Plan(ctx, f.conn, spec, CountRequest{Cap: 1, Timeout: time.Second}); !errors.Is(err, ErrStructure) {
+					t.Fatalf("expected ErrStructure for %s under %s, got %v", badType, rule, err)
+				}
+			}
+			f.timeType = "bigint(20)"
+
+			// BIGINT under non-Unix rule must be rejected.
+			for _, nonUnix := range []string{"", Beijing, BeijingCalendar, BeijingUTCDatetime} {
+				bad := spec
+				bad.Target.TimeRule = nonUnix
+				bad.CutoffUTC = cutoff.Truncate(time.Second)
+				if _, err := e.Plan(ctx, f.conn, bad, CountRequest{Cap: 1, Timeout: time.Second}); !errors.Is(err, ErrStructure) && !errors.Is(err, ErrIdentity) {
+					t.Fatalf("expected rejection for bigint with rule %q, got %v", nonUnix, err)
+				}
+			}
+
+			// Sub-second cutoff rejected for UnixSeconds; sub-millisecond rejected for UnixMilliseconds.
+			badFrac := spec
+			if rule == UnixSeconds {
+				badFrac.CutoffUTC = cutoff.Add(time.Millisecond)
+			} else {
+				badFrac.CutoffUTC = cutoff.Add(time.Microsecond)
+			}
+			if tidbValidSpec(badFrac) {
+				t.Fatalf("accepted invalid fractional cutoff for %s", rule)
+			}
+
+			// Execute one full run with scripted fixture.
+			writer, err := e.Acquire(ctx, f.conn, p.Spec.Target, "lease-unix")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.req = TiDBRequest{
+				Binding:    Binding{TaskID: "t1", RunID: "r1", UnitID: "u1", Epoch: 1, ApprovedDigest: p.Digest},
+				Plan:       p,
+				Writer:     writer,
+				Window:     Window{Unlimited: true},
+				Remaining:  Limits{BatchSize: 1, RowsPerSec: 100, Statement: time.Second, Receipt: time.Second},
+				NextNumber: 1,
+			}
+			out, err := f.runner().Run(ctx)
+			if err != nil || out.ConfirmedRows != 2 || out.DurableCursor == nil || !out.DurableCursor.TimeUTC.IsZero() || out.DurableCursor.TimeRule != "" || out.DurableCursor.UnixTime != "" {
+				t.Fatalf("unexpected unix run result: out=%+v err=%v", out, err)
 			}
 		})
 	}
