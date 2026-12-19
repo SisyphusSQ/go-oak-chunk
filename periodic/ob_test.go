@@ -37,6 +37,7 @@ type obFixture struct {
 	onPin                         func()
 	deleteResult                  func(int64) (driver.Result, error)
 	driftWriter                   int64
+	emptyPartition                string
 	deleteRollbacks               atomic.Int32
 	probe                         func(int64, string, bool) error
 	t                             *testing.T
@@ -495,6 +496,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return mysqlRows("id"), nil
 		case strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)"):
+			if f.emptyPartition != "" && strings.Contains(q, "PARTITION (`"+f.emptyPartition+"`)") {
+				return mysqlRows("ts,id,tag"), nil
+			}
 			if strings.Contains(q, "PARTITION") != partitioned || !strings.Contains(q, "QUERY_TIMEOUT(") {
 				f.t.Errorf("bad read %s", q)
 			}
@@ -928,6 +932,65 @@ func TestOBBlockedBeforeRegistration(t *testing.T) {
 	}
 }
 
+func TestOBDeleteDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault, kind string
+		result            driver.Result
+		execErr           error
+		number            uint16
+		freeze            bool
+	}{
+		{"server", "", "server", nil, fmt.Errorf("private wrapper: %w", &mysql.MySQLError{Number: 4012, Message: "private server"}), 4012, false},
+		{"opaque", "", "execute", nil, errors.New("private error 4012"), 0, false},
+		{"deadline", "", "deadline", nil, fmt.Errorf("private: %w", context.DeadlineExceeded), 0, false},
+		{"canceled", "", "canceled", nil, context.Canceled, 0, false},
+		{"rows", "", "rows_affected", driver.ResultNoRows, nil, 0, false},
+		{"excess", "", "rows_affected", driver.RowsAffected(2), nil, 0, false},
+		{"route", "commit_probe_error", "server", nil, &mysql.MySQLError{Number: 1213, Message: "private"}, 1213, true},
+		{"rollback", "rollback", "server", nil, &mysql.MySQLError{Number: 1205, Message: "private"}, 1205, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := obWriters(t, 1, true)
+			f.fault = tc.fault
+			f.deleteResult = func(int64) (driver.Result, error) {
+				time.Sleep(time.Millisecond)
+				return tc.result, tc.execErr
+			}
+			out, err := f.obRun()
+			d := out.Dispositions[1]
+			var raw *mysql.MySQLError
+			if !errors.Is(err, ErrWrite) || errors.As(err, &raw) || strings.Contains(err.Error(), "private") ||
+				strings.Contains(fmt.Sprint(d), "private") || d.Delete.Kind != tc.kind || d.Delete.ErrorNumber != tc.number ||
+				d.Delete.Elapsed < time.Millisecond || d.Delete.Before <= 0 || f.writes.Load() != 1 || f.commits.Load() != 0 ||
+				len(out.Cursors) != 0 || len(f.receipts) != 0 || out.Frozen != tc.freeze || (d.Effect == Unknown) != tc.freeze ||
+				!tc.freeze && d.Effect != RolledBack {
+				t.Fatalf("err=%v disposition=%+v frozen=%v", err, d, out.Frozen)
+			}
+			if tc.name == "route" && (out.StructureStage != "ob_tx_commit_route" || out.StructureErrorNumber != 4012) {
+				t.Fatalf("misattributed route failure: %q %d", out.StructureStage, out.StructureErrorNumber)
+			}
+		})
+	}
+}
+
+func TestOBDeleteNumbersBoundToWriters(t *testing.T) {
+	f := obWriters(t, 2, true)
+	f.rendezvous = make(chan struct{})
+	f.deleteResult = func(id int64) (driver.Result, error) {
+		return nil, &mysql.MySQLError{Number: uint16(4000 + id), Message: "private"}
+	}
+	out, err := f.obRun()
+	if !errors.Is(err, ErrWrite) || out.Frozen || strings.Contains(err.Error(), "private") || len(out.Dispositions) != 2 || f.deleteRollbacks.Load() != 2 {
+		t.Fatalf("err=%v dispositions=%+v", err, out.Dispositions)
+	}
+	for _, b := range out.Pending {
+		d := out.Dispositions[b.Number]
+		if d.Effect != RolledBack || d.Delete.ErrorNumber != uint16(4000+b.Number) {
+			t.Fatalf("batch=%d disposition=%+v", b.Number, d)
+		}
+	}
+}
+
 func TestOBPeerCrossPhase(t *testing.T) {
 	for _, phase := range []string{"begin", "structure"} {
 		for _, unknown := range []bool{false, true} {
@@ -1306,6 +1369,9 @@ func TestOBProxyDeleteFailureRoute(t *testing.T) {
 				return tc.result, nil
 			}
 			out, err := f.obRun()
+			if tc.cause == ErrPartialBatch && out.Dispositions[1].Delete.Kind != "partial_batch" {
+				t.Fatal("missing partial batch evidence")
+			}
 			if !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private") || f.writes.Load() != 1 || f.commits.Load() != 0 || len(f.receipts) != 0 || len(out.Cursors) != 0 || len(out.Pending) != 1 || f.deleteRollbacks.Load() != 1 {
 				t.Fatalf("unsafe failure: err=%v pending=%d rollback=%d", err, len(out.Pending), f.deleteRollbacks.Load())
 			}

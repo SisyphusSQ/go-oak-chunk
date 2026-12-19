@@ -65,6 +65,11 @@ type OBHooks struct {
 	// in one atomic call. Not used on partial-wave failures (which fall back to
 	// per-batch AfterCommit and OBReceiptDeferred).
 	AfterCommitWave func(context.Context, []Receipt) error
+	// ReleaseLockWait opts atomic partition waves into bounded recovery from
+	// a single confirmed lock-wait rollback. It must durably release and audit
+	// precisely this reservation, without moving a cursor, before returning nil.
+	// A failure freezes the wave. A subsequent page always needs fresh permits.
+	ReleaseLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
 }
 
 // OBResult.Pending records issued batches requiring reconciliation. A frozen
@@ -96,6 +101,16 @@ type OBDisposition struct {
 	Effect      Effect
 	Ack         Ack
 	Phase       string
+	Delete      OBDeleteDiagnostic
+}
+
+// OBDeleteDiagnostic belongs only to this disposition's batch. It never
+// authorizes replay or release, even if a server error number is present.
+type OBDeleteDiagnostic struct {
+	Kind        string        // server, deadline, canceled, execute, rows_affected, partial_batch or empty
+	ErrorNumber uint16        // Only from this DELETE's ExecContext. Never a route probe or peer.
+	Before      time.Duration // From successful BeginTx return to ExecContext entry.
+	Elapsed     time.Duration // ExecContext alone. Excludes route probes and rollback.
 }
 
 type obDeferredKey struct{}
