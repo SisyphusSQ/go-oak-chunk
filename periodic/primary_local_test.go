@@ -55,7 +55,14 @@ func TestPrimaryLocal(t *testing.T) {
 		return ack(ctx, r)
 	}
 	run := func() (Result, error) {
-		runner, err := engine.NewRun(ctx, c, req, h)
+		var runner Runner
+		var err error
+		if req.EnforceTotalBudget {
+			runner, err = engine.NewRun(ctx, c, req, h)
+		} else {
+			runner, err = engine.NewPacedRun(ctx, c, req, h, 100)
+		}
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,6 +75,11 @@ func TestPrimaryLocal(t *testing.T) {
 		t.Fatalf("breaker %+v %v", out, err)
 	}
 	req.EnforceTotalBudget = false
+	scanPlan, err := engine.PlanForScan(ctx, s.admin, spec, 5*time.Second)
+	if err != nil || scanPlan.Digest != p.Digest || scanPlan.Count.State != "not_requested" {
+		t.Fatalf("metadata-only plan: %+v %v", scanPlan.Count, err)
+	}
+	req.Plan = scanPlan
 	out, err := run()
 	if err != nil || out.CommittedRows != 2 || advances != 1 || saved.After != "8" || saved.High != "18446744073709551614" || saved.Scanned != 4 {
 		t.Fatalf("first pass %+v cursor=%+v advances=%d err=%v", out, saved, advances, err)

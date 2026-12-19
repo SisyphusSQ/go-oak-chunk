@@ -132,6 +132,27 @@ func (PrimaryEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count 
 	}
 	op, cancel := context.WithTimeout(ctx, count.Timeout)
 	defer cancel()
+	p, err := (PrimaryEngine{}).PlanForScan(op, conn, spec, count.Timeout)
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Count, err = primaryCount(op, conn, p, count.Cap, PrimaryCursor{}, nil)
+	if err != nil {
+		p.Digest = ""
+		return p, errors.Join(ErrCount, op.Err())
+	}
+	return p, nil
+}
+
+// PlanForScan verifies the same identity, shape and digest without reading any
+// candidate ranges. A caller requiring the deletion breaker must still set
+// EnforceTotalBudget. Unobserved counts must never be treated as exact zero.
+func (PrimaryEngine) PlanForScan(ctx context.Context, conn *sql.Conn, spec Spec, timeout time.Duration) (Plan, error) {
+	if ctx == nil || conn == nil || validateSpecFor(spec, MySQLPrimary) != nil || timeout <= 0 {
+		return Plan{}, ErrPlan
+	}
+	op, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	session, err := inspectIdentity(op, conn, spec.Target)
 	if err != nil {
 		return Plan{}, err
@@ -141,10 +162,6 @@ func (PrimaryEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count 
 	if err != nil {
 		return Plan{}, err
 	}
-	p.Count, err = primaryCount(op, conn, p, count.Cap, PrimaryCursor{})
-	if err != nil {
-		p.Digest = ""
-		return p, errors.Join(ErrCount, op.Err())
-	}
+	p.Count = Count{State: "not_requested", At: time.Now().UTC()}
 	return p, nil
 }

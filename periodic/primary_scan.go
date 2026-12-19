@@ -104,7 +104,7 @@ const primaryBetween = " WHERE `id` >= ? AND `id` <= ?"
 
 // A separate admission read, not a DELETE allowance. Never COUNT the entire
 // table in one statement. Cap+1 and the common deadline limit the observation.
-func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c PrimaryCursor) (Count, error) {
+func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c PrimaryCursor, pace *primaryReadPacer) (Count, error) {
 	result := Count{At: time.Now().UTC(), State: "unavailable"}
 	predicate, filters, err := primaryPredicate(p)
 	if err != nil {
@@ -112,7 +112,18 @@ func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c Primar
 	}
 	var total int64
 	for {
-		e, err := primaryRange(ctx, q, p, c, PrimaryMaxSpan)
+		width := PrimaryMaxSpan
+		if pace != nil {
+			if pace.checked >= pace.checkLimit {
+				return result, ErrBudget
+			}
+			if err := pace.wait(ctx); err != nil {
+				return result, err
+			}
+			width = min(pace.span, pace.checkLimit-pace.checked)
+		}
+		started := time.Now()
+		e, err := primaryRange(ctx, q, p, c, width)
 		if err != nil {
 			return result, err
 		}
@@ -135,6 +146,10 @@ func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c Primar
 		var n int64
 		if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil || ctx.Err() != nil || n < 0 || n > min(e.SpanRows, limit) {
 			return result, sessionError(ctx, ErrCount)
+		}
+		if pace != nil {
+			pace.checked += e.SpanRows
+			pace.charge(started, e.SpanRows)
 		}
 		total += n
 		if total > cap || e.Upper == e.Cursor.High {
