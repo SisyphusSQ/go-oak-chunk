@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -523,21 +524,21 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			case "observer_null":
 				return row(0, 1, nil)
 			case "observer_duplicate":
-				return row(0, 2, 0)
+				return row(0, 2, int64(0))
 			}
 			if f.fault == "observer_reused" {
-				return row(0, 1, 101)
+				return row(0, 1, int64(101))
 			}
 			if f.fault == "residual" && args[1].Value == uint64(101) && args[3].Value == uint64(101) {
-				return row(2, 1, 0)
+				return row(2, 1, int64(0))
 			}
 			if f.fault == "invisible" {
-				return row(0, 0, 0)
+				return row(0, 0, int64(0))
 			}
 			if f.fault == "active" && args[0].Value == uint64(2) {
-				return row(1, 1, 0)
+				return row(1, 1, int64(0))
 			}
-			return row(0, 1, 0)
+			return row(0, 1, int64(0))
 		case q == "SHOW COUNT(*) WARNINGS":
 			if f.fault == "observer_warning" || previous == obTxStateSQL && f.fault == "binding_warning" ||
 				previous == obRouteSQL && pinned && (f.fault == "warning" || f.fault == "late_warning" && probes > 1) {
@@ -739,7 +740,7 @@ func TestOBProofAndStop(t *testing.T) {
 	ctx := context.Background()
 	observer := f.obConn(100, true)
 	for _, tc := range []struct{ fault, state string }{{"", "stopped"}, {"active", "active"}, {"invisible", "inconclusive"},
-		{"observer_null", "inconclusive"}, {"observer_duplicate", "inconclusive"}, {"observer_warning", "inconclusive"}} {
+		{"observer_null", "stopped"}, {"observer_duplicate", "inconclusive"}, {"observer_warning", "inconclusive"}} {
 		f.fault = tc.fault
 		p, err := f.engine.VerifyStopped(ctx, observer, prior)
 		if p.State != tc.state || len(p.Evidence) != 2 || (err != nil) != (tc.state == "inconclusive") {
@@ -1077,7 +1078,7 @@ func TestOBRouteFailures(t *testing.T) {
 			if (fault == "route_timeout" || fault == "late_timeout") && (out.StructureErrorNumber != 4012 || strings.Contains(err.Error(), "private")) {
 				t.Fatalf("unsafe diagnostic %d %v", out.StructureErrorNumber, err)
 			}
-			want := map[string]string{"late_timeout": "ob_tx_route_read", "route_timeout": "ob_route_read", "backend_mismatch": "ob_backend_mismatch", "missing": "ob_route_read", "collision": "ob_route_read", "proxy_drift": "ob_proxy_changed", "late_drift": "ob_tx_route_changed", "warning": "ob_route_read", "late_warning": "ob_tx_route_read"}
+			want := map[string]string{"late_timeout": "ob_tx_route_read", "route_timeout": "ob_route_read", "backend_mismatch": "ob_backend_mismatch", "missing": "ob_proxy_changed", "collision": "ob_route_read", "proxy_drift": "ob_proxy_changed", "late_drift": "ob_tx_route_changed", "warning": "ob_route_read", "late_warning": "ob_tx_route_read"}
 			if out.StructureStage != want[fault] {
 				t.Errorf("stage %s want %s", out.StructureStage, want[fault])
 			}
@@ -1526,4 +1527,163 @@ func TestOBPartitionKeyLimits(t *testing.T) {
 	if obPlanPK(OBPartition, c) {
 		t.Fatal("binary limit changed")
 	}
+}
+
+func TestOBProxySessIDNullAndUint64(t *testing.T) {
+	ctx := context.Background()
+	const highProxy uint64 = 12398972737178239002 // > math.MaxInt64 (real OBProxy 4.3.3.0-5 value)
+
+	t.Run("scanner", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			src  any
+			want uint64
+		}{
+			{"nil", nil, 0},
+			{"uint64_high", highProxy, highProxy},
+			{"int64_pos", int64(42), 42},
+			{"bytes_high", []byte("12398972737178239002"), highProxy},
+			{"string_max", "18446744073709551615", ^uint64(0)},
+		} {
+			n := obNullUint64(99)
+			if err := n.Scan(tc.src); err != nil || uint64(n) != tc.want {
+				t.Fatalf("%s: got (%d, %v), want (%d, nil)", tc.name, n, err, tc.want)
+			}
+		}
+		for _, bad := range []any{int64(-1), "bad", []byte("bad"), "", "+1", " 1", "18446744073709551616", float64(1.5)} {
+			var n obNullUint64
+			if err := n.Scan(bad); err == nil {
+				t.Fatalf("expected error for %#v, got %d", bad, n)
+			}
+		}
+	})
+
+	t.Run("json_unmarshal_still_requires_proxy", func(t *testing.T) {
+		for _, raw := range []string{`{"backend":1}`, `{"backend":1,"proxy":null}`} {
+			var r OBRoute
+			if err := json.Unmarshal([]byte(raw), &r); !errors.Is(err, ErrIdentity) {
+				t.Fatalf("%s: err = %v, want ErrIdentity", raw, err)
+			}
+		}
+	})
+
+	t.Run("read_route_null_and_high_uint64", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			count     int64
+			proxy     any
+			wantProxy uint64
+			wantErr   error
+		}{
+			{"direct_null_count1", 1, nil, 0, nil},
+			{"direct_null_count0_rejected", 0, nil, 0, ErrIdentity},
+			{"proxy_uint64_high", 1, highProxy, highProxy, nil},
+			{"proxy_bytes_high", 1, []byte("12398972737178239002"), highProxy, nil},
+			{"corrupt_string", 1, "bad", 0, ErrIdentity},
+			{"negative_int64", 1, int64(-1), 0, ErrIdentity},
+		} {
+			conn := newScriptConn(t, &mysqlScript{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch q {
+				case obRouteSQL:
+					return mysqlRows("id,cnt,proxy", []driver.Value{uint64(77), tc.count, tc.proxy}), nil
+				case "SHOW COUNT(*) WARNINGS":
+					return mysqlRows("w", []driver.Value{int64(0)}), nil
+				default:
+					return nil, errors.New("unexpected query: " + q)
+				}
+			}})
+			got, err := ReadOBRoute(ctx, conn)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.wantErr)
+				}
+				continue
+			}
+			if err != nil || got.Backend != 77 || got.Proxy != tc.wantProxy {
+				t.Fatalf("%s: got (%+v, %v), want (backend=77 proxy=%d)", tc.name, got, err, tc.wantProxy)
+			}
+		}
+	})
+
+	t.Run("acquire_direct_null_and_verify_stopped", func(t *testing.T) {
+		f := obTest(t, false)
+		target := f.req.Plan.Spec.Target
+		directConn := func(id uint64, proxy any) *sql.Conn {
+			return newScriptConn(t, &mysqlScript{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch q {
+				case "SHOW VARIABLES LIKE 'ob_compatibility_mode'":
+					return mysqlRows("k,v", []driver.Value{"ob_compatibility_mode", "MYSQL"}), nil
+				case obIdentitySQL:
+					return mysqlRows("v,t,u,db,id,fk,mode", []driver.Value{"5.7.25-OceanBase_CE-v4.3.5.2", int64(1002), "cleaner@%", "app", id, int64(1), "STRICT_ALL_TABLES"}), nil
+				case obLimitsSQL:
+					return mysqlRows("tz,q,trx,idle,lock,ac", []driver.Value{"+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1)}), nil
+				case obTenantSQL:
+					return mysqlRows("c", []driver.Value{int64(1)}), nil
+				case obTableIDSQL:
+					return mysqlRows("id", []driver.Value{int64(500001)}), nil
+				case obRouteSQL:
+					return mysqlRows("id,cnt,proxy", []driver.Value{id, int64(1), proxy}), nil
+				case "SHOW COUNT(*) WARNINGS":
+					return mysqlRows("w", []driver.Value{int64(0)}), nil
+				default:
+					return nil, errors.New("unexpected query: " + q)
+				}
+			}})
+		}
+		target.TableID = "500001"
+		target.AccountDigest = ""
+		wDirect, err := f.engine.Acquire(ctx, directConn(77, nil), target, "direct-w1")
+		if err != nil || wDirect.OBRoute.Backend != 77 || wDirect.OBRoute.Proxy != 0 {
+			t.Fatalf("Acquire direct NULL failed: session=%+v err=%v", wDirect, err)
+		}
+		wProxy := wDirect
+		wProxy.Worker = "proxy-w1"
+		wProxy.ConnectionID = 88
+		wProxy.OBRoute = OBRoute{Backend: 88, Proxy: highProxy}
+
+		observer := func(seen int64, obsProxy any) *sql.Conn {
+			return newScriptConn(t, &mysqlScript{query: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+				switch q {
+				case "SHOW VARIABLES LIKE 'ob_compatibility_mode'":
+					return mysqlRows("k,v", []driver.Value{"ob_compatibility_mode", "MYSQL"}), nil
+				case obIdentitySQL:
+					return mysqlRows("v,t,u,db,id,fk,mode", []driver.Value{"5.7.25-OceanBase_CE-v4.3.5.2", int64(1002), "cleaner@%", "app", uint64(200), int64(1), "STRICT_ALL_TABLES"}), nil
+				case obLimitsSQL:
+					return mysqlRows("tz,q,trx,idle,lock,ac", []driver.Value{"+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1)}), nil
+				case obTenantSQL:
+					return mysqlRows("c", []driver.Value{int64(1)}), nil
+				case obTableIDSQL:
+					return mysqlRows("id", []driver.Value{int64(500001)}), nil
+				case obStopSQL:
+					return mysqlRows("seen,self,proxy", []driver.Value{seen, int64(1), obsProxy}), nil
+				case "SHOW COUNT(*) WARNINGS":
+					return mysqlRows("w", []driver.Value{int64(0)}), nil
+				default:
+					return nil, errors.New("unexpected query: " + q)
+				}
+			}})
+		}
+
+		for _, tc := range []struct {
+			name      string
+			writer    Session
+			seen      int64
+			obsProxy  any
+			wantState string
+			wantErr   error
+		}{
+			{"direct_observer_null_sees_active_proxy", wProxy, 1, nil, "active", nil},
+			{"direct_observer_null_absent_proxy_inconclusive", wProxy, 0, nil, "inconclusive", ErrStopProof},
+			{"direct_observer_null_absent_direct_stopped", wDirect, 0, nil, "stopped", nil},
+			{"corrupt_observer_proxy_string", wDirect, 0, "bad", "inconclusive", ErrStopProof},
+			{"corrupt_observer_proxy_negative", wDirect, 0, int64(-1), "inconclusive", ErrStopProof},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				proof, err := f.engine.VerifyStopped(ctx, observer(tc.seen, tc.obsProxy), Prior{Binding: f.req.Binding, Writers: []Session{tc.writer}})
+				if proof.State != tc.wantState || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+					t.Fatalf("%s: got (state=%q, err=%v), want (state=%q, err=%v)", tc.name, proof.State, err, tc.wantState, tc.wantErr)
+				}
+			})
+		}
+	})
 }

@@ -224,8 +224,14 @@ func boundedCount(ctx context.Context, q mysqlQuery, p Plan, cap int64) (Count, 
 	}
 	inner := "SELECT 1 FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + where + " LIMIT ?"
 	args = append(args, cap+1)
-	if _, err := explainPage(ctx, q, p.Index, inner, args); err != nil {
+	empty, err := explainPage(ctx, q, p.Index, inner, args)
+	if err != nil {
 		return c, ErrCount
+	}
+	if empty {
+		c.Rows = 0
+		c.State = "exact"
+		return c, nil
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) < time.Millisecond {

@@ -6,14 +6,55 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 )
 
 // OBRoute is a correlation key, never a client incarnation. A zero proxy
-// requires an explicitly observed zero, not a missing column or legacy record.
+// requires an explicitly observed zero or SQL NULL from a single matching
+// GV$OB_PROCESSLIST row (direct OBServer session on OB 4.x), not a missing
+// column or legacy JSON record.
 type OBRoute struct {
 	Backend uint64 `json:"backend"`
 	Proxy   uint64 `json:"proxy"`
+}
+
+// obNullUint64 decodes GV$OB_PROCESSLIST.PROXY_SESSID, which is bigint(20)
+// unsigned NULL: direct OBServer sessions on OB 4.x return SQL NULL, while
+// OBProxy sessions can exceed math.MaxInt64.
+type obNullUint64 uint64
+
+func (n *obNullUint64) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*n = 0
+		return nil
+	case uint64:
+		*n = obNullUint64(v)
+		return nil
+	case int64:
+		if v < 0 {
+			return errors.New("negative proxy session id")
+		}
+		*n = obNullUint64(v)
+		return nil
+	case []byte:
+		u, err := strconv.ParseUint(string(v), 10, 64)
+		if err != nil {
+			return err
+		}
+		*n = obNullUint64(u)
+		return nil
+	case string:
+		u, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return err
+		}
+		*n = obNullUint64(u)
+		return nil
+	default:
+		return errors.New("unsupported proxy session id type")
+	}
 }
 
 func (r *OBRoute) UnmarshalJSON(data []byte) error {
@@ -92,13 +133,15 @@ func ReadOBRoute(ctx context.Context, q interface {
 
 func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error) {
 	var route OBRoute
+	var proxy obNullUint64
 	var count, warnings int
-	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &route.Proxy); err != nil || count != 1 || route.Backend == 0 {
+	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy); err != nil || count != 1 || route.Backend == 0 {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
 	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil || warnings != 0 {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
+	route.Proxy = uint64(proxy)
 	return route, nil
 }
 

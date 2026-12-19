@@ -196,7 +196,7 @@ func (OBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (Pr
 	}
 	state := "stopped"
 	for _, w := range prior.Writers {
-		var observerProxy uint64
+		var observerProxy obNullUint64
 		var seen, self, warnings int
 		e := Evidence{Session: w, State: "inconclusive", Basis: "visibility"}
 		if c.QueryRowContext(op, obStopSQL, w.ConnectionID, w.OBRoute.Proxy, w.ConnectionID, w.OBRoute.Proxy).Scan(&seen, &self, &observerProxy) == nil && observerProxy == 0 && self == 1 && seen >= 0 && c.QueryRowContext(op, "SHOW COUNT(*) WARNINGS").Scan(&warnings) == nil && warnings == 0 {
