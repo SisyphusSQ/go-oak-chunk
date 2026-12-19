@@ -377,3 +377,90 @@ func TestMySQLFixedPrefixAndEmptyKey(t *testing.T) {
 		t.Error("malformed temporal-only PK reached SQL")
 	}
 }
+
+func TestMySQLDateClockRulesAndCursor(t *testing.T) {
+	// 2026-12-11T00:30:00Z is 2026-12-11 08:30:00 +08:00 (same calendar day in UTC and Beijing).
+	// 2026-12-11T16:30:00Z is 2026-12-12 00:30:00 +08:00 (next calendar day in Beijing).
+	for _, tc := range []struct {
+		name     string
+		rule     string
+		cutoff   time.Time
+		wantDate string
+		okDay    time.Time
+		rejDay   time.Time
+	}{
+		{"utc_morning", "", time.Date(2026, 12, 11, 0, 30, 0, 0, time.UTC), "2026-12-11", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)},
+		{"beijing_morning", BeijingCalendar, time.Date(2026, 12, 11, 0, 30, 0, 0, time.UTC), "2026-12-11", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)},
+		{"beijing_cross_day", BeijingCalendar, time.Date(2026, 12, 11, 16, 30, 0, 0, time.UTC), "2026-12-12", time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pageFixture()
+			p.Spec.TimeColumn = "created_at"
+			p.Spec.Filters = nil
+			p.Spec.Target.TimeRule = tc.rule
+			p.Spec.CutoffUTC = tc.cutoff
+			p.Time = Column{Name: "created_at", SQLType: "date"}
+			if !p.dateClock() || !p.validMySQLClockRule() {
+				t.Fatalf("expected valid date plan for rule %q", tc.rule)
+			}
+			pred, args, err := p.mysqlPredicate()
+			if err != nil || pred != "`created_at` < ?" || len(args) != 1 || args[0] != tc.wantDate {
+				t.Fatalf("predicate=%q args=%v err=%v", pred, args, err)
+			}
+			okCur := Cursor{TimeUTC: tc.okDay, Key: [][]byte{[]byte("1")}}
+			if err := validateCursor(p, okCur); err != nil {
+				t.Fatalf("valid cursor rejected: %v", err)
+			}
+			if got := p.mysqlAfter(okCur); got != tc.okDay.Format(time.DateOnly) {
+				t.Fatalf("mysqlAfter=%v", got)
+			}
+			if err := validateCursor(p, Cursor{TimeUTC: tc.rejDay, Key: [][]byte{[]byte("1")}}); !errors.Is(err, ErrCursor) {
+				t.Fatalf("boundary day %s must be rejected, got %v", tc.rejDay, err)
+			}
+			if err := validateCursor(p, Cursor{TimeUTC: tc.okDay.Add(time.Second), Key: [][]byte{[]byte("1")}}); !errors.Is(err, ErrCursor) {
+				t.Fatalf("non-midnight cursor must be rejected, got %v", err)
+			}
+			// Composite PK containing DATE column.
+			p.PK = []Column{{Name: "created_at", SQLType: "date"}, {Name: "id", SQLType: "bigint"}}
+			comp, err := p.mysqlCandidate([][]byte{nil, []byte("7")}, []byte(tc.okDay.Format(time.DateOnly)))
+			if err != nil || string(comp.Key[0]) != tc.okDay.Format(time.DateOnly) || !comp.TimeUTC.Equal(tc.okDay) {
+				t.Fatalf("composite candidate=%+v err=%v", comp, err)
+			}
+			if err := validateCursor(p, comp); err != nil {
+				t.Fatalf("composite cursor rejected: %v", err)
+			}
+			// Driver time.Time parsing in expected zone vs wrong zone / non-midnight.
+			loc := time.UTC
+			if tc.rule != "" {
+				loc = beijingZone
+			}
+			parsed, err := p.readClock(time.Date(tc.okDay.Year(), tc.okDay.Month(), tc.okDay.Day(), 0, 0, 0, 0, loc))
+			if err != nil || !parsed.Equal(tc.okDay) {
+				t.Fatalf("readClock time.Time=%v err=%v", parsed, err)
+			}
+			if _, err := p.readClock(time.Date(tc.okDay.Year(), tc.okDay.Month(), tc.okDay.Day(), 1, 0, 0, 0, loc)); !errors.Is(err, ErrCandidate) {
+				t.Fatalf("non-midnight time.Time accepted: %v", err)
+			}
+			if _, err := p.readClock([]byte("0000-00-00")); !errors.Is(err, ErrCandidate) {
+				t.Fatalf("zero date accepted: %v", err)
+			}
+		})
+	}
+	// Reject incompatible rules and redundant time-column filters for DATE.
+	for _, badRule := range []string{Beijing, BeijingUTCDatetime, UnixSeconds, UnixMilliseconds} {
+		p := pageFixture()
+		p.Spec.Target.TimeRule = badRule
+		p.Time = Column{Name: "created_at", SQLType: "date"}
+		if p.validMySQLClockRule() {
+			t.Fatalf("date column must reject rule %q", badRule)
+		}
+	}
+	p := pageFixture()
+	p.Spec.TimeColumn = "created_at"
+	p.Spec.Target.TimeRule = BeijingCalendar
+	p.Time = Column{Name: "created_at", SQLType: "date"}
+	p.Spec.Filters = []Filter{{Field: "created_at", Op: "<", ValueType: "string", Values: []string{"2026-12-10T00:00:00Z"}}}
+	if p.validMySQLClockRule() {
+		t.Fatal("date column must reject redundant time-column filter")
+	}
+}

@@ -804,3 +804,229 @@ func TestMySQLKeyEdgesLocal(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQLDateLocal(t *testing.T) {
+	s := startLocal(t)
+	ctx := context.Background()
+	connectRule := func(t *testing.T, rule string) *sql.Conn {
+		t.Helper()
+		cfg := mysql.NewConfig()
+		cfg.User, cfg.DBName = "root", s.target.Schema
+		cfg.Net, cfg.Addr = "unix", s.socket
+		cfg.ParseTime = true
+		cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = time.Second, 8*time.Second, 5*time.Second
+		if rule == "" {
+			cfg.Params = map[string]string{"time_zone": "'+00:00'"}
+		} else {
+			cfg.Loc = beijingZone
+			cfg.Params = map[string]string{"time_zone": "'+08:00'"}
+		}
+		connector, err := mysql.NewConnector(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db := sql.OpenDB(connector)
+		db.SetMaxIdleConns(0)
+		t.Cleanup(func() { db.Close() })
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+
+	// 1. MySQLTime single PK + BeijingCalendar cross-day boundary (16:30Z -> Beijing 2026-12-12 00:30).
+	t.Run("time_single_beijing", func(t *testing.T) {
+		localExec(t, s.admin, "CREATE TABLE date_single(id BIGINT PRIMARY KEY, biz_date DATE NULL, KEY idx_biz_date(biz_date)) ENGINE=InnoDB")
+		localExec(t, s.admin, "INSERT INTO date_single VALUES (1,'2026-12-10'),(2,'2026-12-11'),(3,'2026-12-11'),(4,'2026-12-12'),(5,NULL)")
+		for i := 0; i < 40; i++ {
+			localExec(t, s.admin, "INSERT INTO date_single VALUES (?,'2026-12-20')", 100+i)
+		}
+		localExec(t, s.admin, "ANALYZE TABLE date_single")
+		conn := connectRule(t, BeijingCalendar)
+		target := s.target
+		target.Table, target.TimeRule = "date_single", BeijingCalendar
+		spec := Spec{
+			Strategy:   MySQLTime,
+			Target:     target,
+			TimeColumn: "biz_date",
+			CutoffUTC:  time.Date(2026, 12, 11, 16, 30, 0, 0, time.UTC),
+		}
+		p, err := (MySQLEngine{}).Plan(ctx, conn, spec, CountRequest{Cap: 100, Timeout: 3 * time.Second})
+		if err != nil || p.Count.State != "exact" || p.Count.Rows != 3 {
+			t.Fatalf("plan=%+v err=%v", p.Count, err)
+		}
+		sess, err := (MySQLEngine{}).Acquire(ctx, conn, p.Spec.Target, "lock_date_single")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = (MySQLEngine{}).Release(ctx, conn, sess) }()
+		// Run 1 deletes 2 rows (budget=2), then resume deletes 1 remaining row.
+		two := int64(2)
+		dur := 30 * time.Second
+		var last *Cursor
+		hooks := MySQLHooks{
+			BeforeBatch: func(context.Context, Batch) error { return nil },
+			BeforeStatement: func(_ context.Context, b Batch) (StatementPermit, error) {
+				return StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil
+			},
+			AfterCommit: func(_ context.Context, r Receipt) error {
+				cp := copyCursor(r.Batch.Next)
+				last = &cp
+				return nil
+			},
+		}
+		req := MySQLRequest{
+			Lag:        LagAdmission{Mode: LagConfirmedEmpty, PolicyEnabled: true, InventoryVerified: true, AllowEmpty: true, EvidenceRef: "e1"},
+			Binding:    Binding{TaskID: "t1", RunID: "r1", UnitID: "u1", ApprovedDigest: p.Digest, Epoch: 1},
+			Plan:       p,
+			Writer:     sess,
+			Window:     Window{Unlimited: true},
+			Remaining:  Limits{BatchSize: 2, RowsPerSec: 100, Rows: &two, Duration: &dur, Statement: 3 * time.Second, Receipt: 2 * time.Second},
+			NextNumber: 1,
+		}
+		runner, err := (MySQLEngine{}).NewRun(ctx, conn, req, hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.Run(ctx)
+		if err != nil || res.Reason != oak.ControlledBudgetReached || res.ConfirmedRows != 2 || last == nil || !last.TimeUTC.Equal(time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("run1 res=%+v last=%+v err=%v", res, last, err)
+		}
+		rem := int64(10)
+		req.Remaining.Rows = &rem
+		req.Resume, req.NextNumber, req.Confirmed = last, last.Number+1, last.Confirmed
+		req.Binding.Epoch = 2
+		runner2, err := (MySQLEngine{}).NewRun(ctx, conn, req, hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2, err := runner2.Run(ctx)
+		if err != nil || res2.Reason != oak.ControlledExhausted || res2.ConfirmedRows != 3 {
+			t.Fatalf("run2 res=%+v err=%v", res2, err)
+		}
+		var remain int
+		if err := s.admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM date_single WHERE id IN (1,2,3)").Scan(&remain); err != nil || remain != 0 {
+			t.Fatalf("expired remain=%d err=%v", remain, err)
+		}
+		if err := s.admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM date_single WHERE id IN (4,5)").Scan(&remain); err != nil || remain != 2 {
+			t.Fatalf("retained boundary/null=%d err=%v", remain, err)
+		}
+	})
+
+	// 2. MySQLTime composite PK containing DATE (UTC rule).
+	t.Run("time_composite_pk_utc", func(t *testing.T) {
+		localExec(t, s.admin, "CREATE TABLE date_cpk(biz_date DATE NOT NULL, seq INT NOT NULL, PRIMARY KEY(biz_date, seq)) ENGINE=InnoDB")
+		localExec(t, s.admin, "INSERT INTO date_cpk VALUES ('2026-12-09',1),('2026-12-10',1),('2026-12-10',2),('2026-12-11',1)")
+		for i := 0; i < 40; i++ {
+			localExec(t, s.admin, "INSERT INTO date_cpk VALUES ('2026-12-20',?)", i+1)
+		}
+		localExec(t, s.admin, "ANALYZE TABLE date_cpk")
+		conn := connectRule(t, "")
+		target := s.target
+		target.Table, target.TimeRule = "date_cpk", ""
+		spec := Spec{
+			Strategy:   MySQLTime,
+			Target:     target,
+			TimeColumn: "biz_date",
+			CutoffUTC:  time.Date(2026, 12, 11, 0, 30, 0, 0, time.UTC),
+		}
+		p, err := (MySQLEngine{}).Plan(ctx, conn, spec, CountRequest{Cap: 100, Timeout: 3 * time.Second})
+		if err != nil || p.Count.State != "exact" || p.Count.Rows != 3 {
+			t.Fatalf("cpk plan=%+v err=%v", p.Count, err)
+		}
+		sess, err := (MySQLEngine{}).Acquire(ctx, conn, p.Spec.Target, "lock_date_cpk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = (MySQLEngine{}).Release(ctx, conn, sess) }()
+		ten := int64(10)
+		dur := 30 * time.Second
+		hooks := MySQLHooks{
+			BeforeBatch: func(context.Context, Batch) error { return nil },
+			BeforeStatement: func(_ context.Context, b Batch) (StatementPermit, error) {
+				return StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil
+			},
+			AfterCommit: func(context.Context, Receipt) error { return nil },
+		}
+		runner, err := (MySQLEngine{}).NewRun(ctx, conn, MySQLRequest{
+			Lag:        LagAdmission{Mode: LagConfirmedEmpty, PolicyEnabled: true, InventoryVerified: true, AllowEmpty: true, EvidenceRef: "e2"},
+			Binding:    Binding{TaskID: "t2", RunID: "r2", UnitID: "u2", ApprovedDigest: p.Digest, Epoch: 1},
+			Plan:       p,
+			Writer:     sess,
+			Window:     Window{Unlimited: true},
+			Remaining:  Limits{BatchSize: 2, RowsPerSec: 100, Rows: &ten, Duration: &dur, Statement: 3 * time.Second, Receipt: 2 * time.Second},
+			NextNumber: 1,
+		}, hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.Run(ctx)
+		if err != nil || res.Reason != oak.ControlledExhausted || res.ConfirmedRows != 3 {
+			t.Fatalf("cpk res=%+v err=%v", res, err)
+		}
+		var remain int
+		if err := s.admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM date_cpk WHERE biz_date = '2026-12-11'").Scan(&remain); err != nil || remain != 1 {
+			t.Fatalf("boundary retained=%d err=%v", remain, err)
+		}
+	})
+
+	// 3. MySQLPrimary scanning DATE column without secondary index.
+	t.Run("primary_date_beijing", func(t *testing.T) {
+		localExec(t, s.admin, "CREATE TABLE date_primary(id BIGINT PRIMARY KEY, biz_date DATE NULL) ENGINE=InnoDB")
+		localExec(t, s.admin, "INSERT INTO date_primary VALUES (1,'2026-12-10'),(2,'2026-12-11'),(3,'2026-12-12'),(4,NULL)")
+		conn := connectRule(t, BeijingCalendar)
+		target := s.target
+		target.Table, target.TimeRule = "date_primary", BeijingCalendar
+		spec := Spec{
+			Strategy:   MySQLPrimary,
+			Target:     target,
+			TimeColumn: "biz_date",
+			CutoffUTC:  time.Date(2026, 12, 11, 16, 30, 0, 0, time.UTC),
+		}
+		p, err := (PrimaryEngine{}).Plan(ctx, conn, spec, CountRequest{Cap: 100, Timeout: 3 * time.Second})
+		if err != nil || p.Count.State != "exact" || p.Count.Rows != 2 {
+			t.Fatalf("primary plan=%+v err=%v", p.Count, err)
+		}
+		sess, err := (PrimaryEngine{}).Acquire(ctx, conn, p.Spec.Target, "lock_date_primary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = (PrimaryEngine{}).Release(ctx, conn, sess) }()
+		ten := int64(10)
+		dur := 30 * time.Second
+		runner, err := (PrimaryEngine{}).NewRun(ctx, conn, PrimaryRequest{
+			MySQLRequest: MySQLRequest{
+				Lag:        LagAdmission{Mode: LagConfirmedEmpty, PolicyEnabled: true, InventoryVerified: true, AllowEmpty: true, EvidenceRef: "e3"},
+				Binding:    Binding{TaskID: "t3", RunID: "r3", UnitID: "u3", ApprovedDigest: p.Digest, Epoch: 1},
+				Plan:       p,
+				Writer:     sess,
+				Window:     Window{Unlimited: true},
+				Remaining:  Limits{BatchSize: 2, RowsPerSec: 100, Rows: &ten, Duration: &dur, Statement: 3 * time.Second, Receipt: 2 * time.Second},
+				NextNumber: 1,
+			},
+			Scan: PrimaryLimits{Span: 100, Rows: 100, Duration: 30 * time.Second},
+		}, PrimaryHooks{
+			MySQLHooks: MySQLHooks{
+				BeforeBatch: func(context.Context, Batch) error { return nil },
+				BeforeStatement: func(_ context.Context, b Batch) (StatementPermit, error) {
+					return StatementPermit{Batch: b.ControlledBatch, Registered: true, Authorized: true}, nil
+				},
+				AfterCommit: func(context.Context, Receipt) error { return nil },
+			},
+			Save: func(context.Context, PrimaryEvent) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.Run(ctx)
+		if err != nil || res.Reason != oak.ControlledExhausted || res.ConfirmedRows != 2 {
+			t.Fatalf("primary res=%+v err=%v", res, err)
+		}
+		var remain int
+		if err := s.admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM date_primary").Scan(&remain); err != nil || remain != 2 {
+			t.Fatalf("primary remain=%d err=%v", remain, err)
+		}
+	})
+}

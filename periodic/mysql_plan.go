@@ -321,10 +321,14 @@ func planColumns(ctx context.Context, q mysqlQuery, s Spec) (map[string]planColu
 				if base != "bigint" {
 					return nil, ErrStructure
 				}
+			} else if base == "date" {
+				if precision.Valid && precision.Int64 != 0 {
+					return nil, ErrStructure
+				}
+				c.Precision = 0
 			} else if (base != "datetime" && base != "timestamp") || !precision.Valid || precision.Int64 < 0 || precision.Int64 > 6 {
 				return nil, ErrStructure
-			}
-			if !s.Target.unixClock() {
+			} else {
 				c.Precision = int(precision.Int64)
 			}
 		}
@@ -502,6 +506,23 @@ func planHash(parts ...any) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+func (p Plan) validMySQLClockRule() bool {
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return false
+	}
+	if p.dateClock() {
+		if p.Spec.Target.TimeRule != "" && p.Spec.Target.TimeRule != BeijingCalendar {
+			return false
+		}
+		for _, f := range p.Spec.Filters {
+			if strings.EqualFold(f.Field, p.Spec.TimeColumn) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // inspectPlan runs against the same borrowed connection or locked transaction
 // as the caller. Never trust caller-supplied index or column metadata.
 func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
@@ -534,7 +555,7 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 		s.Filters[i].Values = append([]string(nil), s.Filters[i].Values...)
 	}
 	p := Plan{Spec: s, Version: s.mysqlVersion(), Time: cols[strings.ToLower(s.TimeColumn)].Column, PK: pk, Index: index, Prefix: prefix}
-	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+	if !p.validMySQLClockRule() {
 		return Plan{}, ErrStructure
 	}
 	var keyShape any = p.PK

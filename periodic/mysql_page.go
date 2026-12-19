@@ -108,6 +108,12 @@ func validateCursor(p Plan, c Cursor) error {
 		if _, err := p.unixCursor(c); err != nil {
 			return err
 		}
+	} else if p.dateClock() {
+		if c.TimeRule != "" || c.UnixTime != "" || !validBound(c.TimeUTC) ||
+			c.TimeUTC.Hour() != 0 || c.TimeUTC.Minute() != 0 || c.TimeUTC.Second() != 0 || c.TimeUTC.Nanosecond() != 0 ||
+			!c.TimeUTC.Before(p.dateBoundary()) {
+			return ErrCursor
+		}
 	} else {
 		unit := [...]int{1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3}
 		if c.TimeRule != "" || c.UnixTime != "" || !validBound(c.TimeUTC) || c.TimeUTC.Nanosecond()%unit[p.Time.Precision] != 0 || !c.TimeUTC.Before(p.Spec.CutoffUTC) {
@@ -116,7 +122,7 @@ func validateCursor(p Plan, c Cursor) error {
 	}
 	for i, col := range p.PK {
 		if col.Name == p.Time.Name {
-			if len(p.PK) == 1 || p.Spec.Target.unixClock() || string(c.Key[i]) != p.wall(c.TimeUTC) {
+			if len(p.PK) == 1 || p.Spec.Target.unixClock() || string(c.Key[i]) != p.clockLiteral(c.TimeUTC) {
 				return ErrCursor
 			}
 		} else if _, err := mysqlPageKey(col, c.Key[i]); err != nil {
@@ -414,7 +420,7 @@ func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
 			if err != nil {
 				return ErrStructure
 			}
-			rowKey[clock] = []byte(p.wall(t))
+			rowKey[clock] = []byte(p.clockLiteral(t))
 		}
 		hash, err := planHash(rowKey)
 		if err != nil || !expected[hash] {
