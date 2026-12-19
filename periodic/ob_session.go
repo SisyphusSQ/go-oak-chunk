@@ -88,7 +88,7 @@ func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string
 	if autocommit != 1 {
 		return Session{}, obIdentityError(ctx, "ob_autocommit_mismatch", nil)
 	}
-	if !t.acceptsZone(zone) || query < 1 || query > 3000000 || trx < 1 || trx > 3000000 || idle < 1 || idle > 3000000 || lock < 1 || lock > 1000000 {
+	if !(t.acceptsZone(zone) || t.unixClock() && zone == "+08:00") || query < 1 || query > 3000000 || trx < 1 || trx > 3000000 || idle < 1 || idle > 3000000 || lock < 1 || lock > 1000000 {
 		return Session{}, obIdentityError(ctx, "ob_limits_mismatch", nil)
 	}
 	user, host, ok := strings.Cut(account, "@")
