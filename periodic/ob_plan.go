@@ -49,6 +49,12 @@ func obSpec(s Spec) error {
 	return validateSpecFor(s, s.Strategy)
 }
 
+// On an OB 4.3.5 plan miss, dynamic sampling of these metadata views can
+// clear ODP's explicit transaction marker. Keep sampling off for this one
+// statement. A hint is never proof of binding: the transaction, proxy and
+// backend are still checked after the probe and before every DELETE.
+const obPlanSafetyQuery = "SELECT /*+ DYNAMIC_SAMPLING(0) */ " + planSafetyChecks
+
 func obCheckSafety(ctx context.Context, q mysqlQuery, t Target) error {
 	var account string
 	if err := q.QueryRowContext(ctx, "SELECT CURRENT_USER()").Scan(&account); err != nil {
@@ -63,7 +69,7 @@ func obCheckSafety(ctx context.Context, q mysqlQuery, t Target) error {
 	}
 	grantee := "'" + user + "'@'" + host + "'"
 	var visible, triggers, unsafe, access int
-	if err := q.QueryRowContext(ctx, planSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe); err != nil {
+	if err := q.QueryRowContext(ctx, obPlanSafetyQuery, grantee, grantee, grantee, t.Schema, t.Table, t.Schema, t.Table, t.Table, t.Schema).Scan(&visible, &access, &triggers, &unsafe); err != nil {
 		return obReadFailure(ctx, "ob_init_safety", ErrStructure, err)
 	}
 	if visible != 1 || access != 1 || triggers != 0 || unsafe != 0 {

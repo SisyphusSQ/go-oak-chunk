@@ -385,7 +385,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			return row(int64(42))
 		case q == "SELECT CURRENT_USER()":
 			return row("test@%")
-		case q == planSafetyQuery:
+		case q == obPlanSafetyQuery:
 			if inTx && f.fault == "safety_drops_marker" {
 				markerDropped = true
 			}
