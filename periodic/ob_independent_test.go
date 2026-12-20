@@ -606,3 +606,30 @@ func TestOBIndependentStopAfterCommit(t *testing.T) {
 		t.Fatalf("err=%v frozen=%t confirmed=%d receipts=%d", err, out.Frozen, out.ConfirmedRows, len(f.receipts))
 	}
 }
+
+// Exercise the queue invariant without a clock or scheduler dependency.
+func TestOBIndependentRateCancellationRequeuesNonemptyPage(t *testing.T) {
+	ctx := context.Background()
+	f := independentFixture(t, 2)
+	runner, err := f.engine.NewRun(ctx, f.conns, f.req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &obPipeline{
+		obRun: runner.(*obRun), out: &OBResult{}, readCtx: ctx,
+		events: make(chan *obTurn, 1), running: 1, reserved: 1,
+	}
+	// Hold the entire bucket so a real page must enter the canceled wait.
+	p.rate.init(1, 1)
+	p.rate.take(1)
+	p.rateCtx, p.stopRate = context.WithCancel(ctx)
+	p.stopRate()
+	turn := &obTurn{obJob: obJob{conn: f.conns[0], part: "p0", limit: 1, phase: "select", effect: NoWrite}}
+	p.start(ctx, turn, nil)
+	if err := p.drain(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.parts, []string{"p0"}) || p.reserved != 0 || len(p.free) != 1 || len(f.calls) != 0 || f.writes.Load() != 0 {
+		t.Fatalf("parts=%v reserved=%d free=%v registrations=%v writes=%d", p.parts, p.reserved, p.free, f.calls, f.writes.Load())
+	}
+}
