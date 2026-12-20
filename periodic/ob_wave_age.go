@@ -47,15 +47,16 @@ func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJ
 		}
 		return r.obSettle(ctx, jobs, out)
 	}
+	return r.ackAgedWave(ctx, active, age, out)
+}
+
+func (r *obRun) ackAgedWave(ctx context.Context, active []*obJob, age time.Duration, out *OBResult) error {
 	out.Phase, out.Effect, out.Ack = "guard", NoWrite, Durable
+	out.Last, out.LastReceipt = nil, nil
 	for i, j := range active {
 		if err := r.ackAgedBatch(ctx, j.batch, age); err != nil {
-			out.Frozen, out.Ack, out.Last = true, Unconfirmed, &j.batch
-			out.Dispositions = make(map[int]OBDisposition, len(active)-i)
-			for _, pending := range active[i:] {
-				out.Pending = append(out.Pending, copyBatch(pending.batch))
-				out.Dispositions[pending.batch.Number] = OBDisposition{Effect: NoWrite, Ack: Unconfirmed, Phase: "guard"}
-			}
+			out.Ack, out.Last = Unconfirmed, &j.batch
+			out.freezeAged(active[i:])
 			return err
 		}
 	}
@@ -73,6 +74,18 @@ func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJ
 	clear(r.verifiedBackends)
 	clear(r.explainCheckedAt)
 	return nil
+}
+
+// A lost receipt also fences any later registered no-write transactions.
+func (out *OBResult) freezeAged(active []*obJob) {
+	out.Frozen = true
+	if out.Dispositions == nil {
+		out.Dispositions = make(map[int]OBDisposition, len(active))
+	}
+	for _, pending := range active {
+		out.Pending = append(out.Pending, copyBatch(pending.batch))
+		out.Dispositions[pending.batch.Number] = OBDisposition{Effect: NoWrite, Ack: Unconfirmed, Phase: "guard"}
+	}
 }
 
 func (r *obRun) ackAgedBatch(ctx context.Context, b Batch, age time.Duration) (err error) {
