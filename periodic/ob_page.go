@@ -57,10 +57,14 @@ func obExplain(ctx context.Context, q mysqlQuery, p OBPlan, body string, args []
 		return ErrStructure
 	}
 	text := obQuoted.ReplaceAllString(b.String(), "''")
-	if strings.Contains(text, "is_global_index=true") {
+	if p.GlobalIndex {
+		if !strings.Contains(text, "is_global_index=true") || strings.Contains(text, "is_global_index=false") {
+			return ErrStructure
+		}
+	} else if strings.Contains(text, "is_global_index=true") {
 		return ErrStructure
 	}
-	partitioned := p.Spec.Strategy == OBPartition
+	partitioned := p.Spec.Strategy == OBPartition && !p.GlobalIndex
 	header, scan, aggregate, limited := false, false, false, false
 	n := 0
 	for _, line := range strings.Split(text, "\n") {
@@ -83,7 +87,7 @@ func obExplain(ctx context.Context, q mysqlQuery, p OBPlan, body string, args []
 			return ErrStructure
 		}
 		n++
-		kind := strings.TrimLeft(f[2], " \t│├└─")
+		kind := strings.TrimLeft(f[2], " \t│├└─+-")
 		switch kind {
 		case "EXCHANGE IN REMOTE", "EXCHANGE OUT REMOTE":
 			if !partitioned {
@@ -111,7 +115,7 @@ func obExplain(ctx context.Context, q mysqlQuery, p OBPlan, body string, args []
 				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" || !single.MatchString(text) || strings.Count(text, "partitions(") != 1 {
 					return ErrStructure
 				}
-			} else if p.Spec.Strategy == OBTime {
+			} else if p.Spec.Strategy == OBTime || p.GlobalIndex {
 				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" {
 					return ErrStructure
 				}
@@ -187,7 +191,7 @@ func obKeys(p OBPlan, c Cursor) ([]any, error) {
 func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, error) {
 	if limit < 1 || len(p.PK) == 0 ||
 		p.Spec.Strategy == OBPartition && p.Tablets[part] <= 0 ||
-		(p.Spec.Strategy == OBPrimary || p.Spec.Strategy == OBTime) && part != "" ||
+		(p.Spec.Strategy == OBPrimary || p.Spec.Strategy == OBTime || p.GlobalIndex) && part != "" ||
 		p.Spec.Strategy == OBTime && p.Tablets[""] <= 0 {
 		return "", nil, ErrCursor
 	}
@@ -209,7 +213,7 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 	}
 	tuple := []any{}
 	orderCols := []string{clock}
-	if after != nil && (part != "" || p.Spec.Strategy == OBTime) {
+	if after != nil && (part != "" || p.Spec.Strategy == OBTime || p.GlobalIndex) {
 		tuple = append(tuple, p.mysqlAfter(*after))
 	}
 	for i, col := range p.PK {
@@ -230,7 +234,7 @@ func obSelect(p OBPlan, part string, after *Cursor, limit int) (string, []any, e
 	order := strings.Join(names, ",")
 	if p.Spec.Strategy == OBTime {
 		order = strings.Join(orderCols, ",")
-	} else if part == "" {
+	} else if part == "" && !p.GlobalIndex {
 		order = quoted(p.PK[0].Name)
 	}
 	body := strings.Join(names, ",") + " FROM " + obSource(p, part) + " FORCE INDEX (" + quoted(p.Index) + ") WHERE " + pred

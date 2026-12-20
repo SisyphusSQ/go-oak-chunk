@@ -107,6 +107,9 @@ func obValidate(req OBRequest) error {
 		p.Spec.Target.TableID == "" || p.Spec.Target.AccountDigest == "" || p.Count.Rows < 0 || p.Count.At.IsZero() || (p.Count.State != "exact" && p.Count.State != "at_least") {
 		return ErrPlan
 	}
+	if p.GlobalIndex && (p.Spec.Strategy != OBPartition || p.Spec.ForceIndex == "" || len(p.Partitions) != 1 || p.Partitions[0] != "" || p.Index != p.Spec.ForceIndex) {
+		return ErrPlan
+	}
 	if w.Unlimited {
 		if !w.Start.IsZero() || !w.End.IsZero() {
 			return ErrWindow
@@ -125,7 +128,7 @@ func obValidate(req OBRequest) error {
 }
 
 func obMatch(a, b OBPlan) bool {
-	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && a.Subpartitioned == b.Subpartitioned && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
+	return matchesPlan(a.Plan, b.Plan) && a.IndexID == b.IndexID && a.Subpartitioned == b.Subpartitioned && a.GlobalIndex == b.GlobalIndex && maps.Equal(a.Tablets, b.Tablets) && slices.Equal(a.Partitions, b.Partitions)
 }
 
 func obCatalogRecheck(ctx context.Context, q mysqlQuery, w *Session, p OBPlan) (OBPlan, string, error) {
