@@ -162,7 +162,10 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	t.throttle, t.err = p.rate.reserve(p.rateCtx, len(t.page))
 	if t.err != nil {
 		if p.rateCtx.Err() != nil && ctx.Err() == nil {
-			t.page = nil
+			// A drain can restart after a verified lock wait or an expired
+			// permit. Keep the nonempty page so receive doesn't retire this
+			// partition as exhausted. Drain requeues it for a fresh read
+			// from the last acknowledged cursor.
 			t.err = nil
 		} else {
 			t.err = readStopError(t.err, p.control.checkTime(ctx))
