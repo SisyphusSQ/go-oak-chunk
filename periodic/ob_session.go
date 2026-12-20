@@ -40,6 +40,12 @@ func obIdentityError(ctx context.Context, stage string, err error) error {
 	return obReadFailure(ctx, stage, ErrIdentity, err)
 }
 
+func obConnectionLost(err error) bool {
+	return errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, driver.ErrInvalidConn) || errors.Is(err, driver.ErrPktSync) ||
+		errors.Is(err, driver.ErrPktSyncMul) || errors.Is(err, driver.ErrMalformPkt) || errors.Is(err, driver.ErrBusyBuffer) ||
+		errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 	e := &obIdentityFailure{stage: stage, cause: sessionError(ctx, kind)}
 	// A driver can report a deadline or cancellation before ctx.Err()
@@ -49,7 +55,7 @@ func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 			e.cause = errors.Join(e.cause, cause)
 		}
 	}
-	if errors.Is(err, sqldriver.ErrBadConn) || errors.Is(err, driver.ErrInvalidConn) || errors.Is(err, driver.ErrPktSync) || errors.Is(err, driver.ErrPktSyncMul) || errors.Is(err, driver.ErrMalformPkt) || errors.Is(err, driver.ErrBusyBuffer) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if obConnectionLost(err) {
 		e.cause = errors.Join(e.cause, sql.ErrConnDone)
 	}
 	var server *driver.MySQLError
@@ -65,6 +71,12 @@ func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
 	return obInspectSessionLimits(ctx, q, t, worker, nil)
 }
+
+// GuardedTransactionLimit advertises the session ceiling supported by the
+// pre-commit fence. Older adapters can continue using shorter limits.
+func (OBEngine) GuardedTransactionLimit() time.Duration { return obGuardedTransactionLimit }
+
+const obGuardedTransactionLimit = 8 * time.Second
 
 func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker string, txLimit *time.Duration) (Session, error) {
 	if strings.TrimSpace(t.Resource) == "" || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
@@ -92,7 +104,7 @@ func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker 
 	if autocommit != 1 {
 		return Session{}, obIdentityError(ctx, "ob_autocommit_mismatch", nil)
 	}
-	if !(t.acceptsZone(zone) || t.unixClock() && zone == "+08:00") || query < 1 || query > 3000000 || trx < 1 || trx > 3000000 || idle < 1 || idle > 3000000 || lock < 1 || lock > 1000000 {
+	if !(t.acceptsZone(zone) || t.unixClock() && zone == "+08:00") || query < 1 || query > 3000000 || trx < 1 || trx > obGuardedTransactionLimit.Microseconds() || idle < 1 || idle > obGuardedTransactionLimit.Microseconds() || lock < 1 || lock > 1000000 {
 		return Session{}, obIdentityError(ctx, "ob_limits_mismatch", nil)
 	}
 	user, host, ok := strings.Cut(account, "@")
