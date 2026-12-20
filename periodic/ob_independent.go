@@ -202,7 +202,7 @@ func (p *obPipeline) publish(t *obTurn) {
 	}
 	if t.err != nil {
 		p.halt.Store(true)
-		if !t.lockWait || t.effect != RolledBack {
+		if (!t.lockWait && t.err != ErrOBCommitBudget) || t.effect != RolledBack {
 			p.blocked.Store(true)
 		}
 	}
@@ -214,12 +214,7 @@ func (p *obPipeline) receive() {
 	p.running--
 	if t.writing {
 		t.finished = t.wroteAt
-		if t.deleteDiag.Kind != "" || t.deleteDiag.Elapsed > 0 {
-			p.observePhase("delete", t.deleteDiag.Elapsed)
-		}
-		if t.commitElapsed > 0 {
-			p.observePhase("commit", t.commitElapsed)
-		}
+		p.observeWrite(&t.obJob)
 		return
 	}
 	p.observePhase("candidate", t.candidate)

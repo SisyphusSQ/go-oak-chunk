@@ -37,6 +37,7 @@ type obRun struct {
 	lockWait         obLockWaitBudget
 	txLimit          time.Duration
 	refreshedWave    bool
+	releaseBudget    func(context.Context, Batch, bool) error
 }
 
 func (r *obRun) currentTime() time.Time {
@@ -328,6 +329,7 @@ type obJob struct {
 	beginRequested time.Time
 	txStarted      time.Time
 	txLimit        time.Duration
+	routeElapsed   time.Duration
 	commitElapsed  time.Duration
 	deleteDiag     OBDeleteDiagnostic
 	commitDiag     OBCommitDiagnostic
@@ -453,6 +455,7 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		out.Phase, out.Effect, out.Ack = "select", NoWrite, NotDue
 		out.Last, out.LastReceipt = nil, nil
 		jobs, readErr := r.obWave(readCtx, queue, &out)
+		r.observePhase("candidate", time.Since(started))
 		if readErr != nil {
 			return out, readStopError(readErr, r.control.checkTime(ctx))
 		}
@@ -558,6 +561,7 @@ func (r *obRun) obDispatch(ctx context.Context, jobs []obJob, out *OBResult) err
 		}()
 	}
 	wg.Wait()
+	r.observeWrites(jobs)
 	return r.obSettle(ctx, jobs, out)
 }
 
@@ -650,6 +654,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		}
 	}
 	j.phase = "begin"
+	j.beginRequested = time.Now()
 	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
 	stopOp := cancel
 	cancel = func() {
@@ -693,7 +698,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		}
 		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	} else {
-		got, err := obInspectSession(op, tx, r.req.Plan.Spec.Target, j.writer.Worker)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -757,8 +762,10 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 			return op, cancel, sessionError(op, ErrIdentity)
 		}
 		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
+		r.rememberLimit(j.txLimit)
 		r.markBackendSafetyVerified(route.Backend)
 	}
+	j.txLimit = r.transactionLimit()
 	// Only the serial admission loop accesses waveIDs. Never authorize two
 	// slots claiming the same pinned backend, even if their proxy IDs differ.
 	if j.waveIDs != nil {
@@ -777,6 +784,8 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	if err = r.control.checkTime(op); err != nil {
 		return op, cancel, err
 	}
+	r.observePhase("prepare", time.Since(j.beginRequested))
+	defer r.phaseTimer("permit")()
 	j.guardEntered = true
 	// Until callback entry there cannot be a reservation for this job.
 	j.phase = "guard"
@@ -925,8 +934,10 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 				return op, cancel, sessionError(op, ErrIdentity)
 			}
 		}
+		r.rememberLimit(j.txLimit)
 		r.markBackendSafetyVerified(route.Backend)
 	}
+	j.txLimit = r.transactionLimit()
 	j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	j.batch.Writer = j.writer
 	return op, cancel, r.control.checkTime(op)
@@ -1007,6 +1018,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	ops := make([]context.Context, len(active))
 	cancels := make([]context.CancelFunc, len(active))
 	runPerWriterCatalog := r.req.CatalogRecheckInterval <= 0
+	prepareStarted := time.Now()
 	var prepWG sync.WaitGroup
 	for idx, j := range active {
 		prepWG.Add(1)
@@ -1016,6 +1028,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 		}(idx, j)
 	}
 	prepWG.Wait()
+	r.observePhase("prepare", time.Since(prepareStarted))
 
 	// Step 3: Validate prepare outcomes and backend uniqueness serially before any registration.
 	waveIDs := make(map[uint64]bool, len(active))
@@ -1097,7 +1110,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 				if recover() != nil {
 					job.err = job.panicFailure()
 				}
-				if job.err != nil {
+				if job.err != nil && job.err != ErrOBCommitBudget {
 					blocked.Store(true)
 				}
 			}()
@@ -1110,6 +1123,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 		}(ops[idx], cancels[idx], j)
 	}
 	writeWG.Wait()
+	r.observeWrites(jobs)
 	return r.obSettle(ctx, jobs, out)
 }
 
@@ -1246,35 +1260,39 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 			err = ErrPartialBatch
 		}
 	}
+	lostConnection := err != nil && obConnectionLost(err)
 	if err != nil && err != ErrPartialBatch {
 		err = sessionError(ctx, ErrWrite)
 	}
 	// Even a failed DELETE or RowsAffected call may have changed the
 	// backend. A rollback acknowledgement is evidence only for the
 	// registered transaction. Keep the original operation deadline.
-	if route.Proxy != 0 {
-		j.structureStage = "ob_tx_commit_route"
-		after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
-		if probeErr == nil && after != route {
-			probeErr = ErrIdentity
-		}
-		if probeErr == nil {
-			_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
-		}
-		if probeErr != nil {
-			// Keep Unknown for obSettle, including when another partition
-			// failed first. Never let a successful rollback of an unverified
-			// transaction release this batch's reservation.
-			err = errors.Join(err, probeErr, ErrCommitUnknown)
-			if rb := j.rollback(); rb != nil {
-				err = errors.Join(err, rb)
-			}
-			return err
-		}
+	proofStart := time.Now()
+	j.structureStage = "ob_tx_commit_route"
+	after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
+	if probeErr == nil && after != route {
+		probeErr = ErrIdentity
+	}
+	if probeErr == nil && route.Proxy != 0 {
+		_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
+	}
+	j.routeElapsed = time.Since(proofStart)
+	if probeErr == nil {
 		j.structureStage = ""
 	}
+	if lostConnection || probeErr != nil {
+		// A rollback on an unverified connection cannot release a reservation.
+		if lostConnection {
+			err = errors.Join(err, sql.ErrConnDone)
+		}
+		return errors.Join(err, probeErr, ErrCommitUnknown, j.rollback())
+	}
+
 	if err == nil {
 		err = r.control.checkTime(ctx)
+		if err == nil && !j.canCommit(ctx, time.Now()) {
+			err = ErrOBCommitBudget
+		}
 	}
 	if err != nil {
 		if rb := j.rollback(); rb != nil {
@@ -1395,13 +1413,21 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 	}
 	peerStopped := false
 	release, terminal := r.lockWaitCandidate(jobs)
+	budget := r.budgetCandidate(jobs)
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
 			continue
 		}
 		ack := NotDue
-		if failure == nil && (terminal && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
+		if failure == nil && budget != nil && j.effect == RolledBack {
+			if releaseErr := r.ackBudgetRollback(ctx, j); releaseErr != nil {
+				j.err = errors.Join(j.err, releaseErr)
+				ack = Unconfirmed
+			} else {
+				continue
+			}
+		} else if failure == nil && (terminal && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
 			// Acknowledge in issue order. Later peers may only advance their
 			// watermarks when all preceding receipts, including this one, exist.
 			releaseErr := r.releaseLockWait(ctx, j, terminal)
@@ -1467,6 +1493,21 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 		} else if j.err != nil {
 			failure = errors.Join(failure, j.err)
 		}
+	}
+	if budget != nil && failure == nil {
+		out.Effect, out.Ack = RolledBack, Durable
+		if r.refreshedWave {
+			out.Phase, out.Last, out.LastReceipt = "execute", &budget.batch, nil
+			return ErrOBCommitBudget
+		}
+		// The first rollback is fully settled. A stop during acknowledgement
+		// or before the next admission must not look like a failed DELETE.
+		out.Phase, out.Last, out.LastReceipt = "", nil, nil
+		if err := r.control.checkTime(ctx); err != nil {
+			return err
+		}
+		r.refreshBudget()
+		return nil
 	}
 	if terminal && failure == nil {
 		// The known DELETE failure is not a receipt gap. Only report the

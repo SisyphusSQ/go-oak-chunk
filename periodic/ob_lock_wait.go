@@ -95,6 +95,9 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 		p := r.lockWait.partitions[j.part]
 		switch j.effect {
 		case RolledBack:
+			if j.err == ErrOBCommitBudget {
+				continue
+			} // no lock-wait backoff or batch resizing
 			if p == nil {
 				if r.lockWait.partitions == nil {
 					r.lockWait.partitions = make(map[string]*obLockWaitPartition)
