@@ -45,21 +45,31 @@ type obTurn struct {
 	catalog                      time.Time
 }
 
-func (r *obRun) runIndependent(ctx context.Context, out *OBResult) error {
+func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) error {
 	n := len(r.conns)
 	p := &obPipeline{obRun: r, out: out, parts: slices.Clone(r.req.Plan.Partitions),
 		events: make(chan *obTurn, n), free: make([]int, n)}
-	p.readCtx, p.stopReads = context.WithCancel(ctx)
+	p.readCtx, p.stopReads = context.WithCancel(readCtx)
 	defer p.stopReads()
 	for i := range p.free {
 		p.free[i] = i
 	}
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
-	p.rateCtx, p.stopRate = context.WithCancel(ctx)
+	p.rateCtx, p.stopRate = context.WithCancel(readCtx)
 	defer func() { p.stopRate() }()
 	for {
 		if err := r.control.checkTime(ctx); err != nil {
 			return p.drain(ctx, err)
+		}
+		// A controller read drain closes admission but lets issued writers finish.
+		if readCtx.Err() != nil {
+			if err := p.drain(ctx, nil); err != nil {
+				return err
+			}
+			if err := r.control.checkTime(ctx); err != nil {
+				return err
+			}
+			return readCtx.Err()
 		}
 		if err := p.fill(ctx); err != nil {
 			return p.drain(ctx, err)
@@ -83,7 +93,7 @@ func (r *obRun) runIndependent(ctx context.Context, out *OBResult) error {
 				return p.drain(ctx, err)
 			}
 		}
-		if !p.halt.Load() {
+		if !p.halt.Load() && readCtx.Err() == nil {
 			p.admit(ctx)
 		}
 		if p.halt.Load() {
@@ -91,7 +101,7 @@ func (r *obRun) runIndependent(ctx context.Context, out *OBResult) error {
 				return err
 			}
 			// Only acknowledged lock waits or expired permits may restart.
-			p.rateCtx, p.stopRate = context.WithCancel(ctx)
+			p.rateCtx, p.stopRate = context.WithCancel(readCtx)
 			p.halt.Store(false)
 			p.blocked.Store(false)
 		}
@@ -136,22 +146,30 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	t.candidate = time.Since(started)
 	// A purely local cancellation of a speculative read is not a second
 	// transaction failure. Preserve caller cancellation and real read errors.
-	if t.err == context.Canceled && p.readCtx.Err() == context.Canceled && ctx.Err() == nil && p.halt.Load() {
+	if t.err == context.Canceled && p.readCtx.Err() == context.Canceled && ctx.Err() == nil {
+		t.page = nil
 		t.err = nil
 	}
-	if t.err != nil || len(t.page) == 0 || p.halt.Load() {
+	if t.err != nil {
+		t.err = readStopError(t.err, p.control.checkTime(ctx))
+		return
+	}
+	if len(t.page) == 0 || p.halt.Load() {
 		return
 	}
 	// Reserve rate before opening a target transaction. A slow reader
 	// must not hold a permit or an idle transaction on another connection.
 	t.throttle, t.err = p.rate.reserve(p.rateCtx, len(t.page))
 	if t.err != nil {
-		if p.halt.Load() && ctx.Err() == nil {
+		if p.rateCtx.Err() != nil && ctx.Err() == nil {
+			t.page = nil
 			t.err = nil
+		} else {
+			t.err = readStopError(t.err, p.control.checkTime(ctx))
 		}
 		return
 	}
-	if p.halt.Load() {
+	if p.halt.Load() || p.readCtx.Err() != nil {
 		return
 	}
 	t.phase = "prepare"

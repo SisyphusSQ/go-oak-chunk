@@ -159,42 +159,57 @@ func inspectPartitionCatalog(ctx context.Context, q mysqlQuery, t Target, catalo
 	return partitions, tableIDs, shape, digest, nil
 }
 
-// inspectPartitionIdentity pins the authenticated principal and every partition's
-// physical InnoDB TABLE_ID. Any DROP/ADD/REORGANIZE/TRUNCATE PARTITION invalidates
-// the bound Target.TableID digest immediately.
-func inspectPartitionIdentity(ctx context.Context, q mysqlQuery, target Target) (Session, []string, map[string]int64, string, error) {
+type partitionPrincipal struct {
+	Session
+	version, zone, catalog string
+	legacy                 bool
+}
+
+func inspectPartitionPrincipal(ctx context.Context, q mysqlQuery, target Target) (partitionPrincipal, error) {
 	if ctx == nil || q == nil || strings.TrimSpace(target.Resource) == "" || strings.TrimSpace(target.ServerUUID) == "" ||
 		!sessionIdentifier.MatchString(target.Schema) || !sessionIdentifier.MatchString(target.Table) {
-		return Session{}, nil, nil, "", ErrIdentity
+		return partitionPrincipal{}, ErrIdentity
 	}
 	var uuid, account, schema, zone, version string
 	var id uint64
 	var autocommit int
 	if err := q.QueryRowContext(ctx, sessionIdentitySQL).Scan(&uuid, &account, &schema, &id, &zone, &version, &autocommit); err != nil {
-		return Session{}, nil, nil, "", sessionError(ctx, ErrIdentity)
+		return partitionPrincipal{}, sessionError(ctx, ErrIdentity)
 	}
 	at := strings.LastIndexByte(account, '@')
 	if uuid != target.ServerUUID || at <= 0 || at == len(account)-1 || schema != target.Schema || id == 0 ||
 		!(target.acceptsZone(zone) || target.unixClock() && zone == "+08:00") || autocommit != 1 {
-		return Session{}, nil, nil, "", ErrIdentity
+		return partitionPrincipal{}, ErrIdentity
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(account)))
 	if target.AccountDigest != "" && target.AccountDigest != digest {
-		return Session{}, nil, nil, "", ErrIdentity
+		return partitionPrincipal{}, ErrIdentity
 	}
 	catalog, legacy, ok := partitionInnoDBCatalog(version)
 	if !ok {
-		return Session{}, nil, nil, "", ErrIdentity
+		return partitionPrincipal{}, ErrIdentity
 	}
-	partitions, tableIDs, partShape, tableIDDigest, err := inspectPartitionCatalog(ctx, q, target, catalog, legacy)
+	target.AccountDigest = digest
+	return partitionPrincipal{Session: Session{Target: target, ConnectionID: id}, version: version, zone: zone, catalog: catalog, legacy: legacy}, nil
+}
+
+// inspectPartitionIdentity pins the authenticated principal and every partition's
+// physical InnoDB TABLE_ID. Any DROP/ADD/REORGANIZE/TRUNCATE PARTITION invalidates
+// the bound Target.TableID digest immediately.
+func inspectPartitionIdentity(ctx context.Context, q mysqlQuery, target Target) (Session, []string, map[string]int64, string, error) {
+	current, err := inspectPartitionPrincipal(ctx, q, target)
+	if err != nil {
+		return Session{}, nil, nil, "", err
+	}
+	partitions, tableIDs, partShape, tableIDDigest, err := inspectPartitionCatalog(ctx, q, target, current.catalog, current.legacy)
 	if err != nil {
 		return Session{}, nil, nil, "", err
 	}
 	if target.TableID != "" && target.TableID != tableIDDigest {
 		return Session{}, nil, nil, "", ErrIdentity
 	}
-	target.AccountDigest, target.TableID = digest, tableIDDigest
-	return Session{Target: target, ConnectionID: id}, partitions, tableIDs, partShape, nil
+	current.Target.TableID = tableIDDigest
+	return current.Session, partitions, tableIDs, partShape, nil
 }
 
 func checkPartitionWriter(ctx context.Context, q mysqlQuery, writer Session) error {
@@ -288,8 +303,12 @@ func (MySQLPartitionEngine) VerifyStopped(ctx context.Context, observer *sql.Con
 		}
 		seen[old.ConnectionID] = true
 	}
-	op, cancel := context.WithTimeout(ctx, sessionTimeout)
-	defer cancel()
+	op := ctx
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		op, cancel = context.WithTimeout(ctx, sessionTimeout)
+		defer cancel()
+	}
 	state := "stopped"
 	for _, old := range prior.Writers {
 		e := observePartitionSession(op, observer, old)
@@ -309,7 +328,7 @@ func observePartitionSession(ctx context.Context, observer *sql.Conn, old Sessio
 	evidence := func(state, basis string) Evidence {
 		return Evidence{Session: old, State: state, Basis: basis, ObservedAt: time.Now().UTC()}
 	}
-	current, _, _, _, err := inspectPartitionIdentity(ctx, observer, old.Target)
+	current, err := inspectPartitionPrincipal(ctx, observer, old.Target)
 	if err != nil || current.ConnectionID == old.ConnectionID {
 		return evidence("inconclusive", "observer_identity")
 	}
@@ -318,20 +337,28 @@ func observePartitionSession(ctx context.Context, observer *sql.Conn, old Sessio
 	if err := observer.QueryRowContext(ctx, sessionStopSQL, old.ConnectionID, old.ConnectionID, old.LockName, old.ConnectionID).Scan(&present, &self, &transactions, &owner, &detached); err != nil || self != 1 || present < 0 || present > 1 || transactions < 0 || owner.Valid && owner.Int64 <= 0 {
 		return evidence("inconclusive", "visibility")
 	}
-	after, _, _, _, err := inspectPartitionIdentity(ctx, observer, old.Target)
+	// Poll only the lightweight session views while a writer might still
+	// be active. A positive stop proof also requires the original physical
+	// partition IDs, bracketed by the same authenticated observer.
+	state, basis := "stopped", "session_transaction_lock_absent"
+	switch {
+	case owner.Valid && uint64(owner.Int64) == old.ConnectionID:
+		state, basis = "active", "writer_lock"
+	case transactions != 0:
+		state, basis = "active", "transaction"
+	case detached != 0:
+		state, basis = "inconclusive", "unattributed_transaction"
+	case present != 0:
+		state, basis = "inconclusive", "connection_id_present"
+	default:
+		_, _, _, digest, catalogErr := inspectPartitionCatalog(ctx, observer, old.Target, current.catalog, current.legacy)
+		if catalogErr != nil || digest != old.Target.TableID {
+			state, basis = "inconclusive", "identity_changed"
+		}
+	}
+	after, err := inspectPartitionPrincipal(ctx, observer, old.Target)
 	if err != nil || after != current || ctx.Err() != nil {
 		return evidence("inconclusive", "identity_changed")
 	}
-	switch {
-	case owner.Valid && uint64(owner.Int64) == old.ConnectionID:
-		return evidence("active", "writer_lock")
-	case transactions != 0:
-		return evidence("active", "transaction")
-	case detached != 0:
-		return evidence("inconclusive", "unattributed_transaction")
-	case present != 0:
-		return evidence("inconclusive", "connection_id_present")
-	default:
-		return evidence("stopped", "session_transaction_lock_absent")
-	}
+	return evidence(state, basis)
 }

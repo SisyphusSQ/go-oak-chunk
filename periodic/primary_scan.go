@@ -218,15 +218,25 @@ func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, l
 	return page, nil
 }
 
-func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int) (PrimaryEvent, []Cursor, error) {
+func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int) (_ PrimaryEvent, _ []Cursor, failure error) {
 	started := time.Now()
 	op, cancel := r.readContext(ctx, c.Elapsed)
 	defer cancel()
-	tx, err := r.conn.BeginTx(op, nil)
+	if err := op.Err(); err != nil {
+		return PrimaryEvent{}, nil, err
+	}
+	txCtx, txCancel := transactionContext(op, min(time.Minute, r.scan.Duration-c.Elapsed))
+	defer txCancel()
+	tx, err := r.conn.BeginTx(txCtx, nil)
 	if err != nil {
 		return PrimaryEvent{}, nil, sessionError(op, ErrCandidate)
 	}
-	defer tx.Rollback()
+	committing := false
+	defer func() {
+		if !committing && tx.Rollback() != nil {
+			failure = errors.Join(failure, ErrRollback)
+		}
+	}()
 	p := r.req.Plan
 	// Hold target metadata across revalidation, sparse seek and segment read.
 	rows, err := tx.QueryContext(op, "SELECT `id` FROM "+pageTable(p)+" LIMIT 0")
@@ -255,6 +265,10 @@ func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int
 			return PrimaryEvent{}, nil, err
 		}
 	}
+	if err = r.checkTime(op); err != nil {
+		return PrimaryEvent{}, nil, err
+	}
+	committing = true
 	if err = tx.Commit(); err != nil {
 		return PrimaryEvent{}, nil, sessionError(op, ErrCandidate)
 	}

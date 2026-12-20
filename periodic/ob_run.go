@@ -324,6 +324,7 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 type obJob struct {
 	waveIDs        map[uint64]bool
 	tx             *sql.Tx
+	writeCtx       context.Context
 	beginRequested time.Time
 	txStarted      time.Time
 	txLimit        time.Duration
@@ -417,23 +418,7 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 	}
 	req := r.req
 	out = OBResult{Result: Result{Effect: NoWrite, Ack: NotDue, CommittedRows: req.Confirmed, ConfirmedRows: req.Confirmed}, Cursors: req.Resume, NextNumber: req.NextNumber}
-	var end time.Time
-	if !req.Window.Unlimited {
-		end = req.Window.End
-	}
-	if req.Remaining.Duration != nil {
-		d := time.Now().Add(*req.Remaining.Duration)
-		if end.IsZero() || d.Before(end) {
-			end = d
-		}
-	}
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if end.IsZero() {
-		ctx, cancel = context.WithCancel(parent)
-	} else {
-		ctx, cancel = context.WithDeadline(parent, end)
-	}
+	ctx, readCtx, cancel := runContexts(parent, req.Window, req.Remaining.Duration)
 	r.control.mu.Lock()
 	r.control.cancel = cancel
 	if r.control.stopped {
@@ -455,7 +440,7 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		return out, nil
 	}
 	if req.IndependentPartitions {
-		err = r.runIndependent(ctx, &out)
+		err = r.runIndependent(ctx, readCtx, &out)
 		return out, err
 	}
 	queue := slices.Clone(req.Plan.Partitions)
@@ -467,17 +452,17 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		base := out.CommittedRows
 		out.Phase, out.Effect, out.Ack = "select", NoWrite, NotDue
 		out.Last, out.LastReceipt = nil, nil
-		jobs, readErr := r.obWave(ctx, queue, &out)
+		jobs, readErr := r.obWave(readCtx, queue, &out)
 		if readErr != nil {
-			return out, readErr
+			return out, readStopError(readErr, r.control.checkTime(ctx))
 		}
 		if len(jobs) == 0 {
 			out.Reason = oak.ControlledBudgetReached
 			return out, nil
 		}
 		queue = queue[len(jobs):]
-		if err = r.control.checkTime(ctx); err != nil {
-			return out, err
+		if err = r.control.checkTime(readCtx); err != nil {
+			return out, readStopError(err, r.control.checkTime(ctx))
 		}
 		if err = r.obDispatch(ctx, jobs, &out); err != nil {
 			return out, err
@@ -496,8 +481,8 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 			}
 		}
 		if len(queue) > 0 {
-			if err = pace(ctx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
-				return out, err
+			if err = pace(readCtx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
+				return out, readStopError(err, r.control.checkTime(ctx))
 			}
 		}
 	}
@@ -639,7 +624,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		return nil, nil, err
 	}
 	catalogCancel()
-	op, cancel = context.WithTimeout(parent, r.req.Remaining.Statement)
+	op, j.writeCtx, cancel = statementContexts(parent, r.req.Remaining.Statement)
 	if err = r.control.checkTime(op); err != nil {
 		return op, cancel, err
 	}
@@ -665,7 +650,13 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		}
 	}
 	j.phase = "begin"
-	tx, err := j.conn.BeginTx(op, opts)
+	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
+	stopOp := cancel
+	cancel = func() {
+		txCancel()
+		stopOp()
+	}
+	tx, err := j.conn.BeginTx(txCtx, opts)
 	if err != nil {
 		return op, cancel, sessionError(op, ErrWrite)
 	}
@@ -783,6 +774,9 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		j.structureStage = "ob_batch_peer_stop"
 		return op, cancel, ErrBeforeStatement
 	}
+	if err = r.control.checkTime(op); err != nil {
+		return op, cancel, err
+	}
 	j.guardEntered = true
 	// Until callback entry there cannot be a reservation for this job.
 	j.phase = "guard"
@@ -819,7 +813,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		}
 		catalogCancel()
 	}
-	op, cancel = context.WithTimeout(parent, r.req.Remaining.Statement)
+	op, j.writeCtx, cancel = statementContexts(parent, r.req.Remaining.Statement)
 	if err = r.control.checkTime(op); err != nil {
 		return op, cancel, err
 	}
@@ -837,7 +831,13 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	}
 	j.phase = "begin"
 	j.beginRequested = time.Now()
-	tx, err := j.conn.BeginTx(op, opts)
+	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
+	stopOp := cancel
+	cancel = func() {
+		txCancel()
+		stopOp()
+	}
+	tx, err := j.conn.BeginTx(txCtx, opts)
 	if err != nil {
 		return op, cancel, sessionError(op, ErrWrite)
 	}
@@ -1134,8 +1134,6 @@ func (r *obRun) registerOBWave(ctx context.Context, active []*obJob, earliestDea
 	}
 	waveBatches := make([]Batch, len(active))
 	for idx, j := range active {
-		j.guardEntered = true
-		j.phase = "guard"
 		waveBatches[idx] = copyBatch(j.batch)
 	}
 	guardCtx, guardCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
@@ -1144,6 +1142,15 @@ func (r *obRun) registerOBWave(ctx context.Context, active []*obJob, earliestDea
 		var deadlineCancel context.CancelFunc
 		guardCtx, deadlineCancel = context.WithDeadline(guardCtx, earliestDeadline)
 		defer deadlineCancel()
+	}
+	if err := r.control.checkTime(guardCtx); err != nil {
+		return err
+	}
+	// BeforeGuard is evidence of non-entry, never a guess about whether
+	// a controller that returned an error persisted a reservation.
+	for _, j := range active {
+		j.guardEntered = true
+		j.phase = "guard"
 	}
 	permits, guardErr := r.hooks.BeforeStatementWave(guardCtx, waveBatches)
 	var waveGuardFailure error
@@ -1209,7 +1216,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	j.phase, j.effect = "execute", Unknown
 	start := time.Now()
-	res, err := tx.ExecContext(ctx, body, args...)
+	res, err := tx.ExecContext(j.writeCtx, body, args...)
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
 	if err != nil {
 		var server *mysql.MySQLError
@@ -1247,12 +1254,12 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	// registered transaction. Keep the original operation deadline.
 	if route.Proxy != 0 {
 		j.structureStage = "ob_tx_commit_route"
-		after, probeErr := readOBTxRoute(ctx, tx, "ob_tx_commit_route")
+		after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
 		if probeErr == nil && after != route {
 			probeErr = ErrIdentity
 		}
 		if probeErr == nil {
-			_, probeErr = j.checkTxBinding(ctx, route.Backend, "ob_tx_commit_route")
+			_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
 		}
 		if probeErr != nil {
 			// Keep Unknown for obSettle, including when another partition

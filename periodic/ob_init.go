@@ -165,7 +165,12 @@ func checkOBWriter(ctx context.Context, c *sql.Conn, w *Session, plan OBPlan) (p
 	if err != nil {
 		return OBPlan{}, stage, true, err
 	}
-	tx, err := c.BeginTx(ctx, &sql.TxOptions{Isolation: level})
+	if err := ctx.Err(); err != nil {
+		return OBPlan{}, "ob_init_begin", true, err
+	}
+	txCtx, txCancel := transactionContext(ctx, sessionTimeout)
+	defer txCancel()
+	tx, err := c.BeginTx(txCtx, &sql.TxOptions{Isolation: level})
 	if err != nil {
 		return OBPlan{}, "ob_init_begin", false, obIdentityError(ctx, "ob_init_begin", err)
 	}
