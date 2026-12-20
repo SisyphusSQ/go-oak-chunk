@@ -45,6 +45,13 @@ type Spec struct {
 	Filters          []Filter
 	TiDBScan         *TiDBScan `json:",omitempty"`
 	KeyIndex         string    `json:",omitempty"`
+	// ForceIndex optionally names the exact (case-sensitive) secondary index
+	// that orders the time keyset. Plan never trusts it: the index must exist,
+	// be visible, ascending BTREE, satisfy the (prefix?, time, key suffix)
+	// order and pass the EXPLAIN gate. Empty keeps automatic selection and
+	// every previously approved digest unchanged. Supported only by
+	// MySQLTime, MySQLPartition, OBTime and OBPartition.
+	ForceIndex string `json:",omitempty"`
 }
 type CountRequest struct {
 	Cap     int64

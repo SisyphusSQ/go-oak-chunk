@@ -24,6 +24,11 @@ WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_I
 WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME=? ORDER BY SEQ_IN_INDEX`
 	obLocalIndexSQL = `SELECT INDEX_NAME FROM oceanbase.DBA_PART_INDEXES
 WHERE OWNER=? AND TABLE_NAME=? AND LOCALITY='LOCAL'`
+	obPartIndexCountSQL = `SELECT COUNT(*) FROM oceanbase.DBA_PART_INDEXES
+WHERE OWNER=? AND TABLE_NAME=? AND INDEX_NAME=?`
+	obGlobalIndexLocSQL = `SELECT INDEX_NAME,TABLE_ID,PARTITION_NAME,SUBPARTITION_NAME,TABLET_ID
+FROM oceanbase.DBA_OB_TABLE_LOCATIONS
+WHERE DATABASE_NAME=? AND TABLE_TYPE='INDEX' AND DATA_TABLE_ID=? AND BINARY INDEX_NAME=BINARY ?`
 	obIndexIDSQL = `SELECT INDEX_NAME,MIN(TABLE_ID) idx_id,COUNT(DISTINCT TABLE_ID)
 FROM oceanbase.DBA_OB_TABLE_LOCATIONS
 WHERE DATABASE_NAME=? AND TABLE_TYPE='INDEX' AND DATA_TABLE_ID=? GROUP BY INDEX_NAME`
@@ -49,6 +54,10 @@ WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=
 FROM oceanbase.DBA_OB_TABLE_LOCATIONS
 WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=?`
 )
+
+func obEmptyLocationPart(v sql.NullString) bool {
+	return !v.Valid || v.String == "NULL"
+}
 
 func obSpec(s Spec) error {
 	if s.Strategy != OBPrimary && s.Strategy != OBTime && s.Strategy != OBPartition {
@@ -220,8 +229,12 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 		parts = append(parts, s.KeyIndex)
 	}
 	parts = append(parts, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+	parts = forcedShape(s, parts...)
 	if p.Subpartitioned {
 		parts = append(parts, obSubpartitionMarker)
+	}
+	if p.GlobalIndex {
+		parts = append(parts, "global-index", true)
 	}
 	p.Shape, err = planHash(parts...)
 	if err != nil {
@@ -363,6 +376,54 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 	}
 
+	forced := p.Spec.ForceIndex
+	global := false
+	var globalTablet int64
+	if forced != "" {
+		if strings.EqualFold(forced, "PRIMARY") || idxID[forced] <= 0 {
+			return "", ErrStructure
+		}
+		if !localIdx[forced] {
+			var partRowsCount int
+			if err := q.QueryRowContext(ctx, obPartIndexCountSQL, t.Schema, t.Table, forced).Scan(&partRowsCount); err != nil {
+				return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+			}
+			// Partitioned GLOBAL indexes are listed in DBA_PART_INDEXES and can
+			// emit PX/EXCHANGE plans when scanning across index partitions.
+			if partRowsCount != 0 {
+				return "", ErrStructure
+			}
+			gRows, err := q.QueryContext(ctx, obGlobalIndexLocSQL, t.Schema, t.TableID, forced)
+			if err != nil {
+				return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+			}
+			defer gRows.Close()
+			count := 0
+			for gRows.Next() {
+				var idxName string
+				var tableID, tabletID int64
+				var partName, subName sql.NullString
+				if err := gRows.Scan(&idxName, &tableID, &partName, &subName, &tabletID); err != nil {
+					return "", obCloseRows(ctx, "ob_init_index", gRows, ErrStructure, err)
+				}
+				count++
+				// OB 4.3.5.2 reports unpartitioned global index locations with
+				// literal string "NULL" (not SQL NULL) in DBA_OB_TABLE_LOCATIONS.
+				if count > 1 || idxName != forced || tableID != idxID[forced] || !obEmptyLocationPart(partName) || !obEmptyLocationPart(subName) || tabletID < 1 {
+					return "", obCloseRows(ctx, "ob_init_index", gRows, ErrStructure, nil)
+				}
+				globalTablet = tabletID
+			}
+			if err := errors.Join(gRows.Err(), gRows.Close()); err != nil {
+				return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
+			}
+			if count != 1 || globalTablet < 1 {
+				return "", ErrStructure
+			}
+			global = true
+		}
+	}
+
 	rows, err := q.QueryContext(ctx, obIndexColsSQL, t.Schema, t.Table)
 	if err != nil {
 		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
@@ -396,7 +457,11 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 			return "", obCloseRows(ctx, "ob_init_index", rows, ErrStructure, err)
 		}
 		physical := idxID[index]
-		if !localIdx[index] || physical <= 0 {
+		if forced != "" {
+			if index != forced || physical <= 0 {
+				continue
+			}
+		} else if !localIdx[index] || physical <= 0 {
 			continue
 		}
 		if index != name {
@@ -413,10 +478,10 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return "", obReadFailure(ctx, "ob_init_index", ErrStructure, err)
 	}
-	if !matched() {
+	if !matched() || (forced != "" && name != forced) {
 		return "", ErrStructure
 	}
-	p.Index, p.IndexID, p.Prefix = name, id, fields
+	p.Index, p.IndexID, p.Prefix, p.GlobalIndex = name, id, fields, global
 
 	partRows, err := q.QueryContext(ctx, obPartitionsSQL, t.Schema, t.Table)
 	if err != nil {
@@ -458,47 +523,64 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
 	}
 	if leafRows > 0 {
-		return obCatalogSubparts(ctx, q, p, leafRows)
-	}
-	if len(p.Partitions) == 0 {
-		return "", ErrStructure
-	}
-
-	locRows, err := q.QueryContext(ctx, obTabletLocsSQL, t.Schema, t.Table, t.TableID)
-	if err != nil {
-		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
-	}
-	defer locRows.Close()
-	type tabletLoc struct {
-		id    int64
-		count int64
-	}
-	locs := map[string]tabletLoc{}
-	for locRows.Next() {
-		var part string
-		var tablet, count int64
-		if err := locRows.Scan(&part, &tablet, &count); err != nil {
-			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, err)
+		var err error
+		shape, err = obCatalogSubparts(ctx, q, p, leafRows)
+		if err != nil {
+			return "", err
 		}
-		if _, dup := locs[part]; dup {
-			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, nil)
-		}
-		locs[part] = tabletLoc{id: tablet, count: count}
-	}
-	if err := errors.Join(locRows.Err(), locRows.Close()); err != nil {
-		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
-	}
-	if len(locs) != len(p.Partitions) {
-		return "", ErrStructure
-	}
-	seen := map[int64]bool{}
-	for _, part := range p.Partitions {
-		loc, ok := locs[part]
-		if !ok || loc.count != 1 || loc.id < 1 || seen[loc.id] {
+	} else {
+		if len(p.Partitions) == 0 {
 			return "", ErrStructure
 		}
-		seen[loc.id] = true
-		p.Tablets[part] = loc.id
+
+		locRows, err := q.QueryContext(ctx, obTabletLocsSQL, t.Schema, t.Table, t.TableID)
+		if err != nil {
+			return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+		}
+		defer locRows.Close()
+		type tabletLoc struct {
+			id    int64
+			count int64
+		}
+		locs := map[string]tabletLoc{}
+		for locRows.Next() {
+			var part string
+			var tablet, count int64
+			if err := locRows.Scan(&part, &tablet, &count); err != nil {
+				return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, err)
+			}
+			if _, dup := locs[part]; dup {
+				return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, nil)
+			}
+			locs[part] = tabletLoc{id: tablet, count: count}
+		}
+		if err := errors.Join(locRows.Err(), locRows.Close()); err != nil {
+			return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+		}
+		if len(locs) != len(p.Partitions) {
+			return "", ErrStructure
+		}
+		seen := map[int64]bool{}
+		for _, part := range p.Partitions {
+			loc, ok := locs[part]
+			if !ok || loc.count != 1 || loc.id < 1 || seen[loc.id] {
+				return "", ErrStructure
+			}
+			seen[loc.id] = true
+			p.Tablets[part] = loc.id
+		}
+	}
+	if p.GlobalIndex {
+		// Unpartitioned global index scans the whole table without PARTITION(...),
+		// using a single cursor key "" and binding its own physical tablet ID,
+		// while base partition metadata stays hashed in shape for drift detection.
+		baseDigest, err := planHash(p.Partitions, p.Tablets)
+		if err != nil {
+			return "", err
+		}
+		p.Partitions = []string{""}
+		p.Tablets = map[string]int64{"": globalTablet}
+		return shape + "\x00global\x00" + baseDigest, nil
 	}
 	return shape, nil
 }
@@ -687,8 +769,8 @@ func obCatalogTime(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error)
 	for i, col := range p.PK {
 		pkNames[i] = col.Name
 	}
-	best, prefix := choosePlanIndex(p.Spec, indexes, pkNames)
-	if best == "" || idxID[best] <= 0 {
+	best, prefix := choosePlanIndex(p.Spec, forcedIndexes(p.Spec, indexes), pkNames)
+	if best == "" || idxID[best] <= 0 || p.Spec.ForceIndex != "" && best != p.Spec.ForceIndex {
 		return "", ErrStructure
 	}
 	p.Index, p.IndexID, p.Prefix = best, idxID[best], prefix

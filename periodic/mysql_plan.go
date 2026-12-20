@@ -165,6 +165,10 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 	if spec.usesUniqueKey() && strategy != MySQLTime && strategy != OBPartition {
 		return ErrPlan
 	}
+	if spec.ForceIndex != "" && (!sessionIdentifier.MatchString(spec.ForceIndex) || strings.EqualFold(spec.ForceIndex, "PRIMARY") ||
+		strategy != MySQLTime && strategy != MySQLPartition && strategy != OBTime && strategy != OBPartition) {
+		return ErrPlan
+	}
 	if spec.Target.unixClock() {
 		if strategy != MySQLTime && strategy != MySQLPrimary && strategy != MySQLPartition && strategy != OBPrimary && strategy != OBTime && strategy != OBPartition || spec.TiDBScan != nil || spec.unixCutoff() <= 0 {
 			return ErrPlan
@@ -198,7 +202,7 @@ func (MySQLEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count Co
 	if err != nil {
 		return Plan{}, err
 	}
-	if p.Spec.usesUniqueKey() {
+	if p.Spec.usesUniqueKey() || p.Spec.ForceIndex != "" {
 		query, args, err := p.pageSelect(nil, 1)
 		if err != nil {
 			return Plan{}, err
@@ -587,6 +591,29 @@ func mysqlPlanKeys(s Spec, names []string, cols map[string]planColumn) ([]Column
 	return keys, nil
 }
 
+// forcedIndexes narrows the candidates to the exact index named by
+// Spec.ForceIndex. A missing name or an entry the catalog scan invalidated
+// (invisible, non-BTREE, prefix or descending part) leaves no candidate.
+func forcedIndexes(s Spec, indexes map[string][]string) map[string][]string {
+	if s.ForceIndex == "" {
+		return indexes
+	}
+	cols := indexes[s.ForceIndex]
+	if len(cols) == 0 {
+		return nil
+	}
+	return map[string][]string{s.ForceIndex: cols}
+}
+
+// forcedShape appends the explicit index binding only when requested, so an
+// empty ForceIndex keeps every previous Shape byte-identical.
+func forcedShape(s Spec, parts ...any) []any {
+	if s.ForceIndex == "" {
+		return parts
+	}
+	return append(parts, "force-index", s.ForceIndex)
+}
+
 // InnoDB appends the PK to a secondary index. A different intervening
 // suffix destroys (time, PK) order and cannot use this keyset path.
 func choosePlanIndex(s Spec, indexes map[string][]string, pk []string) (string, []string) {
@@ -691,8 +718,8 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	index, prefix := choosePlanIndex(s, indexes, indexes[keyIdx])
-	if index == "" {
+	index, prefix := choosePlanIndex(s, forcedIndexes(s, indexes), indexes[keyIdx])
+	if index == "" || s.ForceIndex != "" && index != s.ForceIndex {
 		return Plan{}, ErrStructure
 	}
 	s.CutoffUTC = s.CutoffUTC.UTC()
@@ -705,13 +732,13 @@ func inspectPlan(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 		return Plan{}, ErrStructure
 	}
 	if s.usesUniqueKey() {
-		p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, s.KeyIndex, p.PK, index, indexes[index])
+		p.Shape, err = planHash(forcedShape(s, p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, s.KeyIndex, p.PK, index, indexes[index])...)
 	} else {
 		var keyShape any = p.PK
 		if len(p.PK) == 1 {
 			keyShape = p.PK[0].Name
 		}
-		p.Shape, err = planHash(p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index])
+		p.Shape, err = planHash(forcedShape(s, p.Version, "InnoDB/base/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index])...)
 	}
 	if err != nil {
 		return Plan{}, err

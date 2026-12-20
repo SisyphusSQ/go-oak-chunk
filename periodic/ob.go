@@ -36,6 +36,7 @@ type OBPlan struct {
 	// Subpartitioned marks a two-level table. It is bound into Shape and
 	// Digest only when true, so one-level plans keep their original digests.
 	Subpartitioned bool `json:",omitempty"`
+	GlobalIndex    bool `json:",omitempty"`
 }
 
 // OBRequest.Writers corresponds positionally to NewRun's pinned connections.

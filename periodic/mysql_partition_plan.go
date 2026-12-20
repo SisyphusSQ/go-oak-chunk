@@ -72,8 +72,8 @@ func inspectPartitionPlan(ctx context.Context, q mysqlQuery, s Spec) (MySQLParti
 	if err != nil {
 		return MySQLPartitionPlan{}, err
 	}
-	index, prefix := choosePlanIndex(s, indexes, indexes["PRIMARY"])
-	if index == "" {
+	index, prefix := choosePlanIndex(s, forcedIndexes(s, indexes), indexes["PRIMARY"])
+	if index == "" || s.ForceIndex != "" && index != s.ForceIndex {
 		return MySQLPartitionPlan{}, ErrStructure
 	}
 	s.CutoffUTC = s.CutoffUTC.UTC()
@@ -100,7 +100,7 @@ func inspectPartitionPlan(ctx context.Context, q mysqlQuery, s Spec) (MySQLParti
 	if len(p.PK) == 1 {
 		keyShape = p.PK[0].Name
 	}
-	p.Shape, err = planHash(p.Version, "InnoDB/partition/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index], partShape, p.Partitions, p.TableIDs)
+	p.Shape, err = planHash(forcedShape(s, p.Version, "InnoDB/partition/no-delete-trigger/no-mutating-inbound", s.Target.TableID, cols, keyShape, index, indexes[index], partShape, p.Partitions, p.TableIDs)...)
 	if err != nil {
 		return MySQLPartitionPlan{}, err
 	}
