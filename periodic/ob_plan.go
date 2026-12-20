@@ -37,6 +37,14 @@ WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_NAME`
 	obTabletLocsSQL = `SELECT PARTITION_NAME,MIN(TABLET_ID),COUNT(DISTINCT TABLET_ID)
 FROM oceanbase.DBA_OB_TABLE_LOCATIONS
 WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=? GROUP BY PARTITION_NAME`
+	// Two-level tables are read only after obPartitionsSQL reports a non-NULL
+	// SUBPARTITION_NAME, so one-level catalog reads stay unchanged.
+	obSubpartitionsSQL = `SELECT PARTITION_NAME,SUBPARTITION_NAME,PARTITION_METHOD,PARTITION_EXPRESSION,SUBPARTITION_METHOD,SUBPARTITION_EXPRESSION
+FROM information_schema.PARTITIONS
+WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY PARTITION_NAME,SUBPARTITION_NAME`
+	obSubTabletLocsSQL = `SELECT PARTITION_NAME,SUBPARTITION_NAME,MIN(TABLET_ID),COUNT(DISTINCT TABLET_ID)
+FROM oceanbase.DBA_OB_TABLE_LOCATIONS
+WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=? GROUP BY PARTITION_NAME,SUBPARTITION_NAME`
 	obSingleTabletSQL = `SELECT IF(COUNT(DISTINCT TABLET_ID)=1,MIN(TABLET_ID),0)
 FROM oceanbase.DBA_OB_TABLE_LOCATIONS
 WHERE DATABASE_NAME=? AND TABLE_NAME=? AND TABLE_TYPE='USER TABLE' AND TABLE_ID=?`
@@ -207,15 +215,23 @@ func obCatalog(ctx context.Context, q mysqlQuery, s Spec) (OBPlan, error) {
 			return OBPlan{}, err
 		}
 	}
+	parts := []any{t.TableID, cols}
 	if s.usesUniqueKey() {
-		p.Shape, err = planHash(t.TableID, cols, s.KeyIndex, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
-	} else {
-		p.Shape, err = planHash(t.TableID, cols, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+		parts = append(parts, s.KeyIndex)
 	}
+	parts = append(parts, p.PK, p.Index, p.IndexID, p.Prefix, p.Partitions, p.Tablets, shape)
+	if p.Subpartitioned {
+		parts = append(parts, obSubpartitionMarker)
+	}
+	p.Shape, err = planHash(parts...)
 	if err != nil {
 		return OBPlan{}, err
 	}
-	p.Digest, err = planHash(p.Version, s, p.Shape)
+	if p.Subpartitioned {
+		p.Digest, err = planHash(p.Version, s, p.Shape, obSubpartitionMarker)
+	} else {
+		p.Digest, err = planHash(p.Version, s, p.Shape)
+	}
 	return p, err
 }
 
@@ -411,13 +427,23 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	p.Tablets = map[string]int64{}
 	partSeen := map[string]bool{}
 	var shape string
+	leafRows, flatRows := 0, 0
 	for partRows.Next() {
 		var part, method, expr string
 		var sub sql.NullString
 		if err := partRows.Scan(&part, &method, &expr, &sub); err != nil {
 			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, err)
 		}
-		if method == "" || expr == "" || sub.Valid || !sessionIdentifier.MatchString(part) || partSeen[part] || len(p.Partitions) >= 8192 {
+		if sub.Valid {
+			// Two-level rows are re-read in a deterministic order below.
+			leafRows++
+			if flatRows > 0 || leafRows > 8192 {
+				return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, nil)
+			}
+			continue
+		}
+		flatRows++
+		if leafRows > 0 || method == "" || expr == "" || !sessionIdentifier.MatchString(part) || partSeen[part] || len(p.Partitions) >= 8192 {
 			return "", obCloseRows(ctx, "ob_init_tablets", partRows, ErrStructure, nil)
 		}
 		next := method + "\x00" + expr
@@ -430,6 +456,9 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 	}
 	if err := errors.Join(partRows.Err(), partRows.Close()); err != nil {
 		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if leafRows > 0 {
+		return obCatalogSubparts(ctx, q, p, leafRows)
 	}
 	if len(p.Partitions) == 0 {
 		return "", ErrStructure
@@ -472,6 +501,109 @@ func obCatalogParts(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error
 		p.Tablets[part] = loc.id
 	}
 	return shape, nil
+}
+
+const obSubpartitionMarker = "subpartitioned:v1"
+
+func obCatalogSubparts(ctx context.Context, q mysqlQuery, p *OBPlan, expectedCount int) (string, error) {
+	t := p.Spec.Target
+	rows, err := q.QueryContext(ctx, obSubpartitionsSQL, t.Schema, t.Table)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	defer rows.Close()
+	p.Partitions = nil
+	p.Tablets = map[string]int64{}
+	p.Subpartitioned = true
+	partSeen := map[string]bool{}
+	subSeen := map[string]bool{}
+	parentBySub := map[string]string{}
+	var baseShape string
+	for rows.Next() {
+		var part, sub, method, expr, subMethod, subExpr sql.NullString
+		if err := rows.Scan(&part, &sub, &method, &expr, &subMethod, &subExpr); err != nil {
+			return "", obCloseRows(ctx, "ob_init_tablets", rows, ErrStructure, err)
+		}
+		if !part.Valid || !sub.Valid || !method.Valid || !expr.Valid || !subMethod.Valid || !subExpr.Valid ||
+			method.String == "" || expr.String == "" || subMethod.String == "" || subExpr.String == "" ||
+			!sessionIdentifier.MatchString(part.String) || !sessionIdentifier.MatchString(sub.String) ||
+			len(p.Partitions) >= 8192 {
+			return "", obCloseRows(ctx, "ob_init_tablets", rows, ErrStructure, nil)
+		}
+		subKey := strings.ToLower(sub.String)
+		if subSeen[subKey] {
+			return "", obCloseRows(ctx, "ob_init_tablets", rows, ErrStructure, nil)
+		}
+		next := method.String + "\x00" + expr.String + "\x00" + subMethod.String + "\x00" + subExpr.String
+		if baseShape != "" && baseShape != next {
+			return "", obCloseRows(ctx, "ob_init_tablets", rows, ErrStructure, nil)
+		}
+		baseShape = next
+		partSeen[strings.ToLower(part.String)] = true
+		subSeen[subKey] = true
+		parentBySub[sub.String] = part.String
+		p.Partitions = append(p.Partitions, sub.String)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if len(p.Partitions) == 0 || len(p.Partitions) != expectedCount {
+		return "", ErrStructure
+	}
+	for _, sub := range p.Partitions {
+		if partSeen[strings.ToLower(sub)] {
+			return "", ErrStructure
+		}
+	}
+
+	locRows, err := q.QueryContext(ctx, obSubTabletLocsSQL, t.Schema, t.Table, t.TableID)
+	if err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	defer locRows.Close()
+	type tabletLoc struct {
+		id    int64
+		count int64
+	}
+	locs := map[string]tabletLoc{}
+	for locRows.Next() {
+		var part, sub sql.NullString
+		var tablet, count int64
+		if err := locRows.Scan(&part, &sub, &tablet, &count); err != nil {
+			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, err)
+		}
+		if !part.Valid || !sub.Valid || part.String == "" || sub.String == "" {
+			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, nil)
+		}
+		key := part.String + "\x00" + sub.String
+		if _, dup := locs[key]; dup {
+			return "", obCloseRows(ctx, "ob_init_tablets", locRows, ErrStructure, nil)
+		}
+		locs[key] = tabletLoc{id: tablet, count: count}
+	}
+	if err := errors.Join(locRows.Err(), locRows.Close()); err != nil {
+		return "", obReadFailure(ctx, "ob_init_tablets", ErrStructure, err)
+	}
+	if len(locs) != len(p.Partitions) {
+		return "", ErrStructure
+	}
+	seenTablets := map[int64]bool{}
+	var shape strings.Builder
+	shape.WriteString(baseShape)
+	for _, sub := range p.Partitions {
+		parent := parentBySub[sub]
+		loc, ok := locs[parent+"\x00"+sub]
+		if !ok || loc.count != 1 || loc.id < 1 || seenTablets[loc.id] {
+			return "", ErrStructure
+		}
+		seenTablets[loc.id] = true
+		p.Tablets[sub] = loc.id
+		shape.WriteByte('\x00')
+		shape.WriteString(parent)
+		shape.WriteByte('\x00')
+		shape.WriteString(sub)
+	}
+	return shape.String(), nil
 }
 
 func obCatalogTime(ctx context.Context, q mysqlQuery, p *OBPlan) (string, error) {

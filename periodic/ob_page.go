@@ -26,9 +26,10 @@ func obReadSQL(ctx context.Context, body string) string {
 }
 
 var (
-	obQuoted  = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'`)
-	obSingle  = regexp.MustCompile(`\bpartitions\(p[0-9]+\)`)
-	obLimited = regexp.MustCompile(`\blimit\((\?|[0-9]+)\)`)
+	obQuoted    = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'`)
+	obSingle    = regexp.MustCompile(`\bpartitions\(p[0-9]+\)`)
+	obSubSingle = regexp.MustCompile(`\bpartitions\(p[0-9]+sp[0-9]+\)`)
+	obLimited   = regexp.MustCompile(`\blimit\((\?|[0-9]+)\)`)
 )
 
 // Inspect operator rows, not filter text, and require an ordered scan of the
@@ -103,7 +104,11 @@ func obExplain(ctx context.Context, q mysqlQuery, p OBPlan, body string, args []
 		case "TABLE RANGE SCAN", "TABLE FULL SCAN":
 			scan = true
 			if partitioned {
-				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" || !obSingle.MatchString(text) || strings.Count(text, "partitions(") != 1 {
+				single := obSingle
+				if p.Subpartitioned {
+					single = obSubSingle
+				}
+				if kind != "TABLE RANGE SCAN" || f[3] != p.Spec.Target.Table+"("+p.Index+")" || !single.MatchString(text) || strings.Count(text, "partitions(") != 1 {
 					return ErrStructure
 				}
 			} else if p.Spec.Strategy == OBTime {
