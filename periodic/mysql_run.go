@@ -171,23 +171,7 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 	}
 	req := r.req
 	out = Result{Effect: NoWrite, Ack: NotDue, CommittedRows: req.Confirmed, ConfirmedRows: req.Confirmed, DurableCursor: req.Resume}
-	var deadline time.Time
-	if !req.Window.Unlimited {
-		deadline = req.Window.End
-	}
-	if d := req.Remaining.Duration; d != nil {
-		end := time.Now().Add(*d)
-		if deadline.IsZero() || end.Before(deadline) {
-			deadline = end
-		}
-	}
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if deadline.IsZero() {
-		ctx, cancel = context.WithCancel(parent)
-	} else {
-		ctx, cancel = context.WithDeadline(parent, deadline)
-	}
+	ctx, readCtx, cancel := runContexts(parent, req.Window, req.Remaining.Duration)
 	r.mu.Lock()
 	r.cancel = cancel
 	if r.stopped {
@@ -237,12 +221,13 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 		if out.CommittedRows > math.MaxInt64-int64(limit) || out.Batches >= math.MaxInt-req.NextNumber {
 			return failed(out, ErrBudget)
 		}
-		page, readErr := read(ctx, out.DurableCursor, limit)
-		if readErr != nil {
-			return failed(out, readErr)
+		page, readErr := read(readCtx, out.DurableCursor, limit)
+		if readErr == nil {
+			readErr = r.checkTime(readCtx)
 		}
-		if err = r.checkTime(ctx); err != nil {
-			return failed(out, err)
+		if readErr != nil {
+			readErr = readStopError(readErr, r.checkTime(ctx))
+			return failed(out, readErr)
 		}
 		if len(page) == 0 {
 			out.Reason = oak.ControlledExhausted
@@ -269,7 +254,8 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 			out.Reason = oak.ControlledBudgetReached
 			return out, nil
 		}
-		if err = pace(ctx, started, out.LastReceipt.AffectedRows, req.Remaining.RowsPerSec); err != nil {
+		if err = pace(readCtx, started, out.LastReceipt.AffectedRows, req.Remaining.RowsPerSec); err != nil {
+			err = readStopError(err, r.checkTime(ctx))
 			return failed(out, err)
 		}
 	}
@@ -350,10 +336,15 @@ func (r *mysqlRun) write(ctx context.Context, page []Cursor, b Batch, out *Resul
 	return r.writeChecked(ctx, page, b, out, inspectPlan)
 }
 func (r *mysqlRun) writeChecked(ctx context.Context, page []Cursor, b Batch, out *Result, inspect func(context.Context, mysqlQuery, Spec) (Plan, error)) (failure error) {
-	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	op, writeCtx, cancel := statementContexts(ctx, r.req.Remaining.Statement)
 	defer cancel()
 	out.Phase = "begin"
-	tx, err := r.conn.BeginTx(op, nil)
+	if err := op.Err(); err != nil {
+		return err
+	}
+	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
+	defer txCancel()
+	tx, err := r.conn.BeginTx(txCtx, nil)
 	if err != nil {
 		return sessionError(op, ErrWrite)
 	}
@@ -405,7 +396,7 @@ func (r *mysqlRun) writeChecked(ctx context.Context, page []Cursor, b Batch, out
 		return err
 	}
 	out.Effect, out.Phase = Unknown, "execute"
-	n, err := deletePage(op, tx, fresh, page, r.req.Window)
+	n, err := deletePage(writeCtx, tx, fresh, page, r.req.Window)
 	if err == nil && fresh.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
 		err = ErrPartialBatch

@@ -427,3 +427,79 @@ func TestMySQLPartitionPageKeysCompositeOR(t *testing.T) {
 		t.Fatalf("multi tuple: clause=%q args=%v err=%v", clause, args, err)
 	}
 }
+
+func TestMySQLPartitionStopProofPolling(t *testing.T) {
+	for _, tc := range []struct {
+		basis, state string
+		row          []driver.Value
+		drift        bool
+	}{
+		{"writer_lock", "active", []driver.Value{1, 1, 0, 77, 0}, false},
+		{"transaction", "active", []driver.Value{1, 1, 1, nil, 0}, false},
+		{"unattributed_transaction", "inconclusive", []driver.Value{0, 1, 0, nil, 1}, false},
+		{"connection_id_present", "inconclusive", []driver.Value{1, 1, 0, nil, 0}, true},
+	} {
+		t.Run(tc.basis, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*sessionTimeout)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			ids := [][]driver.Value{{"app/events#p#p2025q1", int64(901)}, {"app/events#p#p2025q2", int64(902)}}
+			script := newMySQL80PartitionScript([][]driver.Value{
+				{"p2025Q1", "RANGE", "TO_DAYS(created_at)", nil},
+				{"p2025Q2", "RANGE", "TO_DAYS(created_at)", nil},
+			}, ids, nil)
+			conn := newScriptConn(t, script)
+			prior := sessionPrior()
+			old, _, _, _, err := inspectPartitionIdentity(ctx, conn, partTestTarget())
+			if err != nil {
+				t.Fatal(err)
+			}
+			old.ConnectionID, old.LockName = 77, "cleanup:events"
+			prior.Writers = []Session{old}
+			var principals, polls, parts, physical int
+			query := script.query
+			script.query = func(q string, args []driver.NamedValue) (driver.Rows, error) {
+				switch {
+				case q == sessionStopSQL:
+					polls++
+					row := tc.row
+					if polls == 4 {
+						row = []driver.Value{0, 1, 0, nil, 0}
+						if tc.drift {
+							ids[1][1] = int64(903)
+						}
+					}
+					return mysqlRows("present,self,transactions,owner,detached", row), nil
+				case q == sessionIdentitySQL:
+					principals++
+				case q == mysqlPartitionsQuery:
+					parts++
+				case strings.Contains(q, "information_schema.INNODB_TABLES"):
+					physical++
+				}
+				return query(q, args)
+			}
+			script.observeSQL = func(op context.Context, q string) {
+				if end, ok := op.Deadline(); !ok || !end.Equal(deadline) {
+					t.Errorf("observer budget changed for %q: %v", q, end)
+				}
+			}
+			for round := 1; round <= 4; round++ {
+				proof, err := (MySQLPartitionEngine{}).VerifyStopped(ctx, conn, prior)
+				state, basis, scans := tc.state, tc.basis, 0
+				if round == 4 {
+					state, basis, scans = "stopped", "session_transaction_lock_absent", 1
+					if tc.drift {
+						state, basis = "inconclusive", "identity_changed"
+					}
+				}
+				if proof.State != state || len(proof.Evidence) != 1 || proof.Evidence[0].State != state || proof.Evidence[0].Basis != basis || (state == "inconclusive" && !errors.Is(err, ErrStopProof)) || state != "inconclusive" && err != nil {
+					t.Fatalf("round=%d proof=%+v err=%v", round, proof, err)
+				}
+				if polls != round || principals != 2*round || parts != scans || physical != scans {
+					t.Fatalf("round=%d polls=%d principals=%d PARTITIONS=%d INNODB_TABLES=%d", round, polls, principals, parts, physical)
+				}
+			}
+		})
+	}
+}

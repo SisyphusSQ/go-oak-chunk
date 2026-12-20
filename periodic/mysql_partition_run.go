@@ -177,23 +177,7 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 		},
 		Cursors: cursors,
 	}
-	var deadline time.Time
-	if !req.Window.Unlimited {
-		deadline = req.Window.End
-	}
-	if d := req.Remaining.Duration; d != nil {
-		end := time.Now().Add(*d)
-		if deadline.IsZero() || end.Before(deadline) {
-			deadline = end
-		}
-	}
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if deadline.IsZero() {
-		ctx, cancel = context.WithCancel(parent)
-	} else {
-		ctx, cancel = context.WithDeadline(parent, deadline)
-	}
+	ctx, readCtx, cancel := runContexts(parent, req.Window, req.Remaining.Duration)
 	r.mu.Lock()
 	r.cancel = cancel
 	if r.stopped {
@@ -253,13 +237,13 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 				cp := copyCursor(prev)
 				after = &cp
 			}
-			page, readErr := r.read(ctx, part, after, limit)
-			if readErr != nil {
-				out.Result, err = failed(out.Result, readErr)
-				return out, err
+			page, readErr := r.read(readCtx, part, after, limit)
+			if readErr == nil {
+				readErr = r.checkTime(readCtx)
 			}
-			if err = r.checkTime(ctx); err != nil {
-				out.Result, err = failed(out.Result, err)
+			if readErr != nil {
+				readErr = readStopError(readErr, r.checkTime(ctx))
+				out.Result, err = failed(out.Result, readErr)
 				return out, err
 			}
 			if len(page) == 0 {
@@ -291,7 +275,8 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 				out.Reason = oak.ControlledBudgetReached
 				return out, nil
 			}
-			if err = pace(ctx, started, out.LastReceipt.AffectedRows, req.Remaining.RowsPerSec); err != nil {
+			if err = pace(readCtx, started, out.LastReceipt.AffectedRows, req.Remaining.RowsPerSec); err != nil {
+				err = readStopError(err, r.checkTime(ctx))
 				out.Result, err = failed(out.Result, err)
 				return out, err
 			}
@@ -343,10 +328,15 @@ func (r *mysqlPartitionRun) prepare(ctx context.Context, b Batch, out *Result) e
 }
 
 func (r *mysqlPartitionRun) write(ctx context.Context, part string, page []Cursor, b Batch, out *Result) (failure error) {
-	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	op, writeCtx, cancel := statementContexts(ctx, r.req.Remaining.Statement)
 	defer cancel()
 	out.Phase = "begin"
-	tx, err := r.conn.BeginTx(op, nil)
+	if err := op.Err(); err != nil {
+		return err
+	}
+	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
+	defer txCancel()
+	tx, err := r.conn.BeginTx(txCtx, nil)
 	if err != nil {
 		return sessionError(op, ErrWrite)
 	}
@@ -394,7 +384,7 @@ func (r *mysqlPartitionRun) write(ctx context.Context, part string, page []Curso
 		return err
 	}
 	out.Effect, out.Phase = Unknown, "execute"
-	n, err := deletePartitionPage(op, tx, fresh, part, page, r.req.Window)
+	n, err := deletePartitionPage(writeCtx, tx, fresh, part, page, r.req.Window)
 	if err == nil && fresh.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
 		err = ErrPartialBatch

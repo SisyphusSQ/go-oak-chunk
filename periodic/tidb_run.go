@@ -189,7 +189,7 @@ func (r *tidbRun) Run(ctx context.Context) (Result, error) {
 // A single transaction per batch. The controller must reconcile failed
 // registration and any uncertain result. No error authorizes local replay.
 func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result) (failure error) {
-	op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	op, writeCtx, cancel := statementContexts(ctx, r.req.Remaining.Statement)
 	defer cancel()
 	if r.scanOnly {
 		// The sole key is a scan boundary, never a DELETE candidate.
@@ -204,7 +204,12 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return nil
 	}
 	out.Phase = "begin"
-	tx, err := r.conn.BeginTx(op, nil)
+	if err := op.Err(); err != nil {
+		return err
+	}
+	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
+	defer txCancel()
+	tx, err := r.conn.BeginTx(txCtx, nil)
 	if err != nil {
 		return sessionError(op, ErrTiDBWrite)
 	}
@@ -238,7 +243,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	var n int64
 	if len(eligible) > 0 {
 		out.Phase, out.Effect = "execute", Unknown
-		n, err = tidbDelete(op, tx, r.plan.Plan, eligible, r.req.Window, scope)
+		n, err = tidbDelete(writeCtx, tx, r.plan.Plan, eligible, r.req.Window, scope)
 		if err != nil {
 			return err
 		}
