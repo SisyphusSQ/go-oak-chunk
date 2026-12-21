@@ -323,32 +323,34 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
-	waveIDs        map[uint64]bool
-	tx             *sql.Tx
-	writeCtx       context.Context
-	beginRequested time.Time
-	txStarted      time.Time
-	txLimit        time.Duration
-	routeElapsed   time.Duration
-	commitElapsed  time.Duration
-	deleteDiag     OBDeleteDiagnostic
-	commitDiag     OBCommitDiagnostic
-	lockWait       bool
-	isolation      sql.IsolationLevel
-	txID           uint64
-	guardEntered   bool
-	peerStopped    bool
-	structureStage string
-	part           string
-	conn           *sql.Conn
-	writer         Session
-	limit          int
-	page           []Cursor
-	batch          Batch
-	n              int64
-	effect         Effect
-	phase          string
-	err            error
+	waveIDs         map[uint64]bool
+	tx              *sql.Tx
+	writeCtx        context.Context
+	beginRequested  time.Time
+	txStarted       time.Time
+	txLimit         time.Duration
+	routeProbed     bool
+	commitAttempted bool
+	routeElapsed    time.Duration
+	commitElapsed   time.Duration
+	deleteDiag      OBDeleteDiagnostic
+	commitDiag      OBCommitDiagnostic
+	lockWait        bool
+	isolation       sql.IsolationLevel
+	txID            uint64
+	guardEntered    bool
+	peerStopped     bool
+	structureStage  string
+	part            string
+	conn            *sql.Conn
+	writer          Session
+	limit           int
+	page            []Cursor
+	batch           Batch
+	n               int64
+	effect          Effect
+	phase           string
+	err             error
 }
 
 func (r *obRun) readOBJob(ctx context.Context, j *obJob, after *Cursor) {
@@ -1269,6 +1271,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	// registered transaction. Keep the original operation deadline.
 	proofStart := time.Now()
 	j.structureStage = "ob_tx_commit_route"
+	j.routeProbed = true
 	after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
 	if probeErr == nil && after != route {
 		probeErr = ErrIdentity
@@ -1304,6 +1307,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	j.phase = "commit"
 	commitStart := time.Now()
+	j.commitAttempted = true
 	cause := tx.Commit()
 	j.commitElapsed = time.Since(commitStart)
 	if cause != nil {
@@ -1357,12 +1361,16 @@ func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err erro
 // Settle known outcomes in issue order. Even a successful later commit
 // cannot make an earlier missing receipt disappear from a durable checkpoint.
 func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error {
-	return r.obSettleAfter(ctx, jobs, out, nil)
+	round := obBudgetRound{alreadyRefreshed: r.refreshedWave}
+	if err := r.obSettleAfter(ctx, jobs, out, nil, &round); err != nil {
+		return err
+	}
+	return r.finishBudget(ctx, round)
 }
 
 // A previous receipt failure is a durable gap even if later in-flight
 // transactions succeeded. Their callbacks may only record deferred evidence.
-func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, failure error) error {
+func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, failure error, round *obBudgetRound) error {
 	if failure == nil && r.hooks.AfterCommitWave != nil {
 		committed := make([]*obJob, 0, len(jobs))
 		allClean := true
@@ -1414,14 +1422,20 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 	peerStopped := false
 	release, terminal := r.lockWaitCandidate(jobs)
 	budget := r.budgetCandidate(jobs)
+	terminalBudgetStop := round.alreadyRefreshed && budget != nil
+	// A known stop permits prefix settlement. An unverified route, lost
+	// commit or failed rollback must fence the entire joined writer set.
+	uncertainPeer := slices.ContainsFunc(jobs, func(j obJob) bool {
+		return j.effect == Unknown || errors.Is(j.err, ErrRollback) || errors.Is(j.err, ErrCommitUnknown)
+	})
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
 			continue
 		}
 		ack := NotDue
-		if failure == nil && budget != nil && j.effect == RolledBack {
-			if releaseErr := r.ackBudgetRollback(ctx, j); releaseErr != nil {
+		if failure == nil && !out.Frozen && !uncertainPeer && r.canReleaseBudgetJob(j) {
+			if releaseErr := r.ackBudgetRollback(ctx, j, terminalBudgetStop); releaseErr != nil {
 				j.err = errors.Join(j.err, releaseErr)
 				ack = Unconfirmed
 			} else {
@@ -1496,17 +1510,14 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 	}
 	if budget != nil && failure == nil {
 		out.Effect, out.Ack = RolledBack, Durable
-		if r.refreshedWave {
+		if terminalBudgetStop {
 			out.Phase, out.Last, out.LastReceipt = "execute", &budget.batch, nil
 			return ErrOBCommitBudget
 		}
 		// The first rollback is fully settled. A stop during acknowledgement
 		// or before the next admission must not look like a failed DELETE.
 		out.Phase, out.Last, out.LastReceipt = "", nil, nil
-		if err := r.control.checkTime(ctx); err != nil {
-			return err
-		}
-		r.refreshBudget()
+		round.refresh = true
 		return nil
 	}
 	if terminal && failure == nil {

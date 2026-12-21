@@ -45,27 +45,57 @@ func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJ
 		}
 		return r.obSettle(ctx, jobs, out)
 	}
-	return r.ackAgedWave(ctx, active, age, out)
+	round := obBudgetRound{alreadyRefreshed: r.refreshedWave}
+	if err := r.ackAgedWave(ctx, active, age, out, &round, nil); err != nil {
+		return err
+	}
+	return r.finishBudget(ctx, round)
 }
 
-func (r *obRun) ackAgedWave(ctx context.Context, active []*obJob, age time.Duration, out *OBResult) error {
-	out.Phase, out.Effect, out.Ack = "guard", NoWrite, Durable
-	out.Last, out.LastReceipt = nil, nil
-	for i, j := range active {
-		if err := r.ackAgedBatch(ctx, j.batch, age); err != nil {
-			out.Ack, out.Last = Unconfirmed, &j.batch
-			out.freezeAged(active[i:])
-			return err
-		}
+// Issued writers and later expired permits in a single drain share the
+// same snapshot. Invalidate cached proof only after all receipts are durable.
+type obBudgetRound struct {
+	alreadyRefreshed, refresh bool
+}
+
+func (r *obRun) finishBudget(ctx context.Context, round obBudgetRound) error {
+	if !round.refresh {
+		return nil
 	}
 	if err := r.control.checkTime(ctx); err != nil {
 		return err
 	}
-	if r.refreshedWave {
+	r.refreshBudget()
+	return nil
+}
+
+func (r *obRun) ackAgedWave(ctx context.Context, active []*obJob, age time.Duration, out *OBResult, round *obBudgetRound, terminal error) error {
+	if terminal == nil {
+		out.Phase, out.Effect, out.Ack = "guard", NoWrite, Durable
+		out.Last, out.LastReceipt = nil, nil
+	}
+	for i, j := range active {
+		if err := r.ackAgedBatch(ctx, j.batch, age); err != nil {
+			out.Ack = Unconfirmed
+			out.freezeAged(active[i:])
+			if terminal != nil {
+				return errors.Join(terminal, err)
+			}
+			out.Last = &j.batch
+			return err
+		}
+	}
+	if terminal != nil {
+		return terminal
+	}
+	if round.alreadyRefreshed {
+		if err := r.control.checkTime(ctx); err != nil {
+			return err
+		}
 		out.Last = &active[0].batch
 		return ErrOBTransactionBudget
 	}
-	r.refreshBudget()
+	round.refresh = true
 	return nil
 }
 
@@ -73,6 +103,8 @@ func (r *obRun) refreshBudget() {
 	r.refreshedWave = true
 	// The main loop will re-read candidates from the old cursors, assign
 	// new numbers, and require fresh route verification and authorization.
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
 	r.catalogCheckedAt = time.Time{}
 	clear(r.verifiedBackends)
 	clear(r.explainCheckedAt)
@@ -154,8 +186,15 @@ func (r *obRun) SetCommitBudgetRelease(fn func(context.Context, Batch, bool) err
 	return true
 }
 
-// Never release across a failed peer or an unverified route. Settlement
-// still serializes these receipts with commits in issue order.
+func (j *obJob) registeredBudgetJob() bool {
+	return j.guardEntered && !j.peerStopped && j.structureStage == "" && j.part != "" && j.batch.Number > 0 && j.batch.Next.Partition == j.part && j.batch.Limit > 0
+}
+
+func (r *obRun) canReleaseBudgetJob(j *obJob) bool {
+	return r.releaseBudget != nil && j.registeredBudgetJob() && j.effect == RolledBack && j.phase == "execute" && j.err == ErrOBCommitBudget
+}
+
+// A clean prefix may settle even when a later peer prevents a refresh.
 func (r *obRun) budgetCandidate(jobs []obJob) *obJob {
 	if r.releaseBudget == nil {
 		return nil
@@ -166,13 +205,10 @@ func (r *obRun) budgetCandidate(jobs []obJob) *obJob {
 		if j.effect == "" && j.err == nil && len(j.page) == 0 {
 			continue
 		}
-		if !j.guardEntered || j.peerStopped || j.structureStage != "" || j.part == "" || j.batch.Number <= 0 || j.batch.Next.Partition != j.part || j.batch.Limit <= 0 {
-			return nil
-		}
-		if j.effect == Committed && j.err == nil {
+		if j.effect == Committed && j.err == nil && j.registeredBudgetJob() {
 			continue
 		}
-		if j.effect != RolledBack || j.phase != "execute" || j.err != ErrOBCommitBudget {
+		if !r.canReleaseBudgetJob(j) {
 			return nil
 		}
 		if first == nil {
@@ -182,7 +218,7 @@ func (r *obRun) budgetCandidate(jobs []obJob) *obJob {
 	return first
 }
 
-func (r *obRun) ackBudgetRollback(ctx context.Context, j *obJob) (err error) {
+func (r *obRun) ackBudgetRollback(ctx context.Context, j *obJob, stop bool) (err error) {
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
 	defer func() {
@@ -190,7 +226,7 @@ func (r *obRun) ackBudgetRollback(ctx context.Context, j *obJob) (err error) {
 			err = ErrReceipt
 		}
 	}()
-	if err = r.releaseBudget(op, copyBatch(j.batch), r.refreshedWave); err != nil {
+	if err = r.releaseBudget(op, copyBatch(j.batch), stop); err != nil {
 		return errors.Join(ErrReceipt, hookFailure{err})
 	}
 	if err = op.Err(); err != nil {
@@ -209,10 +245,10 @@ func (r *obRun) observeWrite(j *obJob) {
 	if j.deleteDiag.Kind != "" || j.deleteDiag.Elapsed > 0 || j.effect == Committed || j.effect == RolledBack {
 		r.observePhase("delete", j.deleteDiag.Elapsed)
 	}
-	if j.routeElapsed > 0 {
+	if j.routeProbed {
 		r.observePhase("post_delete_route", j.routeElapsed)
 	}
-	if j.commitElapsed > 0 {
+	if j.commitAttempted {
 		r.observePhase("commit", j.commitElapsed)
 	}
 }

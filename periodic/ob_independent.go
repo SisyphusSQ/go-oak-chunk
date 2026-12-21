@@ -406,17 +406,24 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	if p.out.Frozen {
 		gap = prior
 	}
-	if err := p.obSettleAfter(ctx, jobs, p.out, gap); err != nil {
-		if len(p.aged) != 0 {
-			p.out.freezeAged(p.aged)
-		}
-		return err
-	}
+	round := obBudgetRound{alreadyRefreshed: p.refreshedWave}
+	err := p.obSettleAfter(ctx, jobs, p.out, gap, &round)
 	if len(p.aged) != 0 {
-		if err := p.ackAgedWave(ctx, p.aged, p.age, p.out); err != nil {
+		if p.out.Frozen || p.blocked.Load() || err != nil && p.out.Ack != Durable {
+			p.out.freezeAged(p.aged)
+			if err == nil {
+				return ErrReceipt
+			}
 			return err
 		}
+		err = p.ackAgedWave(ctx, p.aged, p.age, p.out, &round, err)
 		p.aged = nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = p.finishBudget(ctx, round); err != nil {
+		return err
 	}
 	if prior != nil {
 		return prior

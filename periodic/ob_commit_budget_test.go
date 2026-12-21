@@ -340,3 +340,194 @@ func TestOBCommitBudgetDrain(t *testing.T) {
 		}
 	}
 }
+
+func TestOBBudgetMixedDrain(t *testing.T) {
+	for _, mode := range []string{"refresh", "repeat", "lost_aged", "lost_prefix", "terminal_wait"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := independentFixture(t, 2)
+				var reads, writes atomic.Int32
+				f.probe = func(id int64, q string, inTx bool) error {
+					if !inTx && strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)") && reads.Add(1)%2 == 0 {
+						time.Sleep(10 * time.Millisecond)
+					}
+					return nil
+				}
+				grant := f.hooks.BeforeStatementWave
+				f.hooks.BeforeStatementWave = func(ctx context.Context, bs []Batch) ([]StatementPermit, error) {
+					if n := bs[0].Number; n == 2 || mode == "repeat" && n == 4 {
+						time.Sleep(2100 * time.Millisecond)
+					}
+					return grant(ctx, bs)
+				}
+				f.deleteResult = func(int64) (driver.Result, error) {
+					if mode == "terminal_wait" {
+						time.Sleep(2950 * time.Millisecond)
+						return nil, &mysql.MySQLError{Number: 1205}
+					}
+					if writes.Add(1) == 1 || mode == "repeat" {
+						time.Sleep(2950 * time.Millisecond)
+					}
+					return driver.RowsAffected(1), nil
+				}
+				var ledger []int
+				if mode == "terminal_wait" {
+					f.hooks.ReleaseLockWait = func(context.Context, Batch, OBDeleteDiagnostic) error { return ErrReceipt }
+					f.hooks.ReleaseTerminalLockWait = func(_ context.Context, b Batch, _ OBDeleteDiagnostic) error {
+						ledger = append(ledger, -b.Number)
+						return nil
+					}
+				}
+				f.hooks.ReleaseAgedBatch = func(_ context.Context, b Batch, _ time.Duration) error {
+					if mode == "lost_aged" {
+						return ErrReceipt
+					}
+					ledger = append(ledger, b.Number)
+					return nil
+				}
+				runner, err := f.engine.NewRun(t.Context(), f.conns, f.req, f.hooks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := runner.(*obRun)
+				if mode == "terminal_wait" {
+					r.lockWait.total = 8
+				}
+				r.SetCommitBudgetRelease(func(_ context.Context, b Batch, stop bool) error {
+					if stop != (b.Number == 3) {
+						t.Error("wrong terminal flag")
+					}
+					if mode == "lost_prefix" {
+						return ErrReceipt
+					}
+					ledger = append(ledger, -b.Number)
+					return nil
+				})
+				out, err := runner.Run(t.Context())
+				if mode == "terminal_wait" {
+					if err != ErrWrite || out.Frozen || out.Ack != Durable || out.Last == nil || out.Last.Number != 1 || out.Phase != "execute" || out.Effect != RolledBack || r.refreshedWave || !slices.Equal(ledger, []int{-1, 2}) {
+						t.Fatalf("terminal wait err=%v ledger=%v", err, ledger)
+					}
+					return
+				}
+				if mode == "lost_aged" && (out.Phase != "guard" || out.Effect != NoWrite || out.Last == nil || out.Last.Number != 2 || out.Ack != Unconfirmed) {
+					t.Fatal("lost aged receipt attribution")
+				}
+				if strings.HasPrefix(mode, "lost") {
+					if !out.Frozen || !errors.Is(err, ErrReceipt) || r.refreshedWave || len(out.Pending) != 2-len(ledger) || out.Pending[len(out.Pending)-1].Number != 2 {
+						t.Fatalf("lost gap err=%v pending=%d ledger=%v", err, len(out.Pending), ledger)
+					}
+					return
+				}
+				if out.Frozen || out.Ack != Durable || len(out.Pending) != 0 || !r.refreshedWave {
+					t.Fatalf("err=%v frozen=%t ledger=%v", err, out.Frozen, ledger)
+				}
+				if mode == "repeat" {
+					if err != ErrOBCommitBudget || out.Last == nil || out.Last.Number != 3 || out.Phase != "execute" || out.Effect != RolledBack || !slices.Equal(ledger, []int{-1, 2, -3, 4}) {
+						t.Fatalf("terminal err=%v ledger=%v", err, ledger)
+					}
+				} else if err != nil || out.ConfirmedRows != 4 || !slices.Equal(ledger, []int{-1, 2}) {
+					t.Fatalf("refresh err=%v ledger=%v rows=%d", err, ledger, out.ConfirmedRows)
+				}
+			})
+		})
+	}
+}
+
+func TestOBBudgetPrefix(t *testing.T) {
+	for _, mode := range []string{"wave", "stream", "pause", "lost", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := independentFixture(t, 3)
+				f.req.IndependentPartitions = mode != "wave"
+				end := time.Now().UTC().Add(3 * time.Second)
+				f.req.Window.End = end
+				f.probe = func(id int64, q string, inTx bool) error {
+					if !inTx && strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)") {
+						time.Sleep(time.Duration(id) * time.Millisecond)
+					}
+					return nil
+				}
+				if mode == "unknown" {
+					f.commitError = func(id int64) error {
+						if id == 3 {
+							return &mysql.MySQLError{Number: 6002}
+						}
+						return nil
+					}
+				}
+				denied := errors.New("paused before issue")
+				if mode == "pause" {
+					before := f.hooks.BeforeBatch
+					f.hooks.BeforeBatch = func(ctx context.Context, b Batch) error {
+						if b.Number == 3 {
+							return denied
+						}
+						return before(ctx, b)
+					}
+				}
+				f.deleteResult = func(id int64) (driver.Result, error) {
+					delay := []int{0, -40, -110, 5}[id]
+					if mode == "unknown" && id == 3 {
+						delay = -120
+					}
+					time.Sleep(time.Until(end.Add(time.Duration(delay) * time.Millisecond)))
+					return driver.RowsAffected(1), nil
+				}
+				runner, err := f.engine.NewRun(t.Context(), f.conns, f.req, f.hooks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := runner.(*obRun)
+				r.refreshedWave = true
+				released := 0
+				r.SetCommitBudgetRelease(func(_ context.Context, b Batch, stop bool) error {
+					if b.Number != 1 || stop || len(f.receipts) != 0 {
+						t.Error("prefix release out of order")
+					}
+					released++
+					if mode == "lost" {
+						return ErrReceipt
+					}
+					return nil
+				})
+				out, err := runner.Run(t.Context())
+				if mode == "unknown" {
+					if !out.Frozen || !errors.Is(err, ErrCommitUnknown) || out.Effect != Unknown || released != 0 || out.ConfirmedRows != 0 || out.Dispositions[3].Commit.ErrorNumber != 6002 {
+						t.Fatalf("uncertain peer err=%v releases=%d", err, released)
+					}
+					return
+				}
+				if mode == "lost" {
+					if !out.Frozen || len(out.Deferred) != 1 || out.ConfirmedRows != 0 || !errors.Is(err, ErrReceipt) {
+						t.Fatal("crossed failed receipt")
+					}
+					return
+				}
+				want := ErrWindow
+				if mode == "pause" {
+					want = denied
+				}
+				if !errors.Is(err, want) || out.Frozen || released != 1 || len(out.Deferred) != 0 || len(out.Pending) != 1 || out.Pending[0].Number != 3 || out.ConfirmedRows != 1 || out.Cursors["p1"].Number != 2 || len(f.receipts) != 1 || f.receipts[0].Number != 2 {
+					t.Fatalf("err=%v release=%d pending=%d deferred=%d rows=%d", err, released, len(out.Pending), len(out.Deferred), out.ConfirmedRows)
+				}
+			})
+		})
+	}
+}
+
+func TestOBBudgetZeroTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := independentFixture(t, 2)
+		counts := map[string]int{}
+		f.req.OnPhaseTiming = func(name string, d time.Duration) {
+			if d == 0 {
+				counts[name]++
+			}
+		}
+		out, err := f.obRun()
+		if err != nil || out.Batches != 4 || counts["post_delete_route"] != 4 || counts["commit"] != 4 {
+			t.Fatalf("err=%v samples=%v", err, counts)
+		}
+	})
+}
