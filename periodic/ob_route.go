@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // OBRoute is a correlation key, never a client incarnation. A zero proxy
@@ -134,14 +135,36 @@ func ReadOBRoute(ctx context.Context, q interface {
 	return OBRoute{}, ErrIdentity
 }
 
+// A deadline can pass before the timer publishes cancellation. Check the
+// absolute deadline between proof queries as well as at acceptance.
+func obProofContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func obProofWarnings(ctx context.Context, q mysqlQuery, warnings *int) error {
+	if err := obProofContextErr(ctx); err != nil {
+		return err
+	}
+	return q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(warnings)
+}
+
 func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error) {
 	var route OBRoute
 	var proxy obNullUint64
 	var count, warnings int
+	if err := obProofContextErr(ctx); err != nil {
+		return OBRoute{}, obIdentityError(ctx, stage, err)
+	}
 	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy); err != nil || count != 1 || route.Backend == 0 {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
-	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil || warnings != 0 {
+	if err := obProofWarnings(ctx, q, &warnings); err != nil || warnings != 0 {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
 	route.Proxy = uint64(proxy)
@@ -180,6 +203,9 @@ type obTxBinding struct {
 // QueryRow would silently accept a second match (including a user variable
 // or a LIKE wildcard match). Require exactly one row and one result set.
 func obBindingRow(ctx context.Context, q mysqlQuery, query string, dest ...any) error {
+	if err := obProofContextErr(ctx); err != nil {
+		return err
+	}
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return err
@@ -207,7 +233,7 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 		return b, err
 	}
 	var warnings int
-	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil {
+	if err := obProofWarnings(ctx, q, &warnings); err != nil {
 		return b, err
 	}
 	if warnings != 0 {

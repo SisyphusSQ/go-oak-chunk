@@ -1284,6 +1284,14 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if probeErr == nil && route.Proxy != 0 {
 		_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
 	}
+	// A driver may return valid-looking evidence after the last query's
+	// deadline. Only the hard write fence applies here: a soft stop still
+	// permits timely proof of rollback, including after a failed DELETE.
+	if probeErr == nil {
+		if cause := obProofContextErr(j.writeCtx); cause != nil {
+			probeErr = obIdentityError(j.writeCtx, "ob_tx_commit_route", cause)
+		}
+	}
 	j.routeElapsed = time.Since(proofStart)
 	if probeErr == nil {
 		j.structureStage = ""
