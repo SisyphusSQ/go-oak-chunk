@@ -56,6 +56,7 @@ func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJ
 // same snapshot. Invalidate cached proof only after all receipts are durable.
 type obBudgetRound struct {
 	alreadyRefreshed, refresh bool
+	forbidLockRetry           bool
 }
 
 func (r *obRun) finishBudget(ctx context.Context, round obBudgetRound) error {

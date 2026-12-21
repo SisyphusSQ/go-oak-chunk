@@ -171,6 +171,7 @@ const (
 )
 
 type obTxBinding struct {
+	reason    string
 	isolation sql.IsolationLevel
 	backend   uint64
 	txID      uint64
@@ -185,13 +186,16 @@ func obBindingRow(ctx context.Context, q mysqlQuery, query string, dest ...any) 
 	}
 	defer rows.Close()
 	if !rows.Next() {
+		if rows.Err() == nil {
+			return errOBBindingRows
+		}
 		return errors.Join(ErrIdentity, rows.Err())
 	}
 	if err = rows.Scan(dest...); err != nil {
 		return err
 	}
 	if rows.Next() || rows.NextResultSet() {
-		return ErrIdentity
+		return errOBBindingRows
 	}
 	return rows.Err()
 }
@@ -206,7 +210,12 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil {
 		return b, err
 	}
-	if warnings != 0 || b.backend == 0 {
+	if warnings != 0 {
+		b.reason = "warnings"
+		return b, ErrIdentity
+	}
+	if b.backend == 0 {
+		b.reason = "backend_missing"
 		return b, ErrIdentity
 	}
 	switch strings.ToUpper(name) {
@@ -217,25 +226,38 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 	case "SERIALIZABLE":
 		b.isolation = sql.LevelSerializable
 	default:
+		b.reason = "isolation_unsupported"
 		return b, ErrIdentity
 	}
 	want := "0"
 	if active {
-		if b.txID == 0 || state != "ACTIVE" {
+		if b.txID == 0 {
+			b.reason = "tx_missing"
+			return b, ErrIdentity
+		}
+		if state != "ACTIVE" {
+			b.reason = "inactive"
 			return b, ErrIdentity
 		}
 		want = "1"
 	} else if b.txID != 0 || state != "" {
+		b.reason = "not_idle"
 		return b, ErrIdentity
 	}
 
 	// ODP also lists user variables. Only the read-only session system variable is evidence.
-	var variable, value, source, modified, flags string
+	var variable, source, modified, flags string
+	var value sql.NullString
 	if err := obBindingRow(ctx, q, obTxMarkerSQL, &variable, &value, &source, &modified, &flags); err != nil {
 		return b, err
 	}
-	if variable != "ob_proxy_set_trx_executed" || value != want || source != "sys var" ||
+	if !value.Valid || value.String != want {
+		b.reason = "marker_value"
+		return b, ErrIdentity
+	}
+	if variable != "ob_proxy_set_trx_executed" || source != "sys var" ||
 		strings.Join(strings.Fields(flags), " ") != "&& invisible && session_scope && readonly" {
+		b.reason = "marker_metadata"
 		return b, ErrIdentity
 	}
 	return b, nil
@@ -244,15 +266,34 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 func obIdleIsolation(ctx context.Context, c *sql.Conn) (sql.IsolationLevel, error) {
 	b, err := readOBBinding(ctx, c, false)
 	if err != nil {
-		return 0, obIdentityError(ctx, "ob_tx_binding", err)
+		return 0, b.failure(ctx, "ob_tx_binding", err)
 	}
 	return b.isolation, nil
 }
 
 func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string) (uint64, error) {
 	b, err := readOBBinding(ctx, j.tx, true)
-	if err != nil || b.isolation != j.isolation || backend != 0 && b.backend != backend || j.txID != 0 && b.txID != j.txID {
-		return 0, obIdentityError(ctx, stage, err)
+	switch {
+	case err != nil:
+	case b.isolation != j.isolation:
+		b.reason = "isolation_changed"
+	case backend != 0 && b.backend != backend:
+		b.reason = "backend_changed"
+	case j.txID != 0 && b.txID != j.txID:
+		b.reason = "tx_changed"
+	}
+	if err != nil || b.reason != "" {
+		switch {
+		case stage == "ob_tx_commit_route":
+			j.bindingPoint = "after_delete"
+		case j.guardEntered:
+			j.bindingPoint = "after_permit"
+		case backend == 0:
+			j.bindingPoint = "after_pin"
+		default:
+			j.bindingPoint = "after_safety"
+		}
+		return 0, b.failure(ctx, stage, err)
 	}
 	j.txID = b.txID
 	return b.backend, nil

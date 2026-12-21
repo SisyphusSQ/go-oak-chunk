@@ -24,9 +24,10 @@ type obExplainKey struct {
 }
 
 type obRun struct {
-	req   OBRequest
-	conns []*sql.Conn
-	hooks OBHooks
+	diagnostic OBPartitionDiagnosticV1
+	req        OBRequest
+	conns      []*sql.Conn
+	hooks      OBHooks
 	// Shared local lifecycle only. OB never uses a MySQL advisory lock.
 	control          mysqlRun
 	now              func() time.Time
@@ -37,6 +38,8 @@ type obRun struct {
 	lockWait         obLockWaitBudget
 	txLimit          time.Duration
 	refreshedWave    bool
+	recovery         *obRecovery
+	coalesce         bool
 	releaseBudget    func(context.Context, Batch, bool) error
 }
 
@@ -323,6 +326,8 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
+	bindingPoint    string
+	budgetAt        time.Time
 	waveIDs         map[uint64]bool
 	tx              *sql.Tx
 	writeCtx        context.Context
@@ -1294,6 +1299,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if err == nil {
 		err = r.control.checkTime(ctx)
 		if err == nil && !j.canCommit(ctx, time.Now()) {
+			j.budgetAt = time.Now()
 			err = ErrOBCommitBudget
 		}
 	}
@@ -1421,6 +1427,9 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 	}
 	peerStopped := false
 	release, terminal := r.lockWaitCandidate(jobs)
+	if round.forbidLockRetry {
+		release, terminal = nil, false
+	}
 	budget := r.budgetCandidate(jobs)
 	terminalBudgetStop := round.alreadyRefreshed && budget != nil
 	// A known stop permits prefix settlement. An unverified route, lost

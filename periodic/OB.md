@@ -126,6 +126,49 @@ The observer receives no SQL, bindings, keys or partition identifiers. Timing sp
 | `receipt_wait` | Time from writer completion to ordered settlement |
 | `receipt` | One commit receipt or deferred evidence callback |
 
+### Optional independent partition capabilities (V1)
+
+Existing callers retain the shared one-refresh policy. A new executor can opt in
+once before Run, after installing both atomic wave hooks, ReleaseAgedBatch
+and SetCommitBudgetRelease. Use 2–8 writers, NextNumber 1, no resume cursors,
+zero confirmed rows and no external history or handoff offset. Treat refusal
+of any required capability as a configuration error and discard the runner.
+
+```go
+type recoveryV1 interface {
+    SetPartitionRecoveryV1(periodic.OBConfirmRecovery, func(context.Context, []periodic.Batch) error) bool
+}
+v1, ok := runner.(recoveryV1)
+if !ok || !v1.SetPartitionRecoveryV1(confirmDurableDrain, undoLocalHolds) {
+    return errors.New("partition recovery V1 unavailable")
+}
+```
+
+BeforeBatch can acquire a provisional local hold. Until BeforeStatementWave
+starts, undoLocalHolds must balance exactly the ordered holds presented after
+verified rollback. A registration attempt permanently spends its numbers.
+A failed undo or confirm (including panic or expired context) returns
+ErrOBRecoveryUnconfirmed, Frozen and Unconfirmed. Do not replay or manufacture
+a pending reservation. Wait for all writers and reconcile the original ledger.
+
+confirmDurableDrain receives the one-based event, stop reason, ordered batches,
+aligned effects, confirmed rows and next batch number. Verify each against
+the actual permits and successful receipts, including committed siblings.
+NoWrite and RolledBack release reservations without advancing cursors. Empty
+reason proposes a restart. A nonempty reason stops after settlement. Limits
+in priority order are total (8 recoveries), rate (4 per rolling 300 seconds),
+consecutive (3 until a separate successful flush). A drain spans at most one
+batch per slot, including the final event. Backoff takes 250, 500 or 1000 ms
+after closing all transactions. Cancellation can still prevent a proposed
+restart. Never retry ambiguous transactions, joined errors or receipt gaps.
+
+SetPartitionCoalescingV1 independently polls a bounded snapshot of ready events
+after a receipt flush. SetPartitionDiagnosticV1 observes redacted categories
+and optional durations. The oldest transaction and earliest deadline can refer
+to different slots. A diagnostic number with registered=false is not a permit.
+InitializationBindingReason gives a redacted reason on the original init error.
+These observers do not authorize execution or affect recovery.
+
 ### Shared safety contract
 
 Callbacks are serialized. BeforeStatement must atomically reserve the proposed limit, register the number and recheck the current lease, cutoff, approval, cancellation and window. Return a matching StatementPermit only after durable registration and authorization. Preparation alone never allows writing. Each short transaction rechecks the pinned identity, safety constraints and table/index/tablet shape, then applies the original filters and window to the exact candidate keys. No transaction is retried internally.
@@ -160,3 +203,9 @@ GO_OAK_CHUNK_INTEGRATION_TEST=0 GOPROXY=off GOWORK=off go vet -mod=readonly ./pe
 ```
 
 For OBPartition, each CHAR or VARCHAR primary-key component may declare up to 1024 bytes. Binary components retain the 512-byte limit. For OBTime (non-partitioned secondary time index), 1–8 non-null primary-key columns are supported with 512 bytes per CHAR/VARCHAR/BINARY/VARBINARY component and 2048 bytes total across non-integer primary-key components (aligned with MySQLTime). Cursor and DELETE bindings must fit both the declared octet length and character width. OBPrimary still requires one integer key.
+
+After the run finishes, the optional method
+`PartitionRecoveryStatsV1() (int, bool, bool, bool)` returns actual restarts
+and the total, rolling-window and consecutive limit flags, respectively.
+Multiple limits may apply at once. A confirmed drain interrupted during
+backoff counts as a confirmation only. Before completion all values are zero.

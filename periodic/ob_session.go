@@ -29,9 +29,10 @@ var obRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-OceanBase(_CE)?-v4\.
 
 // Capture only the failed check and driver number. Never retain driver text.
 type obIdentityFailure struct {
-	stage  string
-	number uint16
-	cause  error
+	binding string
+	stage   string
+	number  uint16
+	cause   error
 }
 
 func (e *obIdentityFailure) Error() string { return e.cause.Error() }

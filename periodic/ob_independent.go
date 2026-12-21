@@ -21,6 +21,7 @@ type obPipeline struct {
 	parts         []string
 	free          []int
 	ready, issued []*obTurn
+	tentative     []*obTurn
 	aged          []*obJob
 	age           time.Duration
 	events        chan *obTurn
@@ -37,6 +38,8 @@ type obPipeline struct {
 type obTurn struct {
 	obJob
 	slot                         int
+	preparedAt                   time.Time
+	queued, permit               time.Duration
 	op                           context.Context
 	cancel                       context.CancelFunc
 	writing                      bool
@@ -74,7 +77,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		if err := p.fill(ctx); err != nil {
 			return p.drain(ctx, err)
 		}
-		if p.running == 0 {
+		if p.running == 0 && len(p.issued) == 0 && len(p.ready) == 0 {
 			if r.req.Remaining.Rows != nil && out.CommittedRows-r.req.Confirmed >= *r.req.Remaining.Rows {
 				out.Reason = oak.ControlledBudgetReached
 			} else {
@@ -84,14 +87,22 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		}
 		// Coalesce only work already ready. Never wait for all readers, all
 		// pinned transactions or an unrelated later receipt to line up.
-		p.receive()
-		for len(p.events) > 0 {
+		if !p.flushable() && len(p.ready) == 0 && !p.halt.Load() {
+			if p.running == 0 {
+				p.out.Frozen = true
+				return p.drain(ctx, ErrReceipt)
+			}
 			p.receive()
 		}
+		p.receiveReady()
+		didFlush := p.flushable()
 		if !p.halt.Load() {
 			if err := p.flush(ctx); err != nil {
 				return p.drain(ctx, err)
 			}
+		}
+		if p.coalesce && didFlush {
+			p.receiveReady()
 		}
 		if !p.halt.Load() && readCtx.Err() == nil {
 			p.admit(ctx)
@@ -108,6 +119,14 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 	}
 }
 
+func (p *obPipeline) flushable() bool {
+	return len(p.issued) > 0 && !p.issued[0].finished.IsZero() && p.issued[0].err == nil
+}
+func (p *obPipeline) receiveReady() {
+	for n := len(p.events); n > 0; n-- {
+		p.receive()
+	}
+}
 func (p *obPipeline) fill(ctx context.Context) error {
 	l := p.req.Remaining
 	n := min(len(p.parts), len(p.free))
@@ -181,7 +200,8 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	// another writer skip validation based on a still-pending result.
 	t.catalog = p.catalogStart()
 	t.op, t.cancel, t.err = p.obPrepareTx(ctx, &t.obJob, !t.catalog.IsZero())
-	t.prepare = time.Since(started)
+	t.preparedAt = time.Now()
+	t.prepare = t.preparedAt.Sub(started)
 }
 
 func (p *obPipeline) write(t *obTurn) {
@@ -266,36 +286,57 @@ func (p *obPipeline) admit(ctx context.Context) {
 	}
 	jobs := make([]*obJob, len(p.ready))
 	ops := make([]context.Context, len(p.ready))
+	// BeforeBatch may acquire a local hold, but only the wave hook can register.
+	issue := p.out
+	if p.recovery != nil {
+		tmp := *p.out
+		issue = &tmp
+	}
 	for i, t := range p.ready {
 		if p.halt.Load() {
 			return
 		}
 		t.phase = "prepare"
-		if p.out.NextNumber == math.MaxInt {
+		if issue.NextNumber == math.MaxInt {
 			t.err = ErrBudget
 		} else {
-			t.err = p.issueOBJob(ctx, &t.obJob, p.out)
+			t.err = p.issueOBJob(ctx, &t.obJob, issue)
 		}
 		if t.err != nil {
+			p.out.NextNumber = issue.NextNumber
+			p.tentative = nil
 			p.halt.Store(true)
 			return
+		}
+		if p.recovery != nil {
+			p.tentative = append(p.tentative, t)
 		}
 		jobs[i], ops[i] = &t.obJob, t.op
 	}
 	if p.halt.Load() {
 		return
 	}
+	p.tentative = nil
+	p.out.NextNumber = issue.NextNumber
 	deadline := obEarliestDeadline(ops)
+	start := time.Now()
 	if err := p.registerOBWave(ctx, jobs, deadline); err != nil {
 		p.ready[0].err = err
 		p.halt.Store(true)
 		return
 	}
+	for _, t := range p.ready {
+		t.queued = start.Sub(t.preparedAt)
+		t.permit = time.Since(start)
+	}
 	// All reservations in this subset were registered together. Keep them
 	// behind earlier in-flight receipts even if their writes never start.
 	if p.hooks.ReleaseAgedBatch != nil {
-		if age, stale := p.agedWave(jobs, deadline); stale {
-			p.age, p.aged = age, jobs
+		if age, stale := p.agedWave(jobs, deadline); stale || p.recovery != nil && p.halt.Load() {
+			if stale {
+				p.reportAge(deadline)
+			}
+			p.age, p.aged = max(age, time.Nanosecond), jobs
 			p.halt.Store(true)
 			return
 		}
@@ -325,6 +366,9 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	jobs := p.collect(prefix)
 	if err := p.obSettle(ctx, jobs, p.out); err != nil {
 		return err
+	}
+	if p.recovery != nil && !p.halt.Load() {
+		p.recovery.streak = 0
 	}
 	for _, t := range prefix {
 		p.retire(t, true)
@@ -362,7 +406,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			if t.cancel != nil {
 				t.cancel()
 			}
-			if t.batch.Number != 0 && t.err == nil && len(p.aged) == 0 {
+			if t.batch.Number != 0 && t.err == nil && len(p.aged) == 0 && len(p.tentative) == 0 {
 				t.peerStopped, t.err = true, ErrBeforeStatement
 			}
 			if t.err != nil {
@@ -377,6 +421,18 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			p.stopReads()
 		}
 		p.receive()
+	}
+	if len(p.tentative) > 0 {
+		// A failed sibling blocks retries, but cannot turn a clean provisional
+		// rollback into a registration. Undo depends only on these local holds.
+		if slices.ContainsFunc(p.tentative, func(t *obTurn) bool { return t.err != nil || t.effect != NoWrite }) {
+			p.out.Frozen = true
+			p.out.Ack = Unconfirmed
+			prior = errors.Join(prior, ErrOBRecoveryUnconfirmed)
+		} else if err := p.undoTentative(ctx); err != nil {
+			prior = errors.Join(prior, err)
+			p.blocked.Store(true)
+		}
 	}
 	// Never issue no-write receipts after a failed rollback or an
 	// unverified peer. Preserve every registration for reconciliation.
@@ -400,6 +456,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			jobs = append(jobs, t.obJob)
 		}
 	}
+	p.reportFailures(jobs)
 	// Cancellation stops new work, not receipts for transactions that
 	// already committed. Only an actual earlier receipt gap defers them.
 	var gap error
@@ -407,6 +464,20 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		gap = prior
 	}
 	round := obBudgetRound{alreadyRefreshed: p.refreshedWave}
+	aged := p.aged
+	limit := ""
+	pure := false
+	if p.recovery != nil {
+		// Classify the entire drain before assigning a terminal release. Mixed
+		// failures can settle a prefix but cannot spend a restart.
+		pure = prior == nil && p.readCtx.Err() == nil && p.control.checkTime(ctx) == nil && !p.blocked.Load() && !p.out.Frozen && (p.budgetCandidate(jobs) != nil ||
+			len(aged) > 0 && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect != Committed || j.err != nil || !j.registeredBudgetJob() }))
+		if pure {
+			limit = p.recovery.limit(p.currentTime())
+		}
+		round.alreadyRefreshed = pure && limit != ""
+		round.forbidLockRetry = len(aged) > 0
+	}
 	err := p.obSettleAfter(ctx, jobs, p.out, gap, &round)
 	if len(p.aged) != 0 {
 		if p.out.Frozen || p.blocked.Load() || err != nil && p.out.Ack != Durable {
@@ -419,11 +490,26 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		err = p.ackAgedWave(ctx, p.aged, p.age, p.out, &round, err)
 		p.aged = nil
 	}
+	if pure && (err == nil || err == ErrOBCommitBudget || err == ErrOBTransactionBudget) {
+		if confirmErr := p.confirmDrain(ctx, jobs, aged, limit); confirmErr != nil {
+			return confirmErr
+		}
+	}
 	if err != nil {
 		return err
 	}
-	if err = p.finishBudget(ctx, round); err != nil {
-		return err
+	if p.recovery == nil {
+		if err = p.finishBudget(ctx, round); err != nil {
+			return err
+		}
+	} else if round.refresh && !pure {
+		if stop := p.control.checkTime(ctx); stop != nil {
+			return stop
+		}
+		if stop := p.readCtx.Err(); stop != nil {
+			return stop
+		}
+		return ErrBeforeStatement
 	}
 	if prior != nil {
 		return prior
@@ -436,5 +522,8 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	}
 	p.ready, p.issued = nil, nil
 	p.rate.discard()
+	if pure && round.refresh {
+		return p.resumeBudget(ctx)
+	}
 	return p.afterLockWait(ctx, jobs)
 }
