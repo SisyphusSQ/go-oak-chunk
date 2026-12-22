@@ -24,10 +24,12 @@ type obExplainKey struct {
 }
 
 type obRun struct {
-	diagnostic OBPartitionDiagnosticV1
-	req        OBRequest
-	conns      []*sql.Conn
-	hooks      OBHooks
+	diagnostic     OBPartitionDiagnosticV1
+	diagnosticV2   OBPartitionDiagnosticV2
+	lastCacheClear string
+	req            OBRequest
+	conns          []*sql.Conn
+	hooks          OBHooks
 	// Shared local lifecycle only. OB never uses a MySQL advisory lock.
 	control          mysqlRun
 	now              func() time.Time
@@ -58,13 +60,24 @@ func (r *obRun) catalogCheckDue() bool {
 }
 
 func (r *obRun) backendSafetyFresh(backend uint64) bool {
+	fresh, _, _ := r.backendSafetyStatus(backend)
+	return fresh
+}
+
+func (r *obRun) backendSafetyStatus(backend uint64) (bool, string, string) {
 	if r.req.CatalogRecheckInterval <= 0 || backend == 0 {
-		return false
+		return false, "disabled", "unknown"
 	}
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
 	last, ok := r.verifiedBackends[backend]
-	return ok && r.currentTime().Sub(last) < r.req.CatalogRecheckInterval
+	if !ok {
+		return false, "miss", r.lastCacheClear
+	}
+	if r.currentTime().Sub(last) >= r.req.CatalogRecheckInterval {
+		return false, "expired", r.lastCacheClear
+	}
+	return true, "hit", r.lastCacheClear
 }
 
 func (r *obRun) markBackendSafetyVerified(backend uint64) {
@@ -327,6 +340,8 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 
 type obJob struct {
 	bindingPoint    string
+	proof           obBindingProof
+	previousBackend uint64
 	budgetAt        time.Time
 	waveIDs         map[uint64]bool
 	tx              *sql.Tx
@@ -646,7 +661,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
 		// Refuse an outstanding SET TRANSACTION instead of overwriting it.
-		j.isolation, err = obIdleIsolation(op, j.conn)
+		j.isolation, err = j.idleIsolation(op)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
 			return op, cancel, err
@@ -835,7 +850,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	}
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
-		j.isolation, err = obIdleIsolation(op, j.conn)
+		j.isolation, err = j.idleIsolation(op)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
 			return op, cancel, err
@@ -887,7 +902,10 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		j.structureStage = "ob_backend_mismatch"
 		return op, cancel, sessionError(op, ErrIdentity)
 	}
-	if r.req.CatalogRecheckInterval <= 0 || !r.backendSafetyFresh(route.Backend) {
+	fresh, cache, clearReason := r.backendSafetyStatus(route.Backend)
+	j.proof.cache, j.proof.clear = cache, clearReason
+	j.proof.previous = compareOB(j.previousBackend != 0, route.Backend == j.previousBackend)
+	if !fresh {
 		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
 		if err != nil {
 			var detail *obIdentityFailure

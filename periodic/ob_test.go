@@ -169,7 +169,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			return row("ob_compatibility_mode", "MYSQL")
 		case q == obTxStateSQL:
 			backend := id
-			if pinned && f.fault == "switch" {
+			if pinned && (f.fault == "switch" || f.fault == "switch_drop") {
 				backend += 10
 			}
 			if pinned && f.fault == "duplicate_backend" {
@@ -211,7 +211,15 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				txid = 0
 			case "ended_tx":
 				state = ""
-			case "tx_changed":
+			case "probe_backend_both":
+				if inTx && probes > 0 {
+					backend++
+				}
+			case "probe_iso_both":
+				if inTx && probes > 0 {
+					name = "REPEATABLE-READ"
+				}
+			case "tx_changed", "probe_tx_both":
 				if inTx && probes > 0 {
 					txid++
 				}
@@ -231,6 +239,25 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				val = "1"
 			}
 			v := []driver.Value{"ob_proxy_set_trx_executed", val, "sys var", "cold modified vars", " && invisible && session_scope && readonly"}
+			if inTx && probes > 0 {
+				switch f.fault {
+				case "probe_null":
+					v[1] = nil
+				case "probe_zero", "probe_tx_both", "probe_backend_both", "probe_iso_both":
+					v[1] = "0"
+				case "probe_other":
+					v[1] = "01"
+				case "probe_wrongrow":
+					v[0] = "obXproxyXsetXtrxXexecuted"
+					v[1] = "0"
+					v[2] = "user var"
+					v[3] = "private"
+				case "probe_duplicate":
+					return mysqlRows(columns, v, v), nil
+				case "probe_late":
+					return nil, &mysql.MySQLError{Number: 4012, Message: "private"}
+				}
+			}
 			switch f.fault {
 			case "pending_transaction":
 				v[1] = "1"
@@ -342,7 +369,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 					}
 				}
 			}
-			if pinned && f.fault == "switch" {
+			if pinned && (f.fault == "switch" || f.fault == "switch_drop") {
 				backend += 10
 			}
 			proxy := int64(0)
@@ -354,7 +381,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			if pinned && f.fault == "duplicate_backend" {
 				return row("5.7.25-OceanBase_CE-v4.3.5.6", int64(1002), "test@%", "app", int64(11), int64(1), "")
 			}
-			if pinned && f.fault == "switch" {
+			if pinned && (f.fault == "switch" || f.fault == "switch_drop") {
 				return row("5.7.25-OceanBase_CE-v4.3.5.6", int64(1002), "test@%", "app", id+10, int64(1), "")
 			}
 			tenant := int64(1002)
@@ -394,7 +421,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 		case q == "SELECT CURRENT_USER()":
 			return row("test@%")
 		case q == obPlanSafetyQuery:
-			if inTx && f.fault == "safety_drops_marker" {
+			if inTx && (f.fault == "safety_drops_marker" || f.fault == "switch_drop") {
 				markerDropped = true
 			}
 			if (f.fault == "trigger" && len(f.calls) > 0) || (f.fault == "trigger_intx" && inTx) {

@@ -108,6 +108,7 @@ func (r *obRun) refreshBudget() {
 	defer r.metaMu.Unlock()
 	r.catalogCheckedAt = time.Time{}
 	clear(r.verifiedBackends)
+	r.lastCacheClear = "budget"
 	clear(r.explainCheckedAt)
 }
 

@@ -41,7 +41,7 @@ type OBPartitionDiagnosticV1 = func(point, reason string, batch, slot, deadlineS
 func (r *obRun) SetPartitionDiagnosticV1(fn OBPartitionDiagnosticV1) bool {
 	r.control.mu.Lock()
 	defer r.control.mu.Unlock()
-	if fn == nil || r.control.started.Load() || r.diagnostic != nil || !r.req.IndependentPartitions {
+	if fn == nil || r.control.started.Load() || r.diagnostic != nil || r.diagnosticV2 != nil || !r.req.IndependentPartitions {
 		return false
 	}
 	r.diagnostic = fn
@@ -49,7 +49,7 @@ func (r *obRun) SetPartitionDiagnosticV1(fn OBPartitionDiagnosticV1) bool {
 }
 
 func (p *obPipeline) report(t *obTurn, point, reason string, n, deadlineSlot int, at, deadline time.Time) {
-	if p.diagnostic == nil {
+	if p.diagnostic == nil && p.diagnosticV2 == nil {
 		return
 	}
 	defer func() { _ = recover() }()
@@ -76,10 +76,18 @@ func (p *obPipeline) report(t *obTurn, point, reason string, n, deadlineSlot int
 			m["route"] = t.routeElapsed
 		}
 	}
+	if p.diagnosticV2 != nil {
+		var proof map[string]string
+		if reason != "budget" {
+			proof = t.proof.fields()
+		}
+		p.diagnosticV2(point, reason, n, t.slot+1, deadlineSlot, t.guardEntered, m, proof)
+		return
+	}
 	p.diagnostic(point, reason, n, t.slot+1, deadlineSlot, t.guardEntered, m)
 }
 func (p *obPipeline) reportAge(deadline time.Time) {
-	if p.diagnostic == nil {
+	if p.diagnostic == nil && p.diagnosticV2 == nil {
 		return
 	}
 	oldest := p.ready[0]
@@ -95,7 +103,7 @@ func (p *obPipeline) reportAge(deadline time.Time) {
 	p.report(oldest, "before_delete", "budget", oldest.batch.Number, slot, time.Now(), deadline)
 }
 func (p *obPipeline) reportFailures(jobs []obJob) {
-	if p.diagnostic == nil {
+	if p.diagnostic == nil && p.diagnosticV2 == nil {
 		return
 	}
 	turns := append(p.issued[:len(p.issued):len(p.issued)], p.ready...)

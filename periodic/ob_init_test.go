@@ -219,22 +219,39 @@ func TestOBBatchCatalogPreservesErrorNumber(t *testing.T) {
 
 func TestOBBatchCatalogSeparateBudget(t *testing.T) {
 	f := obWriters(t, 2, true)
-	f.req.Remaining.Statement = 120 * time.Millisecond
 	runner, _, err := f.engine.NewBoundRun(context.Background(), f.conns, f.req, f.hooks)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.probe = func(id int64, q string, in bool) error {
-		if !in && q == obIndexIDSQL {
-			time.Sleep(75 * time.Millisecond)
+	// Observe each writer's actual contexts instead of sleeping inside a
+	// short wall-clock budget. A pin needs a fresh, full statement budget
+	// after the catalog read has finished and its context was canceled.
+	var pins atomic.Int32
+	budget := f.req.Remaining.Statement
+	start := time.Now()
+	configureOBDrivers(t, f, func(_ uint64, script *mysqlScript) {
+		var catalog context.Context
+		var observed time.Time
+		script.observeSQL = func(ctx context.Context, query string) {
+			switch {
+			case query == obIndexIDSQL:
+				catalog, observed = ctx, time.Now()
+				if end, ok := catalog.Deadline(); !ok || end.Before(start.Add(budget)) || end.After(observed.Add(budget)) {
+					t.Error("missing catalog statement budget")
+				}
+			case strings.HasSuffix(query, "LIMIT 0 FOR UPDATE"):
+				deadline, timed := ctx.Deadline()
+				if catalog == nil || !errors.Is(catalog.Err(), context.Canceled) ||
+					!timed || deadline.Before(observed.Add(budget)) || deadline.After(time.Now().Add(budget)) {
+					t.Error("transaction did not get a new budget after catalog recheck")
+				}
+				catalog = nil
+				pins.Add(1)
+			}
 		}
-		if in && strings.HasSuffix(q, "LIMIT 0 FOR UPDATE") {
-			time.Sleep(75 * time.Millisecond)
-		}
-		return nil
-	}
+	})
 	out, err := runner.Run(context.Background())
-	if err != nil || out.ConfirmedRows != 4 || f.commits.Load() != 4 {
+	if err != nil || pins.Load() != 4 || out.ConfirmedRows != 4 || f.commits.Load() != 4 {
 		t.Fatalf("expected separate catalog/tx budgets to succeed: out=%+v err=%v", out, err)
 	}
 }

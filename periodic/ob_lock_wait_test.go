@@ -186,6 +186,9 @@ func TestOBLockWaitBudget(t *testing.T) {
 		r.lockWait.limit("p1", 600) != 300 || r.lockWait.limit("p1", 50) != 50 || r.lockWait.limit("p2", 600) != 600 {
 		t.Fatal("backoff, checks or per-partition page ceiling")
 	}
+	if fresh, status, reason := r.backendSafetyStatus(1); fresh || status != "miss" || reason != "lock_wait" {
+		t.Fatal(fresh, status, reason)
+	}
 	for i := 1; i <= 10; i++ {
 		if err = r.afterLockWait(context.Background(), []obJob{{part: "p1", effect: Committed}}); err != nil {
 			t.Fatal(err)

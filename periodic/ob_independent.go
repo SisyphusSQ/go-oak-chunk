@@ -17,27 +17,29 @@ import (
 // exclusive access to the job, including the pinned transaction.
 type obPipeline struct {
 	*obRun
-	out           *OBResult
-	parts         []string
-	free          []int
-	ready, issued []*obTurn
-	tentative     []*obTurn
-	aged          []*obJob
-	age           time.Duration
-	events        chan *obTurn
-	running       int
-	reserved      int64
-	rate          obRate
-	halt, blocked atomic.Bool
-	readCtx       context.Context
-	stopReads     context.CancelFunc
-	rateCtx       context.Context
-	stopRate      context.CancelFunc
+	out                 *OBResult
+	parts               []string
+	free                []int
+	lastPreparedBackend []uint64
+	ready, issued       []*obTurn
+	tentative           []*obTurn
+	aged                []*obJob
+	age                 time.Duration
+	events              chan *obTurn
+	running             int
+	reserved            int64
+	rate                obRate
+	halt, blocked       atomic.Bool
+	readCtx             context.Context
+	stopReads           context.CancelFunc
+	rateCtx             context.Context
+	stopRate            context.CancelFunc
 }
 
 type obTurn struct {
 	obJob
 	slot                         int
+	preparedOK                   bool
 	preparedAt                   time.Time
 	queued, permit               time.Duration
 	op                           context.Context
@@ -51,7 +53,7 @@ type obTurn struct {
 func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) error {
 	n := len(r.conns)
 	p := &obPipeline{obRun: r, out: out, parts: slices.Clone(r.req.Plan.Partitions),
-		events: make(chan *obTurn, n), free: make([]int, n)}
+		events: make(chan *obTurn, n), free: make([]int, n), lastPreparedBackend: make([]uint64, n)}
 	p.readCtx, p.stopReads = context.WithCancel(readCtx)
 	defer p.stopReads()
 	for i := range p.free {
@@ -145,7 +147,7 @@ func (p *obPipeline) fill(ctx context.Context) error {
 		p.reserved += int64(limit)
 		credit -= int64(limit)
 		t := &obTurn{slot: slot, obJob: obJob{
-			part: part, conn: p.conns[slot], writer: p.req.Writers[slot],
+			part: part, conn: p.conns[slot], writer: p.req.Writers[slot], previousBackend: p.lastPreparedBackend[slot],
 			limit: limit, phase: "select", effect: NoWrite,
 		}}
 		var after *Cursor
@@ -200,6 +202,7 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	// another writer skip validation based on a still-pending result.
 	t.catalog = p.catalogStart()
 	t.op, t.cancel, t.err = p.obPrepareTx(ctx, &t.obJob, !t.catalog.IsZero())
+	t.preparedOK = t.err == nil
 	t.preparedAt = time.Now()
 	t.prepare = t.preparedAt.Sub(started)
 }
@@ -236,6 +239,11 @@ func (p *obPipeline) receive() {
 		t.finished = t.wroteAt
 		p.observeWrite(&t.obJob)
 		return
+	}
+	// Only a completed prepare establishes this slot's baseline. It is
+	// independent of both the catalog cache and the durable commit prefix.
+	if t.preparedOK {
+		p.lastPreparedBackend[t.slot] = t.writer.OBRoute.Backend
 	}
 	p.observePhase("candidate", t.candidate)
 	if t.throttle > 0 {

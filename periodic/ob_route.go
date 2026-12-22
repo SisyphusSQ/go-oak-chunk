@@ -194,10 +194,12 @@ const (
 )
 
 type obTxBinding struct {
-	reason    string
-	isolation sql.IsolationLevel
-	backend   uint64
-	txID      uint64
+	observed, expectedState bool
+	marker                  obMarkerProof
+	reason                  string
+	isolation               sql.IsolationLevel
+	backend                 uint64
+	txID                    uint64
 }
 
 // QueryRow would silently accept a second match (including a user variable
@@ -244,6 +246,8 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 		b.reason = "backend_missing"
 		return b, ErrIdentity
 	}
+	b.observed = obProofContextErr(ctx) == nil
+	b.expectedState = (active && state == "ACTIVE") || (!active && state == "")
 	switch strings.ToUpper(name) {
 	case "READ-COMMITTED":
 		b.isolation = sql.LevelReadCommitted
@@ -277,12 +281,16 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 	if err := obBindingRow(ctx, q, obTxMarkerSQL, &variable, &value, &source, &modified, &flags); err != nil {
 		return b, err
 	}
+	flags = strings.Join(strings.Fields(flags), " ")
+	if b.observed && obProofContextErr(ctx) == nil {
+		b.marker = classifyOBMarker(variable, value, source, modified, flags)
+	}
 	if !value.Valid || value.String != want {
 		b.reason = "marker_value"
 		return b, ErrIdentity
 	}
 	if variable != "ob_proxy_set_trx_executed" || source != "sys var" ||
-		strings.Join(strings.Fields(flags), " ") != "&& invisible && session_scope && readonly" {
+		flags != "&& invisible && session_scope && readonly" {
 		b.reason = "marker_metadata"
 		return b, ErrIdentity
 	}
@@ -290,8 +298,13 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 }
 
 func obIdleIsolation(ctx context.Context, c *sql.Conn) (sql.IsolationLevel, error) {
-	b, err := readOBBinding(ctx, c, false)
+	return (&obJob{conn: c}).idleIsolation(ctx)
+}
+
+func (j *obJob) idleIsolation(ctx context.Context) (sql.IsolationLevel, error) {
+	b, err := readOBBinding(ctx, j.conn, false)
 	if err != nil {
+		j.proof.observe(b, 0, 0, sql.LevelDefault)
 		return 0, b.failure(ctx, "ob_tx_binding", err)
 	}
 	return b.isolation, nil
@@ -309,6 +322,7 @@ func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string
 		b.reason = "tx_changed"
 	}
 	if err != nil || b.reason != "" {
+		j.proof.observe(b, backend, j.txID, j.isolation)
 		switch {
 		case stage == "ob_tx_commit_route":
 			j.bindingPoint = "after_delete"

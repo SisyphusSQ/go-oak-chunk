@@ -125,9 +125,12 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 	}
 	// Readers and writers have joined. Force fresh checks even if a shared
 	// catalog recheck interval is still valid.
+	r.metaMu.Lock()
 	r.catalogCheckedAt = time.Time{}
 	clear(r.verifiedBackends)
+	r.lastCacheClear = "lock_wait"
 	clear(r.explainCheckedAt)
+	r.metaMu.Unlock()
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
