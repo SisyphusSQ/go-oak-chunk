@@ -15,15 +15,27 @@ import (
 
 func TestOBProxySafetySamplingScope(t *testing.T) {
 	f := obWriters(t, 2, true)
-	var inside, outside atomic.Int32
+	var inside, outside, tableInside, tableOutside atomic.Int32
 	const hint = "/*+ DYNAMIC_SAMPLING(0) */ "
 	if strings.Contains(planSafetyQuery, "DYNAMIC_SAMPLING") {
 		t.Fatal("OceanBase hint reached MySQL")
 	}
 	f.probe = func(_ int64, q string, inTx bool) error {
+		if q == obTableIDSQL {
+			const tableCheck = "IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
+			if q != "SELECT "+hint+tableCheck {
+				t.Error("table ID query lost its sampling hint or changed the identity check")
+			}
+			if inTx {
+				tableInside.Add(1)
+			} else {
+				tableOutside.Add(1)
+			}
+			return nil
+		}
 		if !strings.Contains(q, "information_schema.USER_PRIVILEGES") {
 			if strings.Contains(q, "DYNAMIC_SAMPLING") {
-				t.Error("sampling hint outside the safety check")
+				t.Error("sampling hint outside the table ID and safety checks")
 			}
 			return nil
 		}
@@ -43,6 +55,9 @@ func TestOBProxySafetySamplingScope(t *testing.T) {
 	}
 	f.fault = "safety_drops_marker"
 	out, err := runner.Run(context.Background())
+	if tableInside.Load() == 0 || tableOutside.Load() == 0 {
+		t.Fatalf("table ID probes inside=%d outside=%d", tableInside.Load(), tableOutside.Load())
+	}
 	if !errors.Is(err, ErrIdentity) || out.StructureStage != "ob_tx_binding" || inside.Load() == 0 || outside.Load() == 0 || f.writes.Load() != 0 {
 		t.Fatalf("binding guard: err=%v stage=%q inside=%d outside=%d writes=%d", err, out.StructureStage, inside.Load(), outside.Load(), f.writes.Load())
 	}
@@ -165,13 +180,15 @@ func TestOBCatalogRecheckInterval(t *testing.T) {
 			rows := int64(4) // 2 waves of 2 batches (obFixture supplies 2 rows per partition)
 			f.req.Remaining.Rows = &rows
 
-			var catalogCount, explainCount, inTxSafetyCount atomic.Int32
+			var catalogCount, explainCount, inTxTableCount, inTxSafetyCount atomic.Int32
 			f.probe = func(_ int64, q string, inTx bool) error {
 				switch {
 				case q == obColumnsSQL:
 					catalogCount.Add(1)
 				case strings.HasPrefix(q, "EXPLAIN "):
 					explainCount.Add(1)
+				case inTx && q == obTableIDSQL:
+					inTxTableCount.Add(1)
 				case inTx && q == obPlanSafetyQuery:
 					inTxSafetyCount.Add(1)
 				}
@@ -200,6 +217,7 @@ func TestOBCatalogRecheckInterval(t *testing.T) {
 			}
 			catalogCount.Store(0)
 			explainCount.Store(0)
+			inTxTableCount.Store(0)
 			inTxSafetyCount.Store(0)
 
 			obR := runner.(*obRun)
@@ -215,6 +233,9 @@ func TestOBCatalogRecheckInterval(t *testing.T) {
 			}
 			if catalogCount.Load() != tc.wantCatalog {
 				t.Fatalf("expected %d catalog rechecks, got %d", tc.wantCatalog, catalogCount.Load())
+			}
+			if inTxTableCount.Load() != tc.wantInTxSafety {
+				t.Fatalf("expected %d in-tx table ID checks, got %d", tc.wantInTxSafety, inTxTableCount.Load())
 			}
 			if inTxSafetyCount.Load() != tc.wantInTxSafety {
 				t.Fatalf("expected %d in-tx safety checks, got %d", tc.wantInTxSafety, inTxSafetyCount.Load())

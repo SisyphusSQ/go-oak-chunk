@@ -21,7 +21,7 @@ const (
 	obTenantSQL   = "SELECT COUNT(*) FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_TYPE='USER' AND TENANT_ID=? AND COMPATIBILITY_MODE='MYSQL'"
 	obIdentitySQL = "SELECT VERSION(),effective_tenant_id(),CURRENT_USER(),DATABASE(),CONNECTION_ID(),@@session.foreign_key_checks,@@SESSION.sql_mode"
 	obLimitsSQL   = "SELECT @@time_zone,@@ob_query_timeout,@@ob_trx_timeout,@@ob_trx_idle_timeout,@@ob_trx_lock_timeout,@@autocommit"
-	obTableIDSQL  = "SELECT IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
+	obTableIDSQL  = "SELECT /*+ DYNAMIC_SAMPLING(0) */ IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
 	obStopSQL     = "SELECT COUNT(CASE WHEN ID=? OR (PROXY_SESSID=? AND PROXY_SESSID<>0) THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END),MIN(CASE WHEN ID=CONNECTION_ID() THEN PROXY_SESSID END) FROM oceanbase.GV$OB_PROCESSLIST WHERE ID IN (?,CONNECTION_ID()) OR (PROXY_SESSID=? AND PROXY_SESSID<>0)"
 )
 
@@ -148,6 +148,8 @@ func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Sess
 	return session, nil
 }
 
+// The location view can require a new plan inside a pinned transaction.
+// Keep sampling disabled on this lookup, just as on obPlanSafetyQuery.
 func obCheckTableID(ctx context.Context, q mysqlQuery, t Target) (string, error) {
 	var table int64
 	if err := q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table).Scan(&table); err != nil {

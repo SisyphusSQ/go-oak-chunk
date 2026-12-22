@@ -67,8 +67,8 @@ func obSpec(s Spec) error {
 }
 
 // On an OB 4.3.5 plan miss, dynamic sampling of these metadata views can
-// clear ODP's explicit transaction marker. Keep sampling off for this one
-// statement. A hint is never proof of binding: the transaction, proxy and
+// clear ODP's explicit transaction marker. Disable sampling on this probe and
+// obTableIDSQL. A hint is never proof of binding: the transaction, proxy and
 // backend are still checked after the probe and before every DELETE.
 const obPlanSafetyQuery = "SELECT /*+ DYNAMIC_SAMPLING(0) */ " + planSafetyChecks
 

@@ -26,6 +26,7 @@ func TestOBBindingProofV2(t *testing.T) {
 		{"probe_tx_both", "marker_value", "zero", "transaction", "miss"},
 		{"probe_iso_both", "marker_value", "zero", "isolation", "miss"},
 		{"expired", "marker_value", "zero", "", "expired"},
+		{"expired_table", "marker_value", "zero", "", "expired"},
 		{"rotated", "marker_value", "zero", "", "miss"},
 	} {
 		t.Run(tc.fault, func(t *testing.T) {
@@ -42,8 +43,11 @@ func TestOBBindingProofV2(t *testing.T) {
 			}
 			r := runner.(*obRun)
 			f.fault = tc.fault
-			if tc.fault == "rotated" || tc.fault == "expired" {
+			if tc.fault == "rotated" || tc.cache == "expired" {
 				f.fault = "safety_drops_marker"
+				if tc.fault == "expired_table" {
+					f.fault = "tableid_drops_marker"
+				}
 				for _, w := range f.req.Writers {
 					id := w.ConnectionID
 					if tc.fault == "rotated" {
