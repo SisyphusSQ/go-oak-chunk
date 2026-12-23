@@ -11,7 +11,7 @@ import (
 var ErrOBTransactionBudget = errors.New("OceanBase transaction budget exhausted before delete")
 
 // Preserve the tightest observed limit across cached backend checks. Reserve
-// the final third for DELETE, the route proof and COMMIT. A shorter client
+// a recent write path for DELETE, the route proof and COMMIT. A shorter client
 // deadline is an independent upper bound.
 func (r *obRun) agedWave(active []*obJob, deadline time.Time) (time.Duration, bool) {
 	now := time.Now()
@@ -22,7 +22,12 @@ func (r *obRun) agedWave(active []*obJob, deadline time.Time) (time.Duration, bo
 		age = max(age, now.Sub(j.beginRequested))
 	}
 	limit := r.transactionLimit()
-	return age, age >= limit*2/3 || !deadline.IsZero() && deadline.Sub(now) <= limit/3
+	reserve := r.writeReserve(limit)
+	remaining := limit - age
+	if !deadline.IsZero() {
+		remaining = min(remaining, deadline.Sub(now))
+	}
+	return age, remaining <= reserve
 }
 
 func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJob, cancels []context.CancelFunc, age time.Duration, out *OBResult) error {
@@ -244,6 +249,7 @@ func (r *obRun) observeWrites(jobs []obJob) {
 }
 
 func (r *obRun) observeWrite(j *obJob) {
+	r.learnWrite(j)
 	if j.deleteDiag.Kind != "" || j.deleteDiag.Elapsed > 0 || j.effect == Committed || j.effect == RolledBack {
 		r.observePhase("delete", j.deleteDiag.Elapsed)
 	}

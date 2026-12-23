@@ -101,7 +101,7 @@ type OBHooks struct {
 	ReleaseTerminalLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
 	// ReleaseAgedBatch opts fresh partition waves into a pre-DELETE budget
 	// check. Persist a no-write receipt for this exact reservation. Called
-	// only after every writer has rolled back, before any DELETE was sent.
+	// only for a rolled-back no-write suffix after settling the prefix.
 	// age includes the oldest BEGIN round trip. Never advance a cursor.
 	ReleaseAgedBatch func(ctx context.Context, batch Batch, age time.Duration) error
 }

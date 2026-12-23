@@ -155,16 +155,42 @@ func obProofWarnings(ctx context.Context, q mysqlQuery, warnings *int) error {
 }
 
 func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error) {
+	return observeOBTxRoute(ctx, q, stage, &obWriteTrace{})
+}
+
+func observeOBTxRoute(ctx context.Context, q *sql.Tx, stage string, s *obWriteTrace) (OBRoute, error) {
 	var route OBRoute
 	var proxy obNullUint64
 	var count, warnings int
+	s.point = "route_read"
 	if err := obProofContextErr(ctx); err != nil {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
-	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy); err != nil || count != 1 || route.Backend == 0 {
+	start := time.Now()
+	err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy)
+	s.routeRead = time.Since(start)
+	if err != nil || count != 1 || route.Backend == 0 {
+		if err == nil {
+			s.reason = "row_count"
+			if route.Backend == 0 && count == 1 {
+				s.reason = "backend_missing"
+			}
+		}
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
-	if err := obProofWarnings(ctx, q, &warnings); err != nil || warnings != 0 {
+	// A late reply belongs to the read, even when the warnings
+	// probe would also refuse to run on this expired context.
+	if err := obProofContextErr(ctx); err != nil {
+		return OBRoute{}, obIdentityError(ctx, stage, err)
+	}
+	s.point = "route_warnings"
+	start = time.Now()
+	err = obProofWarnings(ctx, q, &warnings)
+	s.warnings = time.Since(start)
+	if err != nil || warnings != 0 {
+		if err == nil {
+			s.reason = "warnings"
+		}
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
 	route.Proxy = uint64(proxy)

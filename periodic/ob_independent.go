@@ -16,6 +16,9 @@ import (
 // and connection from selection through acknowledgement. The channel transfers
 // exclusive access to the job, including the pinned transaction.
 type obPipeline struct {
+	lastGate *obDispatchGate
+	width    int
+	clean    int
 	*obRun
 	out                 *OBResult
 	parts               []string
@@ -59,6 +62,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 	for i := range p.free {
 		p.free[i] = i
 	}
+	p.width = n
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
 	p.rateCtx, p.stopRate = context.WithCancel(readCtx)
 	defer func() { p.stopRate() }()
@@ -131,7 +135,7 @@ func (p *obPipeline) receiveReady() {
 }
 func (p *obPipeline) fill(ctx context.Context) error {
 	l := p.req.Remaining
-	n := min(len(p.parts), len(p.free))
+	n := min(len(p.parts), len(p.free), p.width-(len(p.conns)-len(p.free)))
 	credit := int64(n * l.BatchSize)
 	if l.Rows != nil {
 		credit = min(credit, *l.Rows-(p.out.CommittedRows-p.req.Confirmed)-p.reserved)
@@ -225,7 +229,7 @@ func (p *obPipeline) publish(t *obTurn) {
 	}
 	if t.err != nil {
 		p.halt.Store(true)
-		if (!t.lockWait && t.err != ErrOBCommitBudget) || t.effect != RolledBack {
+		if t.err != errOBDispatchBudget && ((!t.lockWait && t.err != ErrOBCommitBudget) || t.effect != RolledBack) {
 			p.blocked.Store(true)
 		}
 	}
@@ -333,23 +337,48 @@ func (p *obPipeline) admit(ctx context.Context) {
 		p.halt.Store(true)
 		return
 	}
+	registered := time.Now()
+	limit := p.transactionLimit()
+	reserve := p.writeReserve(limit)
 	for _, t := range p.ready {
+		t.trace.registered = registered
+		t.trace.permitLeft = t.timeLeft(t.op, registered, min(limit, t.txLimit))
+		t.remaining = t.trace.permitLeft
+		t.reserve = reserve
 		t.queued = start.Sub(t.preparedAt)
-		t.permit = time.Since(start)
+		t.permit = registered.Sub(start)
 	}
 	// All reservations in this subset were registered together. Keep them
 	// behind earlier in-flight receipts even if their writes never start.
-	if p.hooks.ReleaseAgedBatch != nil {
-		if age, stale := p.agedWave(jobs, deadline); stale || p.recovery != nil && p.halt.Load() {
+	if p.hooks.ReleaseAgedBatch != nil || p.guardOnly {
+		age, stale := p.agedWave(jobs, deadline)
+		if stale || p.halt.Load() {
+			for _, t := range p.ready {
+				t.trace.point, t.trace.reason = "after_permit", "peer_stop"
+				if stale {
+					t.trace.reason = "peer_budget"
+					if t.remaining <= t.reserve {
+						t.trace.reason = "budget"
+					}
+				}
+				if p.hooks.ReleaseAgedBatch == nil {
+					t.err = ErrBeforeStatement
+				}
+			}
 			if stale {
 				p.reportAge(deadline)
 			}
-			p.age, p.aged = max(age, time.Nanosecond), jobs
+			if p.hooks.ReleaseAgedBatch != nil {
+				p.age, p.aged = max(age, time.Nanosecond), jobs
+			}
 			p.halt.Store(true)
 			return
 		}
 	}
 	for _, t := range p.ready {
+		if p.hooks.ReleaseAgedBatch != nil {
+			p.lastGate = t.sequence(p.lastGate)
+		}
 		p.rate.spend(len(t.page))
 		t.writing = true
 		p.issued = append(p.issued, t)
@@ -378,15 +407,32 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	if p.recovery != nil && !p.halt.Load() {
 		p.recovery.streak = 0
 	}
+	p.recoverWidth(n)
 	for _, t := range prefix {
 		p.retire(t, true)
 	}
 	return p.afterLockWait(ctx, jobs)
 }
 
+func (p *obPipeline) reduceWidth() {
+	p.width = min(len(p.conns), max(2, p.width/2))
+	p.clean = 0
+}
+
+func (p *obPipeline) recoverWidth(n int) {
+	if p.width < len(p.conns) && !p.halt.Load() {
+		p.clean += n
+		if p.clean >= 8*p.width {
+			p.width++
+			p.clean = 0
+		}
+	}
+}
+
 func (p *obPipeline) collect(turns []*obTurn) []obJob {
 	jobs := make([]obJob, 0, len(turns))
 	for _, t := range turns {
+		p.reportWrite(t)
 		p.observePhase("receipt_wait", time.Since(t.finished))
 		jobs = append(jobs, t.obJob)
 	}
@@ -454,6 +500,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	}
 	jobs := p.collect(p.issued)
 	for _, t := range p.ready {
+		p.reportWrite(t)
 		if t.err != nil {
 			// Preserve pre-registration rejection evidence for the controller.
 			// No permit or cursor exists for this failed candidate.
@@ -465,6 +512,13 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		}
 	}
 	p.reportFailures(jobs)
+	if !p.blocked.Load() && !p.out.Frozen && prior == nil {
+		if prefix, tail, age := splitOBDispatch(jobs); len(tail) > 0 {
+			jobs = prefix
+			p.aged = append(tail, p.aged...)
+			p.age = max(age, p.age)
+		}
+	}
 	// Cancellation stops new work, not receipts for transactions that
 	// already committed. Only an actual earlier receipt gap defers them.
 	var gap error
@@ -530,8 +584,20 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	}
 	p.ready, p.issued = nil, nil
 	p.rate.discard()
-	if pure && round.refresh {
-		return p.resumeBudget(ctx)
+	p.lastGate = nil
+	if round.refresh {
+		p.reduceWidth()
+		if pure {
+			return p.resumeBudget(ctx)
+		}
+		// The single-refresh protocol has no recovery controller.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.readCtx.Done():
+			return p.readCtx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 	return p.afterLockWait(ctx, jobs)
 }

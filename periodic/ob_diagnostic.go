@@ -110,14 +110,16 @@ func (p *obPipeline) reportFailures(jobs []obJob) {
 	for i := range jobs {
 		j := &jobs[i]
 		var detail *obIdentityFailure
-		if j.err != ErrOBCommitBudget && (!errors.As(j.err, &detail) || detail.binding == "") {
+		if j.err != errOBDispatchBudget && j.err != ErrOBCommitBudget && (!errors.As(j.err, &detail) || detail.binding == "") {
 			continue
 		}
 		for _, t := range turns {
 			if t.batch.Number != j.batch.Number || t.slot < 0 {
 				continue
 			}
-			if j.err == ErrOBCommitBudget {
+			if j.err == errOBDispatchBudget {
+				p.report(t, "before_delete", "budget", j.batch.Number, t.slot+1, j.budgetAt, j.budgetAt.Add(j.remaining))
+			} else if j.err == ErrOBCommitBudget {
 				end, _ := t.op.Deadline()
 				p.report(t, "before_commit", "budget", j.batch.Number, t.slot+1, j.budgetAt, end)
 			} else {

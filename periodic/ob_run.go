@@ -24,12 +24,15 @@ type obExplainKey struct {
 }
 
 type obRun struct {
-	diagnostic     OBPartitionDiagnosticV1
-	diagnosticV2   OBPartitionDiagnosticV2
-	lastCacheClear string
-	req            OBRequest
-	conns          []*sql.Conn
-	hooks          OBHooks
+	guardOnly       bool
+	writeDiagnostic OBWriteDiagnosticV1
+	history         obWriteHistory
+	diagnostic      OBPartitionDiagnosticV1
+	diagnosticV2    OBPartitionDiagnosticV2
+	lastCacheClear  string
+	req             OBRequest
+	conns           []*sql.Conn
+	hooks           OBHooks
 	// Shared local lifecycle only. OB never uses a MySQL advisory lock.
 	control          mysqlRun
 	now              func() time.Time
@@ -339,38 +342,41 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
-	bindingPoint    string
-	proof           obBindingProof
-	previousBackend uint64
-	budgetAt        time.Time
-	waveIDs         map[uint64]bool
-	tx              *sql.Tx
-	writeCtx        context.Context
-	beginRequested  time.Time
-	txStarted       time.Time
-	txLimit         time.Duration
-	routeProbed     bool
-	commitAttempted bool
-	routeElapsed    time.Duration
-	commitElapsed   time.Duration
-	deleteDiag      OBDeleteDiagnostic
-	commitDiag      OBCommitDiagnostic
-	lockWait        bool
-	isolation       sql.IsolationLevel
-	txID            uint64
-	guardEntered    bool
-	peerStopped     bool
-	structureStage  string
-	part            string
-	conn            *sql.Conn
-	writer          Session
-	limit           int
-	page            []Cursor
-	batch           Batch
-	n               int64
-	effect          Effect
-	phase           string
-	err             error
+	trace              obWriteTrace
+	previous, gate     *obDispatchGate
+	remaining, reserve time.Duration
+	bindingPoint       string
+	proof              obBindingProof
+	previousBackend    uint64
+	budgetAt           time.Time
+	waveIDs            map[uint64]bool
+	tx                 *sql.Tx
+	writeCtx           context.Context
+	beginRequested     time.Time
+	txStarted          time.Time
+	txLimit            time.Duration
+	routeProbed        bool
+	commitAttempted    bool
+	routeElapsed       time.Duration
+	commitElapsed      time.Duration
+	deleteDiag         OBDeleteDiagnostic
+	commitDiag         OBCommitDiagnostic
+	lockWait           bool
+	isolation          sql.IsolationLevel
+	txID               uint64
+	guardEntered       bool
+	peerStopped        bool
+	structureStage     string
+	part               string
+	conn               *sql.Conn
+	writer             Session
+	limit              int
+	page               []Cursor
+	batch              Batch
+	n                  int64
+	effect             Effect
+	phase              string
+	err                error
 }
 
 func (r *obRun) readOBJob(ctx context.Context, j *obJob, after *Cursor) {
@@ -1126,7 +1132,11 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	// Step 5: Execute DELETE + OBProxy route guard + COMMIT in parallel across all active writers.
 	var blocked atomic.Bool
 	var writeWG sync.WaitGroup
+	var prev *obDispatchGate
 	for idx, j := range active {
+		if r.hooks.ReleaseAgedBatch != nil {
+			prev = j.sequence(prev)
+		}
 		writeWG.Add(1)
 		go func(op context.Context, cancel context.CancelFunc, job *obJob) {
 			defer writeWG.Done()
@@ -1135,7 +1145,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 				if recover() != nil {
 					job.err = job.panicFailure()
 				}
-				if job.err != nil && job.err != ErrOBCommitBudget {
+				if job.err != nil && job.err != ErrOBCommitBudget && job.err != errOBDispatchBudget {
 					blocked.Store(true)
 				}
 			}()
@@ -1149,6 +1159,18 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	}
 	writeWG.Wait()
 	r.observeWrites(jobs)
+	if prefix, aged, age := splitOBDispatch(jobs); len(aged) > 0 {
+		round := obBudgetRound{alreadyRefreshed: r.refreshedWave, forbidLockRetry: true}
+		err := r.obSettleAfter(ctx, prefix, out, nil, &round)
+		if out.Frozen || err != nil && out.Ack != Durable {
+			out.freezeAged(aged)
+			return errors.Join(err, ErrReceipt)
+		}
+		if err = r.ackAgedWave(ctx, aged, age, out, &round, err); err != nil {
+			return err
+		}
+		return r.finishBudget(ctx, round)
+	}
 	return r.obSettle(ctx, jobs, out)
 }
 
@@ -1214,6 +1236,8 @@ func (r *obRun) registerOBWave(ctx context.Context, active []*obJob, earliestDea
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
+	defer j.finishDecision()
+	j.trace.point = "precheck"
 	tx := j.tx
 	j.phase = "structure"
 	body, args, err := obDelete(r.req.Plan, j.part, j.page, r.req.Window)
@@ -1243,8 +1267,13 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return routeErr
 	}
 	if route != j.batch.Writer.OBRoute {
+		j.trace.reason = "route_changed"
 		j.phase, j.structureStage = "structure", "ob_tx_route_changed"
 		return ErrIdentity
+	}
+	j.trace.checked = time.Now()
+	if err = r.dispatchBudget(ctx, j); err != nil {
+		return err
 	}
 	if err = r.control.checkTime(ctx); err != nil {
 		return err
@@ -1252,6 +1281,10 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if blocked.Load() {
 		j.peerStopped = true
 		return ErrBeforeStatement
+	}
+	if j.gate != nil {
+		j.gate.allowed = true
+		close(j.gate.done)
 	}
 	j.phase, j.effect = "execute", Unknown
 	start := time.Now()
@@ -1295,22 +1328,46 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	proofStart := time.Now()
 	j.structureStage = "ob_tx_commit_route"
 	j.routeProbed = true
-	after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
+	after, probeErr := observeOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route", &j.trace)
 	if probeErr == nil && after != route {
+		j.trace.point = "route_compare"
+		switch {
+		case after.Backend != route.Backend && after.Proxy != route.Proxy:
+			j.trace.reason = "route_changed"
+		case after.Proxy != route.Proxy:
+			j.trace.reason = "proxy_changed"
+		default:
+			j.trace.reason = "backend_changed"
+		}
 		probeErr = ErrIdentity
 	}
 	if probeErr == nil && route.Proxy != 0 {
+		j.trace.point = "binding"
+		bindingStart := time.Now()
 		_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
+		j.trace.binding = time.Since(bindingStart)
 	}
 	// A driver may return valid-looking evidence after the last query's
 	// deadline. Only the hard write fence applies here: a soft stop still
 	// permits timely proof of rollback, including after a failed DELETE.
 	if probeErr == nil {
+		j.trace.point = "proof_fence"
 		if cause := obProofContextErr(j.writeCtx); cause != nil {
 			probeErr = obIdentityError(j.writeCtx, "ob_tx_commit_route", cause)
 		}
 	}
-	j.routeElapsed = time.Since(proofStart)
+	proofEnd := time.Now()
+	j.routeElapsed = proofEnd.Sub(proofStart)
+	j.trace.afterProof = j.timeLeft(ctx, proofEnd, j.txLimit)
+	if end, ok := j.writeCtx.Deadline(); ok {
+		j.trace.hardLeft = end.Sub(proofEnd)
+	}
+	if probeErr != nil && j.trace.reason == "" {
+		j.trace.failure(probeErr)
+	}
+	if probeErr == nil {
+		j.trace.point = "before_commit"
+	}
 	if probeErr == nil {
 		j.structureStage = ""
 	}
