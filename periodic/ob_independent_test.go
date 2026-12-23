@@ -633,3 +633,57 @@ func TestOBIndependentRateCancellationRequeuesNonemptyPage(t *testing.T) {
 		t.Fatalf("parts=%v reserved=%d free=%v registrations=%v writes=%d", p.parts, p.reserved, p.free, f.calls, f.writes.Load())
 	}
 }
+
+func TestIndependentDeleteTimeout(t *testing.T) {
+	for _, mode := range []string{"retry", "terminal", "receipt", "wrapped", "rollback", "opt_out"} {
+		t.Run(mode, func(t *testing.T) {
+			var fault error = &mysql.MySQLError{Number: 4012}
+			if mode == "wrapped" {
+				fault = errors.Join(fault, context.Canceled)
+			}
+			victim := int64(1)
+			if mode == "terminal" {
+				victim = 0
+			}
+			f, ledger := obLockWriters(t, victim, fault)
+			f.req = f.engine.WithIndependentPartitions(f.req, nil)
+			limit := int64(2)
+			f.req.Remaining.Rows = &limit
+			if mode == "rollback" {
+				f.fault = "rollback"
+			}
+			release := func(_ context.Context, b Batch, d OBDeleteDiagnostic) error {
+				if d.ErrorNumber != 4012 || d.Kind != "server" || f.deleteRollbacks.Load() == 0 {
+					t.Error("missing rollback evidence")
+				}
+				*ledger = append(*ledger, -b.Number)
+				if mode == "receipt" {
+					return ErrReceipt
+				}
+				return nil
+			}
+			f.hooks.RecoverDeleteTimeout = mode != "opt_out"
+			f.hooks.ReleaseLockWait = release
+			f.hooks.ReleaseTerminalLockWait = release
+			out, err := f.obRun()
+			switch mode {
+			case "retry":
+				if err != nil || out.Frozen || len(out.Pending)+len(out.Deferred) != 0 || out.ConfirmedRows != 2 || f.writes.Load() != 3 || !slices.Equal(*ledger, []int{-1, 2, 3}) && !slices.Equal(*ledger, []int{1, -2, 3}) {
+					t.Fatalf("retry %v ledger=%v writes=%d", err, *ledger, f.writes.Load())
+				}
+			case "terminal":
+				if !errors.Is(err, ErrWrite) || out.Frozen || out.Ack != Durable || out.Effect != RolledBack || len(out.Pending)+len(out.Deferred) != 0 || !slices.Equal(*ledger, []int{-1, -2}) || f.writes.Load() != 2 {
+					t.Fatalf("terminal %v ledger=%v", err, *ledger)
+				}
+			case "receipt":
+				if !errors.Is(err, ErrReceipt) || !out.Frozen || f.writes.Load() != 2 {
+					t.Fatalf("receipt %v frozen=%t", err, out.Frozen)
+				}
+			default:
+				if err == nil || f.writes.Load() > 2 || slices.ContainsFunc(*ledger, func(n int) bool { return n < 0 }) {
+					t.Fatalf("unsafe release %v %v", err, *ledger)
+				}
+			}
+		})
+	}
+}

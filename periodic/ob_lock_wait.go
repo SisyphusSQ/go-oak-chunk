@@ -22,6 +22,12 @@ func (b *obLockWaitBudget) limit(part string, size int) int {
 	return size
 }
 
+func (r *obRun) recoverableDeleteNumber(n uint16) bool {
+	return n == 1205 || n == 4012 && r.hooks.RecoverDeleteTimeout &&
+		r.req.Plan.Spec.Strategy == OBPartition && r.hooks.ReleaseLockWait != nil &&
+		r.hooks.BeforeStatementWave != nil && r.hooks.AfterCommitWave != nil
+}
+
 // Called only after joining the writers. Never use a server number from a
 // joined error or attempt settlement across an unconfirmed sibling outcome.
 // The first wait identifies the failure. Terminal settlement never authorizes
@@ -44,7 +50,7 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 			continue
 		}
 		if j.effect != RolledBack || j.phase != "execute" || j.err != ErrWrite || !j.lockWait ||
-			j.deleteDiag.Kind != "server" || j.deleteDiag.ErrorNumber != 1205 {
+			j.deleteDiag.Kind != "server" || !r.recoverableDeleteNumber(j.deleteDiag.ErrorNumber) {
 			return nil, false
 		}
 		p := r.lockWait.partitions[j.part]

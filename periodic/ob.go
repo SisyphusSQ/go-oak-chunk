@@ -84,6 +84,10 @@ type OBHooks struct {
 	// in one atomic call. Not used on partial-wave failures (which fall back to
 	// per-batch AfterCommit and OBReceiptDeferred).
 	AfterCommitWave func(context.Context, []Receipt) error
+	// RecoverDeleteTimeout additionally admits direct OB 4012 DELETE errors
+	// to the lock-wait hooks, only after route and rollback confirmation.
+	// The caller must accept both error numbers in those hooks.
+	RecoverDeleteTimeout bool
 	// ReleaseLockWait opts atomic partition waves into bounded recovery from
 	// a single confirmed lock-wait rollback. It must durably release and audit
 	// precisely this reservation, without moving a cursor, before returning nil.
@@ -92,7 +96,7 @@ type OBHooks struct {
 	// ReleaseTerminalLockWait additionally opts into settling (never retrying)
 	// exhausted or simultaneous verified waits. Like ReleaseLockWait it must
 	// durably release exactly one reservation. All active writers must have
-	// committed or confirmed a direct 1205 rollback. Successful settlement
+	// committed or confirmed a direct 1205 (or opted-in 4012) rollback. Successful settlement
 	// reports ErrWrite, Last = first rollback, Effect = RolledBack, Ack = Durable.
 	ReleaseTerminalLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
 	// ReleaseAgedBatch opts fresh partition waves into a pre-DELETE budget

@@ -1262,7 +1262,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		// A wrapped or joined error can carry cancellation or another cause.
 		// Only a direct server reply is actionable. Diagnostics are broader.
 		direct, ok := err.(*mysql.MySQLError)
-		j.lockWait = ok && direct != nil && direct.Number == 1205 && ctx.Err() == nil
+		j.lockWait = ok && direct != nil && r.recoverableDeleteNumber(direct.Number) && ctx.Err() == nil
 		switch {
 		case errors.As(err, &server) && server != nil && server.Number != 0:
 			j.deleteDiag.Kind, j.deleteDiag.ErrorNumber = "server", server.Number
