@@ -221,3 +221,9 @@ After the run finishes, the optional method
 and the total, rolling-window and consecutive limit flags, respectively.
 Multiple limits may apply at once. A confirmed drain interrupted during
 backoff counts as a confirmation only. Before completion all values are zero.
+
+## Time-budget drain
+
+An OBPartition runner optionally implements `SetPartitionDrainDeadlineV1(time.Time) bool`. Register a nonzero absolute admission cutoff once before Run. Choose an instant early enough to finish outstanding statements, persist receipts and close the writer set. Both wave and independent coordinators stop admitting new work at a dispatch boundary. A wave already in admission may finish. Rate waits can end early. Speculative reads join and unissued prepared transactions roll back without spending a number. The window, statement deadlines, cancellation and hard execution limit remain in force.
+
+A joined time-budget exit requires Run to return a nil error, `ControlledBudgetReached` and phase `ob_time_budget`, followed by a successful Wait. Exhaustion, a row limit, and a time limit have distinct meanings. The caller must reconcile every issued number against durable receipts and establish stop for the original writer set before releasing ownership. A historical timeout supplies no such evidence.

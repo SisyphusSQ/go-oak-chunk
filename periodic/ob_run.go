@@ -24,6 +24,7 @@ type obExplainKey struct {
 }
 
 type obRun struct {
+	drainAt         time.Time
 	guardOnly       bool
 	writeDiagnostic OBWriteDiagnosticV1
 	history         obWriteHistory
@@ -473,8 +474,13 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		err = r.runIndependent(ctx, readCtx, &out)
 		return out, err
 	}
+	paceCtx, stopPace := r.pacingContext(readCtx)
+	defer stopPace()
 	queue := slices.Clone(req.Plan.Partitions)
 	for len(queue) > 0 {
+		if r.drainDue() {
+			return out, r.finishDrain(ctx, readCtx, &out)
+		}
 		if err = r.control.checkTime(ctx); err != nil {
 			return out, err
 		}
@@ -495,6 +501,9 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		if err = r.control.checkTime(readCtx); err != nil {
 			return out, readStopError(err, r.control.checkTime(ctx))
 		}
+		if r.drainDue() {
+			return out, r.finishDrain(ctx, readCtx, &out)
+		}
 		if err = r.obDispatch(ctx, jobs, &out); err != nil {
 			return out, err
 		}
@@ -512,7 +521,10 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 			}
 		}
 		if len(queue) > 0 {
-			if err = pace(readCtx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
+			if err = pace(paceCtx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
+				if err == context.DeadlineExceeded && r.drainDue() {
+					return out, r.finishDrain(ctx, readCtx, &out)
+				}
 				return out, readStopError(err, r.control.checkTime(ctx))
 			}
 		}

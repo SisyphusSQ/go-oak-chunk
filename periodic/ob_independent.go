@@ -64,7 +64,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 	}
 	p.width = n
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
-	p.rateCtx, p.stopRate = context.WithCancel(readCtx)
+	p.rateCtx, p.stopRate = r.pacingContext(readCtx)
 	defer func() { p.stopRate() }()
 	for {
 		if err := r.control.checkTime(ctx); err != nil {
@@ -79,6 +79,12 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 				return err
 			}
 			return readCtx.Err()
+		}
+		if r.drainDue() {
+			if err := p.drain(ctx, nil); err != nil {
+				return err
+			}
+			return r.finishDrain(ctx, readCtx, out)
 		}
 		if err := p.fill(ctx); err != nil {
 			return p.drain(ctx, err)
@@ -110,7 +116,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		if p.coalesce && didFlush {
 			p.receiveReady()
 		}
-		if !p.halt.Load() && readCtx.Err() == nil {
+		if !p.halt.Load() && readCtx.Err() == nil && !r.drainDue() {
 			p.admit(ctx)
 		}
 		if p.halt.Load() {
@@ -118,7 +124,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 				return err
 			}
 			// Only acknowledged lock waits or expired permits may restart.
-			p.rateCtx, p.stopRate = context.WithCancel(readCtx)
+			p.rateCtx, p.stopRate = r.pacingContext(readCtx)
 			p.halt.Store(false)
 			p.blocked.Store(false)
 		}
@@ -197,7 +203,7 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 		}
 		return
 	}
-	if p.halt.Load() || p.readCtx.Err() != nil {
+	if p.halt.Load() || p.readCtx.Err() != nil || p.drainDue() {
 		return
 	}
 	t.phase = "prepare"
