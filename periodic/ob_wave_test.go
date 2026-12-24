@@ -22,7 +22,7 @@ func TestOBProxySafetySamplingScope(t *testing.T) {
 	}
 	f.probe = func(_ int64, q string, inTx bool) error {
 		if q == obTableIDSQL {
-			const tableCheck = "IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
+			const tableCheck = "IF(MIN(TABLE_ID)=MAX(TABLE_ID) AND COUNT(TABLE_ID)=COUNT(*),MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE DATABASE_NAME=? AND TABLE_NAME=? AND BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
 			if q != "SELECT "+hint+tableCheck {
 				t.Error("table ID query lost its sampling hint or changed the identity check")
 			}

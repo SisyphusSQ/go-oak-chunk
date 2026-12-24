@@ -25,6 +25,7 @@ type obExplainKey struct {
 
 type obRun struct {
 	grouping        bool
+	shareCatalog    bool
 	drainAt         time.Time
 	guardOnly       bool
 	writeDiagnostic OBWriteDiagnosticV1

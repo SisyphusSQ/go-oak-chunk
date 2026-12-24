@@ -21,8 +21,11 @@ const (
 	obTenantSQL   = "SELECT COUNT(*) FROM oceanbase.DBA_OB_TENANTS WHERE TENANT_TYPE='USER' AND TENANT_ID=? AND COMPATIBILITY_MODE='MYSQL'"
 	obIdentitySQL = "SELECT VERSION(),effective_tenant_id(),CURRENT_USER(),DATABASE(),CONNECTION_ID(),@@session.foreign_key_checks,@@SESSION.sql_mode"
 	obLimitsSQL   = "SELECT @@time_zone,@@ob_query_timeout,@@ob_trx_timeout,@@ob_trx_idle_timeout,@@ob_trx_lock_timeout,@@autocommit"
-	obTableIDSQL  = "SELECT /*+ DYNAMIC_SAMPLING(0) */ IF(COUNT(DISTINCT TABLE_ID)=1,MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
-	obStopSQL     = "SELECT COUNT(CASE WHEN ID=? OR (PROXY_SESSID=? AND PROXY_SESSID<>0) THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END),MIN(CASE WHEN ID=CONNECTION_ID() THEN PROXY_SESSID END) FROM oceanbase.GV$OB_PROCESSLIST WHERE ID IN (?,CONNECTION_ID()) OR (PROXY_SESSID=? AND PROXY_SESSID<>0)"
+	// Leave bare equality predicates available for pushdown, but require exact
+	// bytes too. All locations must identify one non-null table, including
+	// during a replacement. Never pre-filter by expected ID or limit rows.
+	obTableIDSQL = "SELECT /*+ DYNAMIC_SAMPLING(0) */ IF(MIN(TABLE_ID)=MAX(TABLE_ID) AND COUNT(TABLE_ID)=COUNT(*),MIN(TABLE_ID),0) FROM oceanbase.DBA_OB_TABLE_LOCATIONS WHERE DATABASE_NAME=? AND TABLE_NAME=? AND BINARY DATABASE_NAME=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND TABLE_TYPE='USER TABLE'"
+	obStopSQL    = "SELECT COUNT(CASE WHEN ID=? OR (PROXY_SESSID=? AND PROXY_SESSID<>0) THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END),MIN(CASE WHEN ID=CONNECTION_ID() THEN PROXY_SESSID END) FROM oceanbase.GV$OB_PROCESSLIST WHERE ID IN (?,CONNECTION_ID()) OR (PROXY_SESSID=? AND PROXY_SESSID<>0)"
 )
 
 var obRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-OceanBase(_CE)?-v4\.[23]\.[0-9]+(\.[0-9]+)?$`)
@@ -152,7 +155,7 @@ func obInspect(ctx context.Context, q mysqlQuery, t Target, worker string) (Sess
 // Keep sampling disabled on this lookup, just as on obPlanSafetyQuery.
 func obCheckTableID(ctx context.Context, q mysqlQuery, t Target) (string, error) {
 	var table int64
-	if err := q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table).Scan(&table); err != nil {
+	if err := q.QueryRowContext(ctx, obTableIDSQL, t.Schema, t.Table, t.Schema, t.Table).Scan(&table); err != nil {
 		return "", obIdentityError(ctx, "ob_table_read", err)
 	}
 	if table <= 0 {

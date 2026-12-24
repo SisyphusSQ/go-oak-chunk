@@ -26,6 +26,8 @@ type obPipeline struct {
 	lastPreparedBackend []uint64
 	ready, issued       []*obTurn
 	beforeBegin         []*obTurn
+	refreshing          *obCatalogRefresh // guarded by metaMu
+	receiptThrough      time.Time
 	lastPermit          obIOInterval
 	lastReceipts        [2]obIOInterval
 	tentative           []*obTurn
@@ -56,6 +58,8 @@ type obTurn struct {
 	finished, wroteAt                            time.Time
 	candidate, throttle, prepare                 time.Duration
 	catalog                                      time.Time
+	refresh                                      *obCatalogRefresh
+	catalogWait                                  time.Duration
 }
 
 func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) error {
@@ -231,13 +235,17 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	p.prepare(ctx, t)
 }
 
+func (p *obPipeline) preparationStopped(ctx context.Context) bool {
+	return p.halt.Load() || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue()
+}
+
 func (p *obPipeline) startPreparations(ctx context.Context) {
 	for _, t := range p.beforeBegin {
 		p.preparing++
 		p.running++
 		go func(t *obTurn) {
 			defer p.publish(t)
-			if p.halt.Load() || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
+			if p.preparationStopped(ctx) {
 				return
 			}
 			t.beginWait += time.Since(t.beginReady)
@@ -250,6 +258,32 @@ func (p *obPipeline) startPreparations(ctx context.Context) {
 func (p *obPipeline) prepare(ctx context.Context, t *obTurn) {
 	t.phase = "prepare"
 	started := time.Now()
+	first := t.catalog.IsZero()
+	if first {
+		check, admitted := p.claimCatalog(ctx, t)
+		if !admitted {
+			t.phase = "await_begin"
+			return
+		}
+		if check != nil {
+			// No transaction, statement timer or issued number. Re-enter the
+			// coordinator before BEGIN and check freshness again on the next grant.
+			select {
+			case <-check.done:
+				// A close publishes the original start, never the completion time.
+				// As for the leader, a stale second grant must check inline.
+				t.catalog = check.verified
+			case <-ctx.Done():
+			case <-p.readCtx.Done():
+			}
+			t.preparedAt = time.Now()
+			t.catalogWait = t.preparedAt.Sub(started)
+			t.beginWait += t.catalogWait
+			t.beginReady = t.preparedAt
+			t.phase = "await_begin"
+			return
+		}
+	}
 	defer func() {
 		t.preparedAt = time.Now()
 		t.prepare += t.preparedAt.Sub(started)
@@ -267,8 +301,7 @@ func (p *obPipeline) prepare(ctx context.Context, t *obTurn) {
 	// receipt. Hand the slot back without a transaction or statement timer.
 	// Count the query in prepare, never the second wait for admission.
 	recheck := false
-	if t.catalog.IsZero() {
-		t.catalog = p.catalogStart()
+	if first {
 		recheck = !t.catalog.IsZero()
 		if recheck && p.grouping && p.req.CatalogRecheckInterval > 0 {
 			t.err = p.prepareCatalog(ctx, &t.obJob)
@@ -342,8 +375,8 @@ func (p *obPipeline) accept(t *obTurn) {
 	}
 	// Publish a successful catalog check before granting the next group.
 	// Peers still check their own route, binding and backend safety in tx.
-	if t.err == nil && !t.catalog.IsZero() {
-		p.catalogComplete(t.catalog)
+	if !t.catalog.IsZero() || t.refresh != nil {
+		p.finishCatalog(t)
 	}
 	if t.phase == "await_begin" && t.err == nil {
 		p.beforeBegin = append(p.beforeBegin, t)
@@ -360,6 +393,9 @@ func (p *obPipeline) accept(t *obTurn) {
 func (p *obPipeline) reportPrepared(t *obTurn) {
 	if !t.beginReady.IsZero() && !t.preparedAt.IsZero() {
 		p.observePhase("begin_wait", t.beginWait)
+		if t.catalogWait > 0 {
+			p.observePhase("catalog_wait", t.catalogWait)
+		}
 	}
 	if t.prepTiming != nil {
 		p.reportPreparation(t.prepTiming)
@@ -551,7 +587,18 @@ func (p *obPipeline) collect(turns []*obTurn) []obJob {
 	jobs := make([]obJob, 0, len(turns))
 	for _, t := range turns {
 		p.reportWrite(t)
-		p.observePhase("receipt_wait", time.Since(t.finished))
+		// The prefix becomes complete at the latest writer finish in
+		// issue order, even if a previous group was collected separately.
+		now := time.Now()
+		if t.finished.After(p.receiptThrough) {
+			p.receiptThrough = t.finished
+		}
+		ready := p.receiptThrough
+		p.observePhase("receipt_wait", now.Sub(t.finished))
+		p.observePhase("receipt_order", ready.Sub(t.finished))
+		p.observePhase("receipt_coordinator", now.Sub(ready))
+		p.observePhase("receipt_permit_overlap", p.lastPermit.since(ready))
+		p.observePhase("receipt_previous_overlap", p.lastReceipts[0].since(ready)+p.lastReceipts[1].since(ready))
 		jobs = append(jobs, t.obJob)
 	}
 	return jobs

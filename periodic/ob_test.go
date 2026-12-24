@@ -406,6 +406,9 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			}
 			return row("+00:00", int64(3000000), int64(3000000), int64(3000000), int64(1000000), int64(1))
 		case q == obTableIDSQL:
+			if len(args) != 4 || args[0].Value != args[2].Value || args[1].Value != args[3].Value || args[0].Value != "app" || args[1].Value != "events" {
+				return nil, errors.New("incorrect table lookup arguments")
+			}
 			// ODP can send a table lookup to a participant. CONNECTION_ID()
 			// then follows that server session, even on the same sql.Tx.
 			if pinned && (f.fault == "metadata_route" && isolation == 0 || f.fault == "ignored_pin") {
