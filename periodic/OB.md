@@ -144,6 +144,17 @@ if !ok || !v1.SetPartitionRecoveryV1(confirmDurableDrain, undoLocalHolds) {
 }
 ```
 
+With recovery V1, a reader that has reserved rate capacity returns to the
+coordinator before transaction preparation. The coordinator completes its
+current receipt and permit callbacks, then checks for queued events and
+a contiguous set of completed writes awaiting receipts before granting preparation.
+This keeps the wait outside BEGIN and the statement deadline. Earlier writes can
+continue in parallel. The original run deadline,
+row reservation and rate hold still apply. No batch number or provisional
+hold exists at this point. A verified restart discards these pages and
+rereads them from durable cursors.
+An already prepared transaction can still wait for later callbacks.
+
 BeforeBatch can acquire a provisional local hold. Until BeforeStatementWave
 starts, undoLocalHolds must balance exactly the ordered holds presented after
 verified rollback. A registration attempt permanently spends its numbers.
@@ -173,6 +184,9 @@ These observers do not authorize execution or affect recovery.
 
 Before Run, install `SetPartitionWriteDiagnosticV1(OBWriteDiagnosticV1) bool` on an independent runner. The coordinator calls it once per successfully registered batch in issue order before receipt processing. Its parameters are batch, one-based slot, point, reason, DELETE error kind, point and DELETE server numbers, rollback failure flag and an owned duration map. Consume bounded samples without blocking. Callback panics are isolated. No observation authorizes release or replay.
 
+- `beginWait` measures waiting for preparation after rate reservation. The phase callback calls this `begin_wait`. It is absent without the pre-BEGIN handoff. Candidate and throttle observations survive a drain. Preparation failures retain the wait measured at entry to preparation.
+- `queue` spans completed preparation to the start of registration. It consists of `queueReceive` (until coordinator receipt), `queueReady` (until admission starts) and `queueIssue` (assignment and BeforeBatch). Phase keys are `queue_receive`, `queue_ready` and `queue_issue`. The portions overlapping synchronous receipt settlement or earlier registration appear as `receiptOverlap` and `permitOverlap` (`queue_receipt_overlap` and `queue_permit_overlap`). Do not add overlaps to queue. A single callback can overlap multiple writers.
+- Pre-DELETE budget observations include the actual `reserve` and queue breakdown. The phase callback also reports `queue`, `precheck` and `gate` for registered writers that reached those stages.
 - `queue`, `permit`, `permitLeft`, `precheck`, `gate`, `age`, `limit`, `remaining` and `reserve` describe registration, dispatch and the effective fence.
 - `delete`, `route`, `read`, `warnings`, `binding`, `afterProof`, `hardLeft` and `commit` describe the write, proof and commit. Remaining times may be negative. The hard write deadline can outlive the run window. Durations alone cannot establish whether a stage was reached.
 - Points distinguish registration, precheck, dispatch, DELETE, route read, warnings, comparison, transaction binding, final proof fence, commit admission, COMMIT and rollback. A rollback failure can coexist with the original route error. Numeric codes are per writer. Driver messages, routes, markers, SQL and keys are excluded.
