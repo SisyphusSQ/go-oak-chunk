@@ -83,20 +83,50 @@ func (l *obRate) discard() {
 	l.held = 0
 }
 
-func (r *obRun) catalogStart() time.Time {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	if r.catalogCheckDue() {
-		return r.currentTime()
-	}
-	return time.Time{}
+type obCatalogRefresh struct {
+	done     chan struct{}
+	verified time.Time // zero on failure, readable only after done closes
 }
 
-func (r *obRun) catalogComplete(start time.Time) {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	if start.After(r.catalogCheckedAt) {
-		r.catalogCheckedAt = start
+// claimCatalog either elects this turn, returns the publication to wait
+// for, or uses an already fresh run-wide check. Never wait under metaMu.
+func (p *obPipeline) claimCatalog(ctx context.Context, t *obTurn) (*obCatalogRefresh, bool) {
+	p.metaMu.Lock()
+	defer p.metaMu.Unlock()
+	// An already granted sibling can arrive after finishCatalog cleared
+	// a failed refresh. Recheck admission inside the election lock.
+	if p.shareCatalog && p.preparationStopped(ctx) {
+		return nil, false
+	}
+	if !p.catalogCheckDue() {
+		return nil, true
+	}
+	if p.shareCatalog && p.req.CatalogRecheckInterval > 0 {
+		if p.refreshing != nil {
+			return p.refreshing, true
+		}
+		p.refreshing = &obCatalogRefresh{done: make(chan struct{})}
+		t.refresh = p.refreshing
+	}
+	t.catalog = p.currentTime()
+	return nil, true
+}
+
+// Called by the coordinator, including while draining. publish has already
+// closed admission on failure. Failed refreshes cannot advance freshness.
+func (p *obPipeline) finishCatalog(t *obTurn) {
+	p.metaMu.Lock()
+	defer p.metaMu.Unlock()
+	if t.err == nil && t.catalog.After(p.catalogCheckedAt) {
+		p.catalogCheckedAt = t.catalog
+	}
+	if t.refresh != nil {
+		if t.err == nil {
+			t.refresh.verified = t.catalog
+		}
+		close(t.refresh.done)
+		p.refreshing = nil
+		t.refresh = nil
 	}
 }
 

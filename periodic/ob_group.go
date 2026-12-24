@@ -17,6 +17,18 @@ func (r *obRun) SetPartitionGroupingV1() bool {
 	return true
 }
 
+// SetPartitionCatalogSharingV1 joins concurrent refreshes of the run-wide
+// catalog cache only. A zero refresh interval still checks every writer.
+func (r *obRun) SetPartitionCatalogSharingV1() bool {
+	r.control.mu.Lock()
+	defer r.control.mu.Unlock()
+	if r.control.started.Load() || !r.grouping || r.shareCatalog {
+		return false
+	}
+	r.shareCatalog = true
+	return true
+}
+
 // One timer for the entire group, anchored at the first completion (not
 // when the coordinator got around to reading it). Never extend any deadline.
 func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {

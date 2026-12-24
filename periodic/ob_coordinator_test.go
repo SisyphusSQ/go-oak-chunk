@@ -171,7 +171,9 @@ func TestOBReceiptGrouping(t *testing.T) {
 					return ack(c, b)
 				}
 				var joined time.Duration
+				durations := map[string][]time.Duration{}
 				f.req.OnPhaseTiming = func(k string, d time.Duration) {
+					durations[k] = append(durations[k], d)
 					if k == "receipt_group_wait" {
 						joined += d
 					}
@@ -183,6 +185,21 @@ func TestOBReceiptGrouping(t *testing.T) {
 				start := time.Now()
 				out, err := r.Run(t.Context())
 				t.Logf("receipts=%d joined=%s elapsed=%s", calls, joined, time.Since(start))
+				if mode == "late_gap" {
+					for _, k := range []string{"receipt_wait", "receipt_order", "receipt_coordinator", "receipt_previous_overlap", "receipt_permit_overlap"} {
+						if len(durations[k]) != width {
+							t.Fatal(k, durations[k])
+						}
+					}
+					for i, wait := range durations["receipt_wait"] {
+						if wait != durations["receipt_order"][i]+durations["receipt_coordinator"][i] {
+							t.Fatal("receipt split", i)
+						}
+					}
+					if durations["receipt_order"][3] != 100*time.Millisecond || durations["receipt_coordinator"][3] != 65*time.Millisecond || durations["receipt_previous_overlap"][3] != 65*time.Millisecond || durations["receipt_permit_overlap"][3] != 0 {
+						t.Fatal("gap attribution", durations)
+					}
+				}
 				if mode == "unknown" {
 					if !errors.Is(err, ErrCommitUnknown) || !out.Frozen || out.ConfirmedRows != 2 || len(out.Pending) != 1 || out.Dispositions[3].Effect != Unknown || joined != 3*time.Millisecond || f.writes.Load() != 3 {
 						t.Fatal(err, out.Frozen, out.ConfirmedRows, len(out.Pending), out.Dispositions[3].Effect, joined, f.writes.Load())

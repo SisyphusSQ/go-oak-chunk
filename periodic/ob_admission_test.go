@@ -135,7 +135,19 @@ func testOBUnopenedRecovery(t *testing.T, grouped bool) {
 		f.req.Remaining.Rows = &rows
 		started := make(chan struct{})
 		var reads atomic.Int32
+		var checks, followers int
+		f.req.OnPhaseTiming = func(k string, d time.Duration) {
+			if k == "prepare_catalog" {
+				checks++
+			}
+			if k == "catalog_wait" {
+				followers++
+			}
+		}
 		f.probe = func(_ int64, q string, inTx bool) error {
+			if grouped && q == obColumnsSQL {
+				time.Sleep(time.Millisecond)
+			}
 			if !inTx && strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)") && reads.Add(1) > 1 {
 				<-started
 			}
@@ -180,15 +192,22 @@ func testOBUnopenedRecovery(t *testing.T, grouped bool) {
 			!r.SetPartitionRecoveryV1(confirm, func(context.Context, []Batch) error { return ErrReceipt }) {
 			t.Fatal("recovery hooks")
 		}
-		if grouped && !r.SetPartitionGroupingV1() {
+		if grouped && (!r.SetPartitionGroupingV1() || !r.SetPartitionCatalogSharingV1()) {
 			t.Fatal("grouping")
 		}
 		start := time.Now()
 		out, err := r.Run(t.Context())
 		// The first permit held all eight tokens. After a 210ms refusal
 		// and 250ms backoff, eight more rows at 2/s take exactly 4s.
-		if elapsed := time.Since(start); elapsed != 4460*time.Millisecond {
+		wantElapsed := 4460 * time.Millisecond
+		if grouped {
+			wantElapsed += 2 * time.Millisecond
+		} // two simulated catalog reads
+		if elapsed := time.Since(start); elapsed != wantElapsed {
 			t.Fatalf("lost or over-refunded rate holds: %s", elapsed)
+		}
+		if grouped && (checks != 2 || followers != 3) {
+			t.Fatalf("recovery checks=%d followers=%d", checks, followers)
 		}
 		if err != nil || releases != 1 || len(out.Cursors) != 8 || out.ConfirmedRows != rows || len(f.receipts) != 16 || f.writes.Load() != 16 || out.Frozen || len(out.Pending) != 0 || out.NextNumber != 18 {
 			t.Fatalf("err=%v issued=%d confirmed=%d releases=%d", err, out.NextNumber-1, out.ConfirmedRows, releases)
@@ -312,9 +331,12 @@ func TestOBAdmissionAlreadyPendingReceipt(t *testing.T) {
 					return ack(ctx, rs)
 				}
 				calls := map[string]int{}
-				var longest time.Duration
+				var longest, permitOverlap time.Duration
 				f.req.OnPhaseTiming = func(k string, d time.Duration) {
 					calls[k]++
+					if k == "receipt_permit_overlap" {
+						permitOverlap += d
+					}
 					if k == "begin_wait" {
 						longest = max(longest, d)
 					}
@@ -324,6 +346,9 @@ func TestOBAdmissionAlreadyPendingReceipt(t *testing.T) {
 					t.Fatal("deadline")
 				}
 				out, err := r.Run(readDrainParent{t.Context(), read})
+				if mode == "permit" && permitOverlap != 30*time.Millisecond {
+					t.Fatalf("writer 2 completed at 70ms during permit 3 (50-100ms), got %s", permitOverlap)
+				}
 				if early.Load() || !registered || calls["candidate"] != 4 {
 					t.Fatalf("early BEGIN=%t registered=%t calls=%v err=%v", early.Load(), registered, calls, err)
 				}

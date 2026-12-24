@@ -123,7 +123,11 @@ The observer receives no SQL, bindings, keys or partition identifiers. Timing sp
 | `permit` | One atomic approval and registration callback for a ready subset |
 | `delete` | One DELETE execution attempt |
 | `commit` | One transaction COMMIT attempt |
-| `receipt_wait` | Time from writer completion to ordered settlement |
+| `catalog_wait` | Follower time waiting for the run-wide catalog refresh, included in `begin_wait` |
+| `receipt_wait` | Writer completion until collection in issue order, before the receipt callback |
+| `receipt_order` | Writer completion until all earlier writers have also finished |
+| `receipt_coordinator` | Complete prefix until collection, including any grouping wait in that interval |
+| `receipt_permit_overlap`, `receipt_previous_overlap` | Overlap of coordinator wait with the last registration and the last two receipt groups respectively |
 | `receipt` | One commit receipt or deferred evidence callback |
 
 ### Optional independent partition capabilities (V1)
@@ -189,6 +193,24 @@ coordinator for another grant before opening a transaction. The original
 rate and row reservations remain held. If the check has expired at the
 second grant, repeat the original inline check once on the same writer.
 A zero interval retains the original per-turn check.
+
+After grouping, `SetPartitionCatalogSharingV1() bool` optionally coalesces
+simultaneous initial checks on the same run with a positive interval. The
+coordinator publishes a successful check's start time. Followers wait
+without opening a transaction or starting a statement timer. Every turn
+returns for admission and checks expiry independently. A stale result
+requires the same one-time inline fallback as above. Failure closes
+admission and releases waiters without publishing freshness. No backend
+proof, route check or transaction is transferred. On a safety cache miss
+the pinned transaction still verifies the table. Bare name predicates
+allow filtering, binary predicates enforce exact names and all locations
+must agree on one non-null ID. Sampling remains disabled for this lookup.
+
+For each issued turn, `receipt_order` plus `receipt_coordinator` equals
+`receipt_wait` before rounding. Use the maximum writer finish time up
+through this batch, including prior groups. Timing does not imply a
+successful commit or durable receipt. The overlap observations are lower
+bounds from recent intervals. Do not add overlaps or phase percentiles.
 
 For a lone ready permit or receipt, the coordinator can collect a peer
 already in flight if the preceding callback of the same kind took at

@@ -97,6 +97,7 @@ func TestOBIndependentTimingAndRate(t *testing.T) {
 	}
 	for _, key := range []string{"prepare_isolation", "prepare_begin", "prepare_pin", "prepare_binding",
 		"prepare", "delete", "post_delete_route", "commit", "receipt_wait",
+		"receipt_order", "receipt_coordinator", "receipt_permit_overlap", "receipt_previous_overlap",
 		"queue", "queue_receive", "queue_ready", "queue_issue", "queue_receipt_overlap", "queue_permit_overlap", "precheck", "gate"} {
 		if phases[key] != 4 {
 			t.Fatalf("bad attempt counts %v", phases)
@@ -107,7 +108,7 @@ func TestOBIndependentTimingAndRate(t *testing.T) {
 			t.Fatalf("only cold writers should recheck safety: %v", phases)
 		}
 	}
-	if phases["prepare_catalog"] < 1 || phases["prepare_catalog"] > 2 || phases["candidate"] != 6 || len(phases) != 26 {
+	if phases["prepare_catalog"] < 1 || phases["prepare_catalog"] > 2 || phases["candidate"] != 6 || len(phases) != 30 {
 		t.Fatalf("bad sample coverage %v", phases)
 	}
 }
