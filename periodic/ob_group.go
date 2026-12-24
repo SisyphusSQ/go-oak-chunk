@@ -29,36 +29,75 @@ func (r *obRun) SetPartitionCatalogSharingV1() bool {
 	return true
 }
 
-// One timer for the entire group, anchored at the first completion (not
-// when the coordinator got around to reading it). Never extend any deadline.
+// SetPartitionBurstGroupingV1 allows multiple adjacent completions within
+// the original grace period. A group still has one synchronous callback.
+func (r *obRun) SetPartitionBurstGroupingV1() bool {
+	r.control.mu.Lock()
+	defer r.control.mu.Unlock()
+	if r.control.started.Load() || !r.grouping || r.burstGrouping {
+		return false
+	}
+	r.burstGrouping = true
+	return true
+}
+
+// Return the oldest completion only when another peer can join. Inspect
+// writer state only after accept has transferred ownership to us.
+func (p *obPipeline) groupStart(receipt bool) time.Time {
+	if !receipt {
+		if len(p.ready) == 0 || p.preparing == 0 || p.flushable() || (!p.burstGrouping && len(p.ready) != 1) {
+			return time.Time{}
+		}
+		first := p.ready[0].preparedAt
+		for _, t := range p.ready[1:] {
+			first = minDeadline(first, t.preparedAt)
+		}
+		return first
+	}
+	if len(p.ready) != 0 || len(p.beforeBegin) != 0 || p.preparing != 0 || len(p.issued) < 2 || !p.flushable() {
+		return time.Time{}
+	}
+	first := p.issued[0].finished
+	gap := false
+	for _, t := range p.issued[1:] {
+		if t.finished.IsZero() {
+			gap = true
+			continue
+		}
+		if gap || !p.burstGrouping || t.err != nil {
+			return time.Time{}
+		}
+		first = minDeadline(first, t.finished)
+	}
+	if !gap {
+		return time.Time{}
+	}
+	return first
+}
+
+func (p *obPipeline) groupHasBudget(now time.Time, cost, wait time.Duration) bool {
+	for _, t := range p.ready {
+		limit := min(t.txLimit, p.transactionLimit())
+		if t.op.Err() != nil || t.timeLeft(t.op, now, limit) <= p.writeReserve(limit)+cost+wait+100*time.Millisecond {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	if !p.grouping || p.halt.Load() || p.running == 0 || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
 		return
 	}
+	first := p.groupStart(receipt)
+	if first.IsZero() {
+		return
+	}
 	last, phase := p.lastPermit, "permit_group_wait"
-	var first time.Time
 	if receipt {
-		// No pinned reader may be delayed to collect more receipts. Only
-		// extend the immediately contiguous prefix, never wait across a gap.
-		if len(p.ready) != 0 || len(p.beforeBegin) != 0 || p.preparing != 0 || len(p.issued) < 2 || !p.flushable() {
-			return
-		}
-		for _, peer := range p.issued[1:] {
-			if !peer.finished.IsZero() {
-				return
-			}
-		}
 		last, phase = p.lastReceipts[1], "receipt_group_wait"
-		first = p.issued[0].finished
-	} else {
-		if len(p.ready) != 1 || p.preparing == 0 || p.flushable() {
-			return
-		}
-		first = p.ready[0].preparedAt
 	}
 	cost := last.end.Sub(last.start)
-	// Spend at most 1/32 of the previous call, only for a potential
-	// saving of at least 64 ms. Cap intentional delay at 5 ms.
 	if cost < 64*time.Millisecond {
 		return
 	}
@@ -71,28 +110,35 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	if w := p.req.Window; !w.Unlimited {
 		until = minDeadline(until, w.End)
 	}
-	if !receipt {
-		t := p.ready[0]
-		limit := min(t.txLimit, p.transactionLimit())
-		if t.timeLeft(t.op, now, limit) <= p.writeReserve(limit)+cost+wait+100*time.Millisecond {
-			return
-		}
-	}
-	if !until.After(now) || p.halt.Load() {
+	if !until.After(now) || p.halt.Load() || (!receipt && !p.groupHasBudget(now, cost, wait)) {
 		return
 	}
 	timer := time.NewTimer(time.Until(until))
 	defer timer.Stop()
 	defer p.phaseTimer(phase)()
-	// End the grace period on the first event (including stops or a
-	// writer completing out of order). Sweep only already published peers.
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-	case <-p.readCtx.Done():
-	case t := <-p.events:
-		p.accept(t)
-		p.receiveReady()
+	for {
+		select {
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-p.readCtx.Done():
+			return
+		case t := <-p.events:
+			joined := t.writing == receipt && (receipt || t.preparedOK)
+			p.accept(t)
+			p.receiveReady()
+			// Never turn an unrelated event into another opportunity to wait.
+			// A newly received transaction can have a tighter deadline.
+			if !p.burstGrouping || !joined || p.halt.Load() || p.running == 0 || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
+				return
+			}
+			oldest := p.groupStart(receipt)
+			now = time.Now()
+			if oldest.IsZero() || oldest.Before(first) || !now.Before(until) || (!receipt && !p.groupHasBudget(now, cost, until.Sub(now))) {
+				return
+			}
+		}
 	}
 }
 

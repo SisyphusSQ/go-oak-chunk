@@ -252,6 +252,14 @@ func (r *obRun) observeWrite(j *obJob) {
 	r.learnWrite(j)
 	if j.deleteDiag.Kind != "" || j.deleteDiag.Elapsed > 0 || j.effect == Committed || j.effect == RolledBack {
 		r.observePhase("delete", j.deleteDiag.Elapsed)
+		if r.req.IndependentPartitions {
+			switch j.proof.cache {
+			case "hit":
+				r.observePhase("delete_cached", j.deleteDiag.Elapsed)
+			case "miss", "expired", "disabled":
+				r.observePhase("delete_checked", j.deleteDiag.Elapsed)
+			}
+		}
 	}
 	if j.routeProbed {
 		r.observePhase("post_delete_route", j.routeElapsed)

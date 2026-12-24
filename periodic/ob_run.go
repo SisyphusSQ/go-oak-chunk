@@ -25,6 +25,7 @@ type obExplainKey struct {
 
 type obRun struct {
 	grouping        bool
+	burstGrouping   bool
 	shareCatalog    bool
 	drainAt         time.Time
 	guardOnly       bool
@@ -953,7 +954,11 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return op, cancel, sessionError(op, ErrIdentity)
 		}
 		j.prepTiming.enter(prepTable)
-		if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
+		tableCtx := op
+		if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
+			tableCtx = context.WithValue(op, obStatementKey{}, "table")
+		}
+		if _, err = obCheckTableID(tableCtx, tx, r.req.Plan.Spec.Target); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
 				j.structureStage = detail.stage
@@ -1312,8 +1317,12 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		close(j.gate.done)
 	}
 	j.phase, j.effect = "execute", Unknown
+	deleteCtx := j.writeCtx
+	if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
+		deleteCtx = context.WithValue(j.writeCtx, obStatementKey{}, "delete")
+	}
 	start := time.Now()
-	res, err := tx.ExecContext(j.writeCtx, body, args...)
+	res, err := tx.ExecContext(deleteCtx, body, args...)
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
 	if err != nil {
 		var server *mysql.MySQLError
