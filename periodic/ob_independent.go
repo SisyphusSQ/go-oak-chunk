@@ -399,6 +399,12 @@ func (p *obPipeline) reportPrepared(t *obTurn) {
 	}
 	if t.prepTiming != nil {
 		p.reportPreparation(t.prepTiming)
+		if t.prepTiming.seen[prepTable] {
+			switch t.proof.cache {
+			case "miss", "expired", "disabled":
+				p.observePhase("prepare_table_"+t.proof.cache, t.prepTiming.elapsed[prepTable])
+			}
+		}
 		t.prepTiming = nil
 	}
 	if t.prepare > 0 {

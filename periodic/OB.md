@@ -212,7 +212,7 @@ through this batch, including prior groups. Timing does not imply a
 successful commit or durable receipt. The overlap observations are lower
 bounds from recent intervals. Do not add overlaps or phase percentiles.
 
-For a lone ready permit or receipt, the coordinator can collect a peer
+Under the original grouping policy, for a lone ready permit or receipt, the coordinator can collect a peer
 already in flight if the preceding callback of the same kind took at
 least 64 ms. The grace period is 1/32 of that cost, capped at 5 ms from
 the first completion. The first new event ends the wait. A permit also
@@ -220,6 +220,24 @@ requires headroom for the estimated callback cost, write reserve, grace
 period and 100 ms. Receipt grouping requires no prepared, preparing or
 parked readers. Never advance past a missing receipt. All normal checks
 remain mandatory. Runs without this capability retain nonblocking collection.
+
+After grouping, `SetPartitionBurstGroupingV1() bool` optionally collects
+several ready transactions or consecutive receipts within the same window.
+Use one timer anchored to the oldest completion. Never restart it on
+arrival. Stop waiting if any ready transaction lacks headroom, a receipt
+gap is observed, a stop is requested or no peer remains. Hooks still run
+serially. This changes neither dispatch budgets nor recovery eligibility.
+
+With phase observations enabled, `OBEngine.PartitionStatementV1(ctx)`
+returns `table` only on the pinned identity query and `delete` only on
+the independent DELETE call. An empty value covers all other statements,
+including catalog checks. Driver integrations can split prepare and execute
+without parsing SQL. Exclude driver.ErrSkip before prepared fallback.
+`prepare_table_miss`, `prepare_table_expired` and `prepare_table_disabled`
+are subsets of `prepare_table` by backend safety cache state. Likewise
+`delete_cached` and `delete_checked` split DELETE attempts by whether this
+turn hit the safety cache or revalidated in its transaction. These are not
+additional work or evidence of authorization.
 
 `permit_group_wait` and `receipt_group_wait` are per-group observations
 that overlap queue or receipt wait. The `prepare` duration excludes both

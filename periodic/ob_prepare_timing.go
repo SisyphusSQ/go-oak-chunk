@@ -1,6 +1,21 @@
 package periodic
 
-import "time"
+import (
+	"context"
+	"time"
+)
+
+type obStatementKey struct{}
+
+// PartitionStatementV1 names only the two tagged driver calls. No SQL,
+// connection, cursor or transaction identifier is exposed.
+func (OBEngine) PartitionStatementV1(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	kind, _ := ctx.Value(obStatementKey{}).(string)
+	return kind
+}
 
 // The writer owns these measurements until it publishes its turn. Only the
 // coordinator invokes OnPhaseTiming. Skipped checks do not contribute zeros.

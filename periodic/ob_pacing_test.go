@@ -103,12 +103,12 @@ func TestOBIndependentTimingAndRate(t *testing.T) {
 			t.Fatalf("bad attempt counts %v", phases)
 		}
 	}
-	for _, key := range []string{"prepare_session", "prepare_table", "prepare_safety", "prepare_recheck"} {
+	for _, key := range []string{"prepare_session", "prepare_table", "prepare_safety", "prepare_recheck", "prepare_table_miss", "delete_cached", "delete_checked"} {
 		if phases[key] != 2 {
-			t.Fatalf("only cold writers should recheck safety: %v", phases)
+			t.Fatalf("unexpected cache sample counts: %v", phases)
 		}
 	}
-	if phases["prepare_catalog"] < 1 || phases["prepare_catalog"] > 2 || phases["candidate"] != 6 || len(phases) != 30 {
+	if phases["prepare_catalog"] < 1 || phases["prepare_catalog"] > 2 || phases["candidate"] != 6 || len(phases) != 33 {
 		t.Fatalf("bad sample coverage %v", phases)
 	}
 }
