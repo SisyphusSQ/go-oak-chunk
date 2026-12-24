@@ -122,6 +122,11 @@ func TestOBAdmissionQueueAttribution(t *testing.T) {
 // Those slots have not consumed numbers. Neither their rate holds nor their
 // reserved rows may be lost when reducing width and selecting again.
 func TestOBRecoveryWithUnopenedTurns(t *testing.T) {
+	t.Run("nonblocking", func(t *testing.T) { testOBUnopenedRecovery(t, false) })
+	t.Run("grouped", func(t *testing.T) { testOBUnopenedRecovery(t, true) })
+}
+
+func testOBUnopenedRecovery(t *testing.T, grouped bool) {
 	synctest.Test(t, func(t *testing.T) {
 		f := independentFixture(t, 8)
 		f.txLimitMicros = 300000
@@ -174,6 +179,9 @@ func TestOBRecoveryWithUnopenedTurns(t *testing.T) {
 		if !r.SetCommitBudgetRelease(func(context.Context, Batch, bool) error { return ErrReceipt }) || !r.SetPartitionCoalescingV1() ||
 			!r.SetPartitionRecoveryV1(confirm, func(context.Context, []Batch) error { return ErrReceipt }) {
 			t.Fatal("recovery hooks")
+		}
+		if grouped && !r.SetPartitionGroupingV1() {
+			t.Fatal("grouping")
 		}
 		start := time.Now()
 		out, err := r.Run(t.Context())
