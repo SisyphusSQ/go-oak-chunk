@@ -51,12 +51,28 @@ func (s *obWriteTrace) failure(err error) {
 }
 
 func (p *obPipeline) reportWrite(t *obTurn) {
-	if p.writeDiagnostic == nil || t.trace.registered.IsZero() {
+	if t.trace.registered.IsZero() {
+		return
+	}
+	p.observePhase("queue", t.queued)
+	p.observePhase("queue_receive", t.receiveWait)
+	p.observePhase("queue_ready", t.readyWait)
+	p.observePhase("queue_issue", t.issueWait)
+	p.observePhase("queue_receipt_overlap", t.receiptOverlap)
+	p.observePhase("queue_permit_overlap", t.permitOverlap)
+	if !t.trace.checked.IsZero() {
+		p.observePhase("precheck", t.trace.checked.Sub(t.trace.registered))
+	}
+	if !t.trace.dispatched.IsZero() {
+		p.observePhase("gate", t.trace.dispatched.Sub(t.trace.checked))
+	}
+	if p.writeDiagnostic == nil {
 		return
 	}
 	defer func() { _ = recover() }()
 	s := t.trace
 	m := map[string]time.Duration{"permitLeft": s.permitLeft, "queue": t.queued, "permit": t.permit, "limit": t.txLimit, "reserve": t.reserve, "remaining": t.remaining}
+	t.queueTimes(m)
 	if !s.checked.IsZero() {
 		m["precheck"] = s.checked.Sub(s.registered)
 	}
@@ -104,4 +120,24 @@ func (p *obPipeline) reportWrite(t *obTurn) {
 		s.failure(t.err)
 	}
 	p.writeDiagnostic(t.batch.Number, t.slot+1, s.point, s.reason, t.deleteDiag.Kind, s.code, t.deleteDiag.ErrorNumber, errors.Is(t.err, ErrRollback), m)
+}
+
+func (t *obTurn) queueTimes(m map[string]time.Duration) {
+	if !t.beginReady.IsZero() {
+		m["beginWait"] = t.beginWait
+	}
+	m["receiptOverlap"], m["permitOverlap"] = t.receiptOverlap, t.permitOverlap
+	m["queueReceive"], m["queueReady"], m["queueIssue"] = t.receiveWait, t.readyWait, t.issueWait
+}
+
+type obIOInterval struct{ start, end time.Time }
+
+func (i obIOInterval) since(ready time.Time) time.Duration {
+	if !i.end.After(ready) {
+		return 0
+	}
+	if ready.Before(i.start) {
+		ready = i.start
+	}
+	return i.end.Sub(ready)
 }

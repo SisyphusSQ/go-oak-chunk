@@ -95,12 +95,13 @@ func TestOBIndependentTimingAndRate(t *testing.T) {
 			t.Fatalf("bad event counts %v", phases)
 		}
 	}
-	for _, key := range []string{"prepare", "delete", "post_delete_route", "commit", "receipt_wait"} {
+	for _, key := range []string{"prepare", "delete", "post_delete_route", "commit", "receipt_wait",
+		"queue", "queue_receive", "queue_ready", "queue_issue", "queue_receipt_overlap", "queue_permit_overlap", "precheck", "gate"} {
 		if phases[key] != 4 {
 			t.Fatalf("bad attempt counts %v", phases)
 		}
 	}
-	if phases["candidate"] != 6 || len(phases) != 9 {
+	if phases["candidate"] != 6 || len(phases) != 17 {
 		t.Fatalf("bad sample coverage %v", phases)
 	}
 }

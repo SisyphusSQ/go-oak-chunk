@@ -25,6 +25,9 @@ type obPipeline struct {
 	free                []int
 	lastPreparedBackend []uint64
 	ready, issued       []*obTurn
+	beforeBegin         []*obTurn
+	lastPermit          obIOInterval
+	lastReceipts        [2]obIOInterval
 	tentative           []*obTurn
 	aged                []*obJob
 	age                 time.Duration
@@ -41,16 +44,18 @@ type obPipeline struct {
 
 type obTurn struct {
 	obJob
-	slot                         int
-	preparedOK                   bool
-	preparedAt                   time.Time
-	queued, permit               time.Duration
-	op                           context.Context
-	cancel                       context.CancelFunc
-	writing                      bool
-	finished, wroteAt            time.Time
-	candidate, throttle, prepare time.Duration
-	catalog                      time.Time
+	slot                                         int
+	readObserved, preparedOK                     bool
+	preparedAt, receivedAt, beginReady           time.Time
+	beginWait, receiveWait, readyWait, issueWait time.Duration
+	receiptOverlap, permitOverlap                time.Duration
+	queued, permit                               time.Duration
+	op                                           context.Context
+	cancel                                       context.CancelFunc
+	writing                                      bool
+	finished, wroteAt                            time.Time
+	candidate, throttle, prepare                 time.Duration
+	catalog                                      time.Time
 }
 
 func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) error {
@@ -89,7 +94,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		if err := p.fill(ctx); err != nil {
 			return p.drain(ctx, err)
 		}
-		if p.running == 0 && len(p.issued) == 0 && len(p.ready) == 0 {
+		if p.running == 0 && len(p.issued) == 0 && len(p.ready) == 0 && len(p.beforeBegin) == 0 {
 			if r.req.Remaining.Rows != nil && out.CommittedRows-r.req.Confirmed >= *r.req.Remaining.Rows {
 				out.Reason = oak.ControlledBudgetReached
 			} else {
@@ -99,7 +104,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		}
 		// Coalesce only work already ready. Never wait for all readers, all
 		// pinned transactions or an unrelated later receipt to line up.
-		if !p.flushable() && len(p.ready) == 0 && !p.halt.Load() {
+		if !p.flushable() && len(p.ready) == 0 && len(p.beforeBegin) == 0 && !p.halt.Load() {
 			if p.running == 0 {
 				p.out.Frozen = true
 				return p.drain(ctx, ErrReceipt)
@@ -118,6 +123,14 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		}
 		if !p.halt.Load() && readCtx.Err() == nil && !r.drainDue() {
 			p.admit(ctx)
+		}
+		// A writer can finish during registration, or its receipt may
+		// already have been collected after the last flush. Process both
+		// before opening more transactions. Never wait for a busy writer
+		// or for a gap in the receipt prefix to close.
+		if len(p.beforeBegin) > 0 && !p.halt.Load() && ctx.Err() == nil && readCtx.Err() == nil &&
+			!r.drainDue() && len(p.events) == 0 && !p.flushable() {
+			p.startPreparations(ctx)
 		}
 		if p.halt.Load() {
 			if err := p.drain(ctx, nil); err != nil {
@@ -206,8 +219,34 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 	if p.halt.Load() || p.readCtx.Err() != nil || p.drainDue() {
 		return
 	}
+	if p.recovery != nil {
+		// Keep the original row and rate reservations, but no transaction,
+		// batch number or permit while the coordinator is occupied.
+		t.beginReady = time.Now()
+		t.phase = "await_begin"
+		return
+	}
+	p.prepare(ctx, t)
+}
+
+func (p *obPipeline) startPreparations(ctx context.Context) {
+	for _, t := range p.beforeBegin {
+		p.running++
+		go func(t *obTurn) {
+			defer p.publish(t)
+			if p.halt.Load() || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
+				return
+			}
+			t.beginWait = time.Since(t.beginReady)
+			p.prepare(ctx, t)
+		}(t)
+	}
+	p.beforeBegin = nil
+}
+
+func (p *obPipeline) prepare(ctx context.Context, t *obTurn) {
 	t.phase = "prepare"
-	started = time.Now()
+	started := time.Now()
 	// Recheck on this writer when due. A concurrent refresh never lets
 	// another writer skip validation based on a still-pending result.
 	t.catalog = p.catalogStart()
@@ -250,14 +289,25 @@ func (p *obPipeline) receive() {
 		p.observeWrite(&t.obJob)
 		return
 	}
-	// Only a completed prepare establishes this slot's baseline. It is
-	// independent of both the catalog cache and the durable commit prefix.
 	if t.preparedOK {
+		t.receivedAt = time.Now()
 		p.lastPreparedBackend[t.slot] = t.writer.OBRoute.Backend
 	}
-	p.observePhase("candidate", t.candidate)
-	if t.throttle > 0 {
-		p.observePhase("throttle", t.throttle)
+	// A parked reader may be retired without a second event, or
+	// republished unchanged if a stop races its preparation grant.
+	if !t.readObserved {
+		t.readObserved = true
+		p.observePhase("candidate", t.candidate)
+		if t.throttle > 0 {
+			p.observePhase("throttle", t.throttle)
+		}
+	}
+	if t.phase == "await_begin" && t.err == nil {
+		p.beforeBegin = append(p.beforeBegin, t)
+		return
+	}
+	if !t.beginReady.IsZero() {
+		p.observePhase("begin_wait", t.beginWait)
 	}
 	if t.prepare > 0 {
 		p.observePhase("prepare", t.prepare)
@@ -286,6 +336,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 	if len(p.ready) == 0 {
 		return
 	}
+	admission := time.Now()
 	used := make(map[uint64]bool, len(p.conns))
 	for _, t := range p.issued {
 		used[t.writer.ConnectionID] = true
@@ -352,8 +403,19 @@ func (p *obPipeline) admit(ctx context.Context) {
 		t.remaining = t.trace.permitLeft
 		t.reserve = reserve
 		t.queued = start.Sub(t.preparedAt)
+		t.receiveWait = t.receivedAt.Sub(t.preparedAt)
+		t.readyWait = admission.Sub(t.receivedAt)
+		t.issueWait = start.Sub(admission)
+		// Every cycle collects all pending events before flushing. A
+		// preparation can overlap the previous and the current flush, but
+		// only one previous permit. Neither interval includes this permit.
+		t.permitOverlap = p.lastPermit.since(t.preparedAt)
+		for _, receipt := range p.lastReceipts {
+			t.receiptOverlap += receipt.since(t.preparedAt)
+		}
 		t.permit = registered.Sub(start)
 	}
+	p.lastPermit = obIOInterval{start, registered}
 	// All reservations in this subset were registered together. Keep them
 	// behind earlier in-flight receipts even if their writes never start.
 	if p.hooks.ReleaseAgedBatch != nil || p.guardOnly {
@@ -407,12 +469,14 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	prefix := p.issued[:n]
 	p.issued = p.issued[n:]
 	jobs := p.collect(prefix)
+	started := time.Now()
 	if err := p.obSettle(ctx, jobs, p.out); err != nil {
 		return err
 	}
 	if p.recovery != nil && !p.halt.Load() {
 		p.recovery.streak = 0
 	}
+	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, time.Now()}
 	p.recoverWidth(n)
 	for _, t := range prefix {
 		p.retire(t, true)
@@ -482,6 +546,12 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		}
 		p.receive()
 	}
+	// Unopened turns have no holds or receipts. A verified recovery
+	// rereads them from the durable cursor, just like unissued reads.
+	for _, t := range p.beforeBegin {
+		p.retire(t, true)
+	}
+	p.beforeBegin = nil
 	if len(p.tentative) > 0 {
 		// A failed sibling blocks retries, but cannot turn a clean provisional
 		// rollback into a registration. Undo depends only on these local holds.

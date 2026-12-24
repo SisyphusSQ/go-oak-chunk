@@ -69,6 +69,10 @@ func (p *obPipeline) report(t *obTurn, point, reason string, n, deadlineSlot int
 			m["limit"] = limit
 		}
 		if t.guardEntered {
+			t.queueTimes(m)
+			if point == "before_delete" {
+				m["reserve"] = t.reserve
+			}
 			m["queue"] = t.queued
 			m["permit"] = t.permit
 		}
