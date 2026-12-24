@@ -180,6 +180,34 @@ to different slots. A diagnostic number with registered=false is not a permit.
 InitializationBindingReason gives a redacted reason on the original init error.
 These observers do not authorize execution or affect recovery.
 
+### Bounded grouping and preparation observations
+
+After installing both recovery and coalescing, a fresh run may opt into
+`SetPartitionGroupingV1() bool` before Run. Hooks still execute serially.
+With a positive catalog interval, a due catalog check returns to the
+coordinator for another grant before opening a transaction. The original
+rate and row reservations remain held. If the check has expired at the
+second grant, repeat the original inline check once on the same writer.
+A zero interval retains the original per-turn check.
+
+For a lone ready permit or receipt, the coordinator can collect a peer
+already in flight if the preceding callback of the same kind took at
+least 64 ms. The grace period is 1/32 of that cost, capped at 5 ms from
+the first completion. The first new event ends the wait. A permit also
+requires headroom for the estimated callback cost, write reserve, grace
+period and 100 ms. Receipt grouping requires no prepared, preparing or
+parked readers. Never advance past a missing receipt. All normal checks
+remain mandatory. Runs without this capability retain nonblocking collection.
+
+`permit_group_wait` and `receipt_group_wait` are per-group observations
+that overlap queue or receipt wait. The `prepare` duration excludes both
+admission waits (`begin_wait` sums those waits). Preparation substeps are
+`prepare_catalog`, `prepare_isolation`, `prepare_begin`, `prepare_pin`,
+`prepare_binding`, `prepare_session`, `prepare_table`, `prepare_safety`
+and `prepare_recheck`. Only executed steps are reported, including a
+failing step. A repeated catalog check contributes to the same turn.
+No observer runs on a writer goroutine.
+
 ### Per-writer observations
 
 Before Run, install `SetPartitionWriteDiagnosticV1(OBWriteDiagnosticV1) bool` on an independent runner. The coordinator calls it once per successfully registered batch in issue order before receipt processing. Its parameters are batch, one-based slot, point, reason, DELETE error kind, point and DELETE server numbers, rollback failure flag and an owned duration map. Consume bounded samples without blocking. Callback panics are isolated. No observation authorizes release or replay.

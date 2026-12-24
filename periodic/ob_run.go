@@ -24,6 +24,7 @@ type obExplainKey struct {
 }
 
 type obRun struct {
+	grouping        bool
 	drainAt         time.Time
 	guardOnly       bool
 	writeDiagnostic OBWriteDiagnosticV1
@@ -343,6 +344,7 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
+	prepTiming         *obPrepareTiming
 	trace              obWriteTrace
 	previous, gate     *obDispatchGate
 	remaining, reserve time.Duration
@@ -839,6 +841,20 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	return op, cancel, r.control.checkTime(op)
 }
 
+func (r *obRun) prepareCatalog(parent context.Context, j *obJob) error {
+	j.prepTiming.enter(prepCatalog)
+	ctx, cancel := context.WithTimeout(parent, r.req.Remaining.Statement)
+	defer cancel()
+	if err := r.control.checkTime(ctx); err != nil {
+		return err
+	}
+	if _, stage, err := obCatalogRecheck(ctx, j.conn, &j.writer, r.req.Plan); err != nil {
+		j.phase, j.structureStage = "structure", stage
+		return err
+	}
+	return r.control.checkTime(ctx)
+}
+
 func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (op context.Context, cancel context.CancelFunc, err error) {
 	defer func() {
 		if recover() != nil {
@@ -846,21 +862,9 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		}
 	}()
 	if runCatalog {
-		catalogCtx, catalogCancel := context.WithTimeout(parent, r.req.Remaining.Statement)
-		if err = r.control.checkTime(catalogCtx); err != nil {
-			catalogCancel()
+		if err = r.prepareCatalog(parent, j); err != nil {
 			return nil, nil, err
 		}
-		if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
-			catalogCancel()
-			j.phase, j.structureStage = "structure", stage
-			return nil, nil, recheckErr
-		}
-		if err = r.control.checkTime(catalogCtx); err != nil {
-			catalogCancel()
-			return nil, nil, err
-		}
-		catalogCancel()
 	}
 	op, j.writeCtx, cancel = statementContexts(parent, r.req.Remaining.Statement)
 	if err = r.control.checkTime(op); err != nil {
@@ -868,6 +872,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	}
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
+		j.prepTiming.enter(prepIsolation)
 		j.isolation, err = j.idleIsolation(op)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
@@ -878,6 +883,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return op, cancel, err
 		}
 	}
+	j.prepTiming.enter(prepBegin)
 	j.phase = "begin"
 	j.beginRequested = time.Now()
 	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
@@ -893,10 +899,12 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	j.tx = tx
 	j.txStarted = time.Now()
 	j.phase = "structure"
+	j.prepTiming.enter(prepPin)
 	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
 		j.structureStage = "ob_batch_pin"
 		return op, cancel, err
 	}
+	j.prepTiming.enter(prepBinding)
 	var pinned uint64
 	if opts != nil {
 		if pinned, err = j.checkTxBinding(op, 0, "ob_tx_binding"); err != nil {
@@ -924,6 +932,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	j.proof.cache, j.proof.clear = cache, clearReason
 	j.proof.previous = compareOB(j.previousBackend != 0, route.Backend == j.previousBackend)
 	if !fresh {
+		j.prepTiming.enter(prepSession)
 		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
 		if err != nil {
 			var detail *obIdentityFailure
@@ -942,6 +951,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			j.structureStage = "ob_backend_mismatch"
 			return op, cancel, sessionError(op, ErrIdentity)
 		}
+		j.prepTiming.enter(prepTable)
 		if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -951,6 +961,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			}
 			return op, cancel, err
 		}
+		j.prepTiming.enter(prepSafety)
 		if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -963,6 +974,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return op, cancel, sessionError(op, err)
 		}
 		if opts != nil {
+			j.prepTiming.enter(prepRecheck)
 			if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
 				j.structureStage = "ob_tx_binding"
 				return op, cancel, err

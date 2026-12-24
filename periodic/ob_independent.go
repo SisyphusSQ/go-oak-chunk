@@ -32,7 +32,7 @@ type obPipeline struct {
 	aged                []*obJob
 	age                 time.Duration
 	events              chan *obTurn
-	running             int
+	running, preparing  int
 	reserved            int64
 	rate                obRate
 	halt, blocked       atomic.Bool
@@ -102,7 +102,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 			}
 			return nil
 		}
-		// Coalesce only work already ready. Never wait for all readers, all
+		// Take the ready events before bounded grouping. Never wait for all readers,
 		// pinned transactions or an unrelated later receipt to line up.
 		if !p.flushable() && len(p.ready) == 0 && len(p.beforeBegin) == 0 && !p.halt.Load() {
 			if p.running == 0 {
@@ -112,6 +112,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 			p.receive()
 		}
 		p.receiveReady()
+		p.groupPeers(ctx, true)
 		didFlush := p.flushable()
 		if !p.halt.Load() {
 			if err := p.flush(ctx); err != nil {
@@ -121,7 +122,8 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		if p.coalesce && didFlush {
 			p.receiveReady()
 		}
-		if !p.halt.Load() && readCtx.Err() == nil && !r.drainDue() {
+		p.groupPeers(ctx, false)
+		if !p.halt.Load() && ctx.Err() == nil && readCtx.Err() == nil && !r.drainDue() {
 			p.admit(ctx)
 		}
 		// A writer can finish during registration, or its receipt may
@@ -231,13 +233,14 @@ func (p *obPipeline) start(ctx context.Context, t *obTurn, after *Cursor) {
 
 func (p *obPipeline) startPreparations(ctx context.Context) {
 	for _, t := range p.beforeBegin {
+		p.preparing++
 		p.running++
 		go func(t *obTurn) {
 			defer p.publish(t)
 			if p.halt.Load() || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
 				return
 			}
-			t.beginWait = time.Since(t.beginReady)
+			t.beginWait += time.Since(t.beginReady)
 			p.prepare(ctx, t)
 		}(t)
 	}
@@ -247,13 +250,41 @@ func (p *obPipeline) startPreparations(ctx context.Context) {
 func (p *obPipeline) prepare(ctx context.Context, t *obTurn) {
 	t.phase = "prepare"
 	started := time.Now()
-	// Recheck on this writer when due. A concurrent refresh never lets
-	// another writer skip validation based on a still-pending result.
-	t.catalog = p.catalogStart()
-	t.op, t.cancel, t.err = p.obPrepareTx(ctx, &t.obJob, !t.catalog.IsZero())
+	defer func() {
+		t.preparedAt = time.Now()
+		t.prepare += t.preparedAt.Sub(started)
+		if t.phase == "await_begin" {
+			t.beginReady = t.preparedAt
+		}
+		if t.prepTiming != nil {
+			t.prepTiming.finish(t.preparedAt)
+		}
+	}()
+	if p.req.OnPhaseTiming != nil && t.prepTiming == nil {
+		t.prepTiming = &obPrepareTiming{}
+	}
+	// A slow catalog query can finish inside another writer's permit or
+	// receipt. Hand the slot back without a transaction or statement timer.
+	// Count the query in prepare, never the second wait for admission.
+	recheck := false
+	if t.catalog.IsZero() {
+		t.catalog = p.catalogStart()
+		recheck = !t.catalog.IsZero()
+		if recheck && p.grouping && p.req.CatalogRecheckInterval > 0 {
+			t.err = p.prepareCatalog(ctx, &t.obJob)
+			if t.err == nil {
+				t.phase = "await_begin"
+			}
+			return
+		}
+	} else if p.currentTime().Sub(t.catalog) >= p.req.CatalogRecheckInterval {
+		// Do not reuse a stale check, even if another writer refreshed meanwhile.
+		// Fall back to the original inline check once to avoid a requeue loop.
+		t.catalog = p.currentTime()
+		recheck = true
+	}
+	t.op, t.cancel, t.err = p.obPrepareTx(ctx, &t.obJob, recheck)
 	t.preparedOK = t.err == nil
-	t.preparedAt = time.Now()
-	t.prepare = t.preparedAt.Sub(started)
 }
 
 func (p *obPipeline) write(t *obTurn) {
@@ -282,12 +313,19 @@ func (p *obPipeline) publish(t *obTurn) {
 }
 
 func (p *obPipeline) receive() {
-	t := <-p.events
+	p.accept(<-p.events)
+}
+
+func (p *obPipeline) accept(t *obTurn) {
 	p.running--
 	if t.writing {
 		t.finished = t.wroteAt
 		p.observeWrite(&t.obJob)
 		return
+	}
+	// Only a preparation grant can publish a previously observed reader.
+	if t.readObserved {
+		p.preparing--
 	}
 	if t.preparedOK {
 		t.receivedAt = time.Now()
@@ -302,24 +340,34 @@ func (p *obPipeline) receive() {
 			p.observePhase("throttle", t.throttle)
 		}
 	}
+	// Publish a successful catalog check before granting the next group.
+	// Peers still check their own route, binding and backend safety in tx.
+	if t.err == nil && !t.catalog.IsZero() {
+		p.catalogComplete(t.catalog)
+	}
 	if t.phase == "await_begin" && t.err == nil {
 		p.beforeBegin = append(p.beforeBegin, t)
 		return
 	}
-	if !t.beginReady.IsZero() {
-		p.observePhase("begin_wait", t.beginWait)
-	}
-	if t.prepare > 0 {
-		p.observePhase("prepare", t.prepare)
-	}
-	if t.err == nil && !t.catalog.IsZero() {
-		p.catalogComplete(t.catalog)
-	}
+	p.reportPrepared(t)
 	if len(t.page) == 0 && t.err == nil {
 		p.retire(t, false)
 		return
 	}
 	p.ready = append(p.ready, t)
+}
+
+func (p *obPipeline) reportPrepared(t *obTurn) {
+	if !t.beginReady.IsZero() && !t.preparedAt.IsZero() {
+		p.observePhase("begin_wait", t.beginWait)
+	}
+	if t.prepTiming != nil {
+		p.reportPreparation(t.prepTiming)
+		t.prepTiming = nil
+	}
+	if t.prepare > 0 {
+		p.observePhase("prepare", t.prepare)
+	}
 }
 
 func (p *obPipeline) retire(t *obTurn, again bool) {
@@ -549,6 +597,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	// Unopened turns have no holds or receipts. A verified recovery
 	// rereads them from the durable cursor, just like unissued reads.
 	for _, t := range p.beforeBegin {
+		p.reportPrepared(t)
 		p.retire(t, true)
 	}
 	p.beforeBegin = nil
