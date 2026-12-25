@@ -89,7 +89,7 @@ func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 			if t.finished.After(through) {
 				through = t.finished
 			}
-			slow := t.deleteDiag.Elapsed >= 2250*time.Millisecond
+			slow := t.deleteDiag.Elapsed >= obSlowDelete
 			if slow || through.Sub(t.finished) >= 750*time.Millisecond {
 				// Late followers may arrive in separate callbacks. Count the
 				// same blocking head only once, without awarding clean credit.
@@ -105,9 +105,16 @@ func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 				p.reduceWidth()
 			} else {
 				p.clean = 0
+				p.feedback = obFeedback{}
 			}
 			return
 		}
+	}
+	if p.feedbackTarget > 0 {
+		if !p.halt.Load() && !p.settlingDrain {
+			p.observeFeedback(prefix, time.Now())
+		}
+		return
 	}
 	p.recoverWidth(len(prefix))
 }

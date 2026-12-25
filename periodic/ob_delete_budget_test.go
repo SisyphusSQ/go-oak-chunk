@@ -15,9 +15,10 @@ import (
 )
 
 func TestOBGuardedDeleteRecovery(t *testing.T) {
-	for _, mode := range []string{"aged", "4012", "rollback", "route", "lost", "client", "early", "wrapped", "late_success", "client_rollback", "client_route", "unconfirmed"} {
+	for _, mode := range []string{"aged", "4012", "rollback", "route", "lost", "client", "early", "wrapped", "late_success", "client_rollback", "client_route", "unconfirmed", "aged_feedback", "client_feedback"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				mode, feedback := strings.CutSuffix(mode, "_feedback")
 				f := independentFixture(t, 2)
 				f.emptyPartition = "p0"
 				rows := int64(1)
@@ -134,6 +135,9 @@ func TestOBGuardedDeleteRecovery(t *testing.T) {
 				}, nil)
 				if !r.SetPartitionPacingV3() {
 					t.Fatal("adaptive pacing registration")
+				}
+				if feedback && !r.SetPartitionPacingV4(4200) {
+					t.Fatal("feedback registration")
 				}
 				if !r.SetPartitionDeleteBudgetV1() || r.SetPartitionDeleteBudgetV1() {
 					t.Fatal("guard registration")

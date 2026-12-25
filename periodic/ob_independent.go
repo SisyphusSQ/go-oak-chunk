@@ -19,6 +19,7 @@ type obPipeline struct {
 	lastGate *obDispatchGate
 	width    int
 	clean    int
+	feedback obFeedback
 	*obRun
 	out                 *OBResult
 	parts               []string
@@ -48,6 +49,7 @@ type obPipeline struct {
 }
 
 type obTurn struct {
+	sample *obFeedbackWindow
 	obJob
 	slot                                         int
 	cold, readObserved, preparedOK               bool
@@ -191,7 +193,10 @@ func (p *obPipeline) fill(ctx context.Context) error {
 		limit := p.lockWait.limit(part, min(l.BatchSize, int((credit+int64(n)-1)/int64(n))))
 		p.reserved += int64(limit)
 		credit -= int64(limit)
-		t := &obTurn{slot: slot, obJob: obJob{
+		if p.feedbackTarget > 0 && p.feedback.window == nil {
+			p.feedback.window = &obFeedbackWindow{}
+		}
+		t := &obTurn{slot: slot, sample: p.feedback.window, obJob: obJob{
 			part: part, conn: p.conns[slot], writer: p.req.Writers[slot], previousBackend: p.lastPreparedBackend[slot],
 			limit: limit, phase: "select", effect: NoWrite,
 		}}
@@ -647,6 +652,7 @@ func (p *obPipeline) flush(ctx context.Context) error {
 }
 
 func (p *obPipeline) reduceWidth() {
+	p.feedback = obFeedback{}
 	p.width = min(len(p.conns), max(2, p.width/2))
 	p.clean = 0
 }

@@ -27,17 +27,26 @@ func adaptiveRunner(t *testing.T, f *obFixture) *obRun {
 // eight immediately, or restarting at full width after a rollback, also fails.
 func TestOBAdaptiveDeleteConcurrency(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		writers int
-		timeout uint16
+		name     string
+		writers  int
+		timeout  uint16
+		feedback bool
 	}{
-		{"stable", 8, 0}, {"approved_six", 6, 0}, {"approved_two", 2, 0},
-		{"delete_timeout", 8, 4012}, {"lock_wait", 8, 1205},
+		{"stable", 8, 0, false}, {"approved_six", 6, 0, false}, {"approved_two", 2, 0, false},
+		{"delete_timeout", 8, 4012, false}, {"lock_wait", 8, 1205, false},
+		{"feedback_timeout", 8, 4012, true}, {"feedback_lock_wait", 8, 1205, true},
+		{"feedback_six", 6, 0, true}, {"feedback_four", 4, 4012, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := independentFixture(t, tc.writers)
 				rows := int64(480)
+				latency := 100 * time.Millisecond
+				if tc.feedback {
+					rows = 1600
+					latency = time.Second
+					f.req.Window.End = time.Now().UTC().Add(10 * time.Minute)
+				}
 				f.maxKey = rows
 				f.req.Remaining.Rows = &rows
 				f.hooks.RecoverDeleteTimeout = true
@@ -67,14 +76,17 @@ func TestOBAdaptiveDeleteConcurrency(t *testing.T) {
 						}
 						update(&recovered)
 					}
-					if tc.timeout != 0 && n == 8 && injected.CompareAndSwap(false, true) {
+					if tc.timeout != 0 && n == int32(tc.writers) && injected.CompareAndSwap(false, true) {
 						time.Sleep(10 * time.Millisecond)
 						return nil, &mysql.MySQLError{Number: tc.timeout}
 					}
-					time.Sleep(100 * time.Millisecond)
+					time.Sleep(latency)
 					return driver.RowsAffected(1), nil
 				}
 				r := adaptiveRunner(t, f)
+				if tc.feedback && !r.SetPartitionPacingV4(4200) {
+					t.Fatal("feedback registration")
+				}
 				out, err := r.Run(t.Context())
 				t.Logf("initial=%d peak=%d after timeout=%d recovered=%d rows=%d", warm.Load(), peak.Load(), retryPeak.Load(), recovered.Load(), out.ConfirmedRows)
 				if err != nil || out.Frozen || out.ConfirmedRows != rows || len(f.receipts) != int(rows) || len(out.Pending)+len(out.Deferred) != 0 {
@@ -83,7 +95,7 @@ func TestOBAdaptiveDeleteConcurrency(t *testing.T) {
 				if warm.Load() != int32(min(4, tc.writers)) || peak.Load() != int32(tc.writers) {
 					t.Fatal("wrong initial or peak concurrency")
 				}
-				if tc.timeout != 0 && (released.Load() == 0 || retryPeak.Load() != 4 || recovered.Load() != 8) {
+				if tc.timeout != 0 && (released.Load() == 0 || retryPeak.Load() != int32(tc.writers/2) || recovered.Load() != int32(tc.writers)) {
 					t.Fatal("missing pressure backoff or recovery")
 				}
 				for i, rc := range f.receipts {
