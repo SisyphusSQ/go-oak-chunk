@@ -212,6 +212,32 @@ through this batch, including prior groups. Timing does not imply a
 successful commit or durable receipt. The overlap observations are lower
 bounds from recent intervals. Do not add overlaps or phase percentiles.
 
+A fresh runner with catalog sharing and burst grouping may opt into
+`SetPartitionEventReceptionV1() bool` before Run. While a registration
+or receipt hook blocks, one receiver can accept already launched turns,
+park readers and publish catalog results. It cannot issue numbers, grant
+BEGIN, call observers or hooks, advance a cursor or authorize SQL. The
+coordinator joins the receiver even on failure, before acting on the
+result. Only the original registration prefix gets permits. After a
+durable receipt the coordinator may refill free slots before registration
+of a different prepared group. Those reads still obey row and rate
+reservations, and park before BEGIN. A waiting prepared peer has priority
+over opening another transaction. Transaction deadlines are unchanged.
+
+With this option, the original receipt timings are retained. The suffixes
+`_normal` and `_drain` on `receipt_wait`, `receipt_order` and
+`receipt_coordinator` split samples at collection, not at commit. Drain
+includes a prefix collected after an observed stop, deadline, failure
+or while joining for recovery. It does not prove an operator pause.
+`receipt_receive_normal` and `receipt_receive_drain` measure writer
+completion to event reception within the wait. `receipt_drain_join`
+measures the overlap of coordinator wait with joining in-flight work
+including speculative rollback. A prefix settled before the join has
+zero overlap. `receipt_normal` and `receipt_drain` measure the receipt
+callbacks per call, including failures and deferred evidence. These
+are not extra costs. An event accepted earlier can still wait for a
+serial hook. Compare total queue and total receipt wait as well.
+
 Under the original grouping policy, for a lone ready permit or receipt, the coordinator can collect a peer
 already in flight if the preceding callback of the same kind took at
 least 64 ms. The grace period is 1/32 of that cost, capped at 5 ms from

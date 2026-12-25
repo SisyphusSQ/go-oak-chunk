@@ -29,6 +29,7 @@ type obPipeline struct {
 	refreshing          *obCatalogRefresh // guarded by metaMu
 	receiptThrough      time.Time
 	lastPermit          obIOInterval
+	join                obIOInterval
 	lastReceipts        [2]obIOInterval
 	tentative           []*obTurn
 	aged                []*obJob
@@ -55,7 +56,7 @@ type obTurn struct {
 	op                                           context.Context
 	cancel                                       context.CancelFunc
 	writing                                      bool
-	finished, wroteAt                            time.Time
+	finished, wroteAt, arrivedAt                 time.Time
 	candidate, throttle, prepare                 time.Duration
 	catalog                                      time.Time
 	refresh                                      *obCatalogRefresh
@@ -125,17 +126,25 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		}
 		if p.coalesce && didFlush {
 			p.receiveReady()
+			// Reuse free slots only after settling the prefix. Overlap the
+			// next speculative read with registration, never BEGIN or a
+			// provisional hold. fill still charges the full row/rate budget.
+			if p.eventReception && len(p.ready) > 0 && !p.preparationStopped(ctx) {
+				if err := p.fill(ctx); err != nil {
+					return p.drain(ctx, err)
+				}
+			}
 		}
 		p.groupPeers(ctx, false)
 		if !p.halt.Load() && ctx.Err() == nil && readCtx.Err() == nil && !r.drainDue() {
 			p.admit(ctx)
 		}
-		// A writer can finish during registration, or its receipt may
+		// A peer can finish preparing during registration, or a receipt may
 		// already have been collected after the last flush. Process both
 		// before opening more transactions. Never wait for a busy writer
 		// or for a gap in the receipt prefix to close.
 		if len(p.beforeBegin) > 0 && !p.halt.Load() && ctx.Err() == nil && readCtx.Err() == nil &&
-			!r.drainDue() && len(p.events) == 0 && !p.flushable() {
+			!r.drainDue() && len(p.events) == 0 && len(p.ready) == 0 && !p.flushable() {
 			p.startPreparations(ctx)
 		}
 		if p.halt.Load() {
@@ -350,13 +359,19 @@ func (p *obPipeline) receive() {
 }
 
 func (p *obPipeline) accept(t *obTurn) {
+	p.routeEvent(t)
+	p.observeEvent(t)
+}
+
+// No callbacks here. In particular a catalog leader can release its peers
+// while the coordinator is in a hook. A follower still parks before BEGIN.
+func (p *obPipeline) routeEvent(t *obTurn) {
 	p.running--
 	if t.writing {
 		t.finished = t.wroteAt
-		p.observeWrite(&t.obJob)
+		t.arrivedAt = time.Now()
 		return
 	}
-	// Only a preparation grant can publish a previously observed reader.
 	if t.readObserved {
 		p.preparing--
 	}
@@ -364,8 +379,24 @@ func (p *obPipeline) accept(t *obTurn) {
 		t.receivedAt = time.Now()
 		p.lastPreparedBackend[t.slot] = t.writer.OBRoute.Backend
 	}
-	// A parked reader may be retired without a second event, or
-	// republished unchanged if a stop races its preparation grant.
+	if !t.catalog.IsZero() || t.refresh != nil {
+		p.finishCatalog(t)
+	}
+	switch {
+	case t.phase == "await_begin" && t.err == nil:
+		p.beforeBegin = append(p.beforeBegin, t)
+	case len(t.page) == 0 && t.err == nil:
+		p.retire(t, false)
+	default:
+		p.ready = append(p.ready, t)
+	}
+}
+
+func (p *obPipeline) observeEvent(t *obTurn) {
+	if t.writing {
+		p.observeWrite(&t.obJob)
+		return
+	}
 	if !t.readObserved {
 		t.readObserved = true
 		p.observePhase("candidate", t.candidate)
@@ -373,21 +404,9 @@ func (p *obPipeline) accept(t *obTurn) {
 			p.observePhase("throttle", t.throttle)
 		}
 	}
-	// Publish a successful catalog check before granting the next group.
-	// Peers still check their own route, binding and backend safety in tx.
-	if !t.catalog.IsZero() || t.refresh != nil {
-		p.finishCatalog(t)
+	if t.phase != "await_begin" || t.err != nil {
+		p.reportPrepared(t)
 	}
-	if t.phase == "await_begin" && t.err == nil {
-		p.beforeBegin = append(p.beforeBegin, t)
-		return
-	}
-	p.reportPrepared(t)
-	if len(t.page) == 0 && t.err == nil {
-		p.retire(t, false)
-		return
-	}
-	p.ready = append(p.ready, t)
 }
 
 func (p *obPipeline) reportPrepared(t *obTurn) {
@@ -479,15 +498,23 @@ func (p *obPipeline) admit(ctx context.Context) {
 	p.out.NextNumber = issue.NextNumber
 	deadline := obEarliestDeadline(ops)
 	start := time.Now()
-	if err := p.registerOBWave(ctx, jobs, deadline); err != nil {
-		p.ready[0].err = err
+	// Freeze the registered prefix. Events received during the callback
+	// append to ready, but only this prefix owns permits and batch numbers.
+	wave := p.ready
+	var registered time.Time
+	if err := p.duringIO(func() error {
+		err := p.registerOBWave(ctx, jobs, deadline)
+		registered = time.Now()
+		return err
+	}); err != nil {
+		wave[0].err = err
 		p.halt.Store(true)
 		return
 	}
-	registered := time.Now()
+
 	limit := p.transactionLimit()
 	reserve := p.writeReserve(limit)
-	for _, t := range p.ready {
+	for _, t := range wave {
 		t.trace.registered = registered
 		t.trace.permitLeft = t.timeLeft(t.op, registered, min(limit, t.txLimit))
 		t.remaining = t.trace.permitLeft
@@ -511,7 +538,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 	if p.hooks.ReleaseAgedBatch != nil || p.guardOnly {
 		age, stale := p.agedWave(jobs, deadline)
 		if stale || p.halt.Load() {
-			for _, t := range p.ready {
+			for _, t := range wave {
 				t.trace.point, t.trace.reason = "after_permit", "peer_stop"
 				if stale {
 					t.trace.reason = "peer_budget"
@@ -524,7 +551,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 				}
 			}
 			if stale {
-				p.reportAge(deadline)
+				p.reportAge(wave, deadline)
 			}
 			if p.hooks.ReleaseAgedBatch != nil {
 				p.age, p.aged = max(age, time.Nanosecond), jobs
@@ -533,7 +560,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 			return
 		}
 	}
-	for _, t := range p.ready {
+	for _, t := range wave {
 		if p.hooks.ReleaseAgedBatch != nil {
 			p.lastGate = t.sequence(p.lastGate)
 		}
@@ -543,7 +570,11 @@ func (p *obPipeline) admit(ctx context.Context) {
 		p.running++
 		go p.write(t)
 	}
-	p.ready = nil
+	if len(p.ready) == len(wave) {
+		p.ready = nil
+	} else {
+		p.ready = p.ready[len(wave):]
+	}
 }
 
 // A later writer may finish first, but a missing earlier receipt must never
@@ -556,17 +587,29 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	if n == 0 {
 		return nil
 	}
+	// A soft stop may have arrived while receive was waiting for a
+	// writer. Settle this prefix as before, but do not call it steady state.
+	if p.eventReception && p.preparationStopped(ctx) {
+		p.settlingDrain = true
+		p.join = obIOInterval{}
+		defer func() { p.settlingDrain = false }()
+	}
 	prefix := p.issued[:n]
 	p.issued = p.issued[n:]
 	jobs := p.collect(prefix)
 	started := time.Now()
-	if err := p.obSettle(ctx, jobs, p.out); err != nil {
+	var settled time.Time
+	if err := p.duringIO(func() error {
+		err := p.obSettle(ctx, jobs, p.out)
+		settled = time.Now()
+		return err
+	}); err != nil {
 		return err
 	}
 	if p.recovery != nil && !p.halt.Load() {
 		p.recovery.streak = 0
 	}
-	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, time.Now()}
+	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, settled}
 	p.recoverWidth(n)
 	for _, t := range prefix {
 		p.retire(t, true)
@@ -600,11 +643,7 @@ func (p *obPipeline) collect(turns []*obTurn) []obJob {
 			p.receiptThrough = t.finished
 		}
 		ready := p.receiptThrough
-		p.observePhase("receipt_wait", now.Sub(t.finished))
-		p.observePhase("receipt_order", ready.Sub(t.finished))
-		p.observePhase("receipt_coordinator", now.Sub(ready))
-		p.observePhase("receipt_permit_overlap", p.lastPermit.since(ready))
-		p.observePhase("receipt_previous_overlap", p.lastReceipts[0].since(ready)+p.lastReceipts[1].since(ready))
+		p.observeReceipt(t, ready, now)
 		jobs = append(jobs, t.obJob)
 	}
 	return jobs
@@ -614,6 +653,9 @@ func (p *obPipeline) collect(turns []*obTurn) []obJob {
 // batch exactly once. Unnumbered speculative reads never advance a cursor.
 func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	p.halt.Store(true)
+	p.settlingDrain = true
+	defer func() { p.settlingDrain = false }()
+	joinStart := time.Now()
 	if prior != nil {
 		p.blocked.Store(true)
 	}
@@ -647,6 +689,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		}
 		p.receive()
 	}
+	p.join = obIOInterval{joinStart, time.Now()}
 	// Unopened turns have no holds or receipts. A verified recovery
 	// rereads them from the durable cursor, just like unissued reads.
 	for _, t := range p.beforeBegin {

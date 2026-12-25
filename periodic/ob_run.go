@@ -26,6 +26,8 @@ type obExplainKey struct {
 type obRun struct {
 	grouping        bool
 	burstGrouping   bool
+	eventReception  bool
+	settlingDrain   bool // coordinator only, while joining and settling a drain
 	shareCatalog    bool
 	drainAt         time.Time
 	guardOnly       bool
@@ -1443,7 +1445,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 
 func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 	if r.req.OnPhaseTiming != nil {
-		defer r.phaseTimer("receipt")()
+		defer r.receiptTimer()()
 	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
@@ -1461,7 +1463,7 @@ func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 
 func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err error) {
 	if r.req.OnPhaseTiming != nil {
-		defer r.phaseTimer("receipt")()
+		defer r.receiptTimer()()
 	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()

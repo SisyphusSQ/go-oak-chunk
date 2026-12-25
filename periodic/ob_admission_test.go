@@ -122,12 +122,13 @@ func TestOBAdmissionQueueAttribution(t *testing.T) {
 // Those slots have not consumed numbers. Neither their rate holds nor their
 // reserved rows may be lost when reducing width and selecting again.
 func TestOBRecoveryWithUnopenedTurns(t *testing.T) {
-	t.Run("nonblocking", func(t *testing.T) { testOBUnopenedRecovery(t, false, false) })
-	t.Run("grouped", func(t *testing.T) { testOBUnopenedRecovery(t, true, false) })
-	t.Run("burst", func(t *testing.T) { testOBUnopenedRecovery(t, true, true) })
+	t.Run("nonblocking", func(t *testing.T) { testOBUnopenedRecovery(t, false, false, false) })
+	t.Run("grouped", func(t *testing.T) { testOBUnopenedRecovery(t, true, false, false) })
+	t.Run("burst", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, false) })
+	t.Run("reception", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, true) })
 }
 
-func testOBUnopenedRecovery(t *testing.T, grouped, burst bool) {
+func testOBUnopenedRecovery(t *testing.T, grouped, burst, reception bool) {
 	synctest.Test(t, func(t *testing.T) {
 		f := independentFixture(t, 8)
 		f.txLimitMicros = 300000
@@ -195,6 +196,9 @@ func testOBUnopenedRecovery(t *testing.T, grouped, burst bool) {
 		}
 		if grouped && (!r.SetPartitionGroupingV1() || !r.SetPartitionCatalogSharingV1() || burst && !r.SetPartitionBurstGroupingV1()) {
 			t.Fatal("grouping")
+		}
+		if reception && !r.SetPartitionEventReceptionV1() {
+			t.Fatal("reception")
 		}
 		start := time.Now()
 		out, err := r.Run(t.Context())
