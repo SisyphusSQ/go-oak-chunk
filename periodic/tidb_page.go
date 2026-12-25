@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"slices"
 	"strings"
+	"time"
 )
 
 func tidbColumns(p Plan, suffix string) string {
@@ -335,9 +336,14 @@ func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
 }
 
 func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidbScope) ([]Cursor, error) {
+	eligible, _, _, err := tidbLockWithDiag(ctx, tx, p, page, scope, time.Now())
+	return eligible, err
+}
+
+func tidbLockWithDiag(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidbScope, txStart time.Time) ([]Cursor, BatchDiagnostic, uint16, error) {
 	in, args, err := tidbIn(p, page)
 	if err != nil {
-		return nil, err
+		return nil, BatchDiagnostic{}, 0, err
 	}
 	cols := tidbColumns(p, "")
 	iso := tidbISO(p)
@@ -349,15 +355,17 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidb
 		table += " FORCE INDEX (`PRIMARY`)"
 		clause, filters, err := p.boundFilters()
 		if err != nil {
-			return nil, err
+			return nil, BatchDiagnostic{}, 0, err
 		}
 		in += clause + scope.clause
 		args = append(args, filters...)
 		args = append(args, scope.args...)
 	}
+	started := time.Now()
+	before := started.Sub(txStart)
 	rows, err := tx.QueryContext(ctx, "SELECT "+cols+" FROM "+table+" WHERE "+in+" LIMIT ? FOR UPDATE", append(args, len(page)+1)...)
 	if err != nil {
-		return nil, sessionError(ctx, ErrCandidate)
+		return nil, classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), sessionError(ctx, ErrCandidate)
 	}
 	defer rows.Close()
 	expected := map[string]bool{}
@@ -374,17 +382,17 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidb
 		}
 		cur, err := tidbScan(rows, p, extra...)
 		if err != nil {
-			return nil, ErrCandidate
+			return nil, BatchDiagnostic{Phase: "lock", Kind: "candidate", Before: before, Elapsed: time.Since(started)}, 0, ErrCandidate
 		}
 		token, _ := planHash(cur.Key)
 		if !expected[token] {
-			return nil, ErrCandidate
+			return nil, BatchDiagnostic{Phase: "lock", Kind: "candidate", Before: before, Elapsed: time.Since(started)}, 0, ErrCandidate
 		}
 		delete(expected, token)
 		if iso {
 			ok, err := tidbEligibleDate(date, p)
 			if err != nil {
-				return nil, err
+				return nil, BatchDiagnostic{Phase: "lock", Kind: "candidate", Before: before, Elapsed: time.Since(started)}, 0, err
 			}
 			if !ok {
 				continue
@@ -392,20 +400,28 @@ func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidb
 		}
 		eligible = append(eligible, cur)
 	}
-	if rows.Err() != nil || rows.Close() != nil {
-		return nil, sessionError(ctx, ErrCandidate)
+	if err := rows.Err(); err != nil {
+		return nil, classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), sessionError(ctx, ErrCandidate)
 	}
-	return eligible, nil
+	if err := rows.Close(); err != nil {
+		return nil, classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), sessionError(ctx, ErrCandidate)
+	}
+	return eligible, BatchDiagnostic{Phase: "lock", Before: before, Elapsed: time.Since(started)}, 0, nil
 }
 
 func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Window, scope tidbScope) (int64, error) {
+	n, _, _, err := tidbDeleteWithDiag(ctx, tx, p, eligible, w, scope, time.Now())
+	return n, err
+}
+
+func tidbDeleteWithDiag(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Window, scope tidbScope, txStart time.Time) (int64, BatchDiagnostic, uint16, error) {
 	in, keys, err := tidbIn(p, eligible)
 	if err != nil {
-		return 0, err
+		return 0, BatchDiagnostic{}, 0, err
 	}
 	clause, filter, err := p.boundFilters()
 	if err != nil {
-		return 0, err
+		return 0, BatchDiagnostic{}, 0, err
 	}
 	pred, bound := tidbTimePredicate(p)
 	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + pred + clause + scope.clause + " AND " + in
@@ -416,15 +432,18 @@ func tidbDelete(ctx context.Context, tx *sql.Tx, p Plan, eligible []Cursor, w Wi
 		stmt += " AND UTC_TIMESTAMP(6) >= ? AND UTC_TIMESTAMP(6) < ?"
 		args = append(args, pageWindowBound(w.Start), pageWindowBound(w.End))
 	}
+	started := time.Now()
+	before := started.Sub(txStart)
 	res, err := tx.ExecContext(ctx, stmt+" LIMIT ?", append(args, len(eligible))...)
+	elapsed := time.Since(started)
 	if err != nil {
-		return 0, sessionError(ctx, ErrTiDBWrite)
+		return 0, classifyBatchDiagnostic("execute", err, ctx, true, before, elapsed), directServerErrorNumber(err), sessionError(ctx, ErrTiDBWrite)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil || affected < 0 || affected > int64(len(eligible)) {
-		return 0, ErrTiDBWrite
+		return 0, BatchDiagnostic{Phase: "execute", Kind: "rows_affected", Registered: true, Before: before, Elapsed: elapsed}, 0, ErrTiDBWrite
 	}
-	return affected, nil
+	return affected, BatchDiagnostic{Phase: "execute", Registered: true, Before: before, Elapsed: elapsed}, 0, nil
 }
 
 func tidbEligibleDate(date sql.NullString, p Plan) (bool, error) {

@@ -113,8 +113,12 @@ func (PrimaryEngine) newPrimaryRun(ctx context.Context, conn *sql.Conn, req Prim
 	if err := op.Err(); err != nil {
 		return nil, err
 	}
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+		lw = newSerialLockWaitState(isMySQLRetryableError)
+	}
 	r := &primaryRun{
-		mysqlRun: &mysqlRun{req: req.MySQLRequest, conn: conn, hooks: h.MySQLHooks, done: make(chan struct{})},
+		mysqlRun: &mysqlRun{req: req.MySQLRequest, conn: conn, hooks: h.MySQLHooks, lockWait: lw, done: make(chan struct{})},
 		scan:     req.Scan, cursor: c, save: h.Save, enforce: req.EnforceTotalBudget, yieldAt: req.YieldAt,
 	}
 	r.hooks.AfterCommit = func(ctx context.Context, receipt Receipt) error {
@@ -286,7 +290,19 @@ func (r *primaryRun) writePrimary(ctx context.Context, page []Cursor, b Batch, o
 	}
 	err := r.writeChecked(context.WithValue(ctx, primaryEventKey{}, event), page, b, out, primaryInspect)
 	if err != nil && out.Effect != Unknown && !errors.Is(err, ErrRollback) {
-		return r.releaseIntent(ctx, event, err)
+		if r.willSettleRegisteredLockWait(ctx, *out, err) {
+			// Wait until ReleaseLockWait / ReleaseTerminalLockWait durably closes
+			// the BeforeStatement intent before clearing PrimaryIntent Pending=true.
+			r.afterLockRelease = func(releaseCtx context.Context) error {
+				return r.releaseIntent(releaseCtx, event, nil)
+			}
+			return err
+		}
+		relErr := r.releaseIntent(ctx, event, err)
+		if errors.Is(relErr, ErrPrimaryCheckpoint) {
+			r.lastDirectErr = 0
+		}
+		return relErr
 	}
 	return err
 }

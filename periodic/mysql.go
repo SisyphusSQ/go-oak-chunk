@@ -134,6 +134,19 @@ type MySQLHooks struct {
 	BeforeBatch     func(context.Context, Batch) error
 	BeforeStatement func(context.Context, Batch) (StatementPermit, error)
 	AfterCommit     func(context.Context, Receipt) error
+	// ReleaseLockWait optionally opts serial MySQL/Primary/Partition runs into
+	// bounded backoff and batch-size reduction after a confirmed rollback (or
+	// pre-guard lock rollback) on a direct transient server error (1205/1213/3024).
+	// When diag.Registered is true, the callback MUST durably close the
+	// BeforeStatement intent without advancing any cursor before returning nil.
+	// When diag.Registered is false (lock phase before BeforeStatement), no
+	// write intent was registered; the callback releases any BeforeBatch hold
+	// and records the diagnostic. Any error or panic stops the run with ErrReceipt.
+	ReleaseLockWait func(context.Context, Batch, BatchDiagnostic) error
+	// ReleaseTerminalLockWait optionally settles (without retrying) the final
+	// rolled-back batch when lock-wait retries are exhausted. Successful
+	// settlement reports Ack=Durable and the original error with Diagnostic set.
+	ReleaseTerminalLockWait func(context.Context, Batch, BatchDiagnostic) error
 }
 type Effect string
 
@@ -162,6 +175,14 @@ type Result struct {
 	DurableCursor                *Cursor
 	CommittedRows, ConfirmedRows int64
 	Batches                      int
+	// NextNumber is the next unused registered batch number when the serial
+	// runner stopped (accounting for both committed batches and registered
+	// batches settled via ReleaseLockWait / ReleaseTerminalLockWait).
+	NextNumber int `json:",omitempty"`
+	// Diagnostic describes the sanitized failure classification of the final
+	// lock, execute, rows_affected, or commit step when the runner stops on
+	// an error. Nil on normal completion or pre-transaction failures.
+	Diagnostic *BatchDiagnostic `json:",omitempty"`
 }
 type Runner interface {
 	Run(context.Context) (Result, error)

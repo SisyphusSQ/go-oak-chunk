@@ -70,6 +70,16 @@ type TiDBHooks struct {
 	// without registering a second intent. A refusal causes rollback.
 	BeforeCommit func(context.Context, Batch) error
 	AfterCommit  func(context.Context, Receipt) error
+	// ReleaseLockWait optionally opts TiDB serial runs into bounded backoff
+	// and batch-size reduction after a confirmed rollback (or pre-guard lock
+	// rollback) on a direct transient server error (1205/1213/3024/9007/8022/8028).
+	// When diag.Registered is true, the callback MUST durably close the
+	// BeforeStatement intent without advancing any cursor before returning nil.
+	// Any error or panic stops the run with ErrReceipt.
+	ReleaseLockWait func(context.Context, Batch, BatchDiagnostic) error
+	// ReleaseTerminalLockWait optionally settles (without retrying) the final
+	// rolled-back batch when lock-wait retries are exhausted.
+	ReleaseTerminalLockWait func(context.Context, Batch, BatchDiagnostic) error
 }
 
 type TiDBAPI interface {

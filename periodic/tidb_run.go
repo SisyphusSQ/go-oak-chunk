@@ -158,9 +158,19 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	if op.Err() != nil {
 		return nil, op.Err()
 	}
-	base := &mysqlRun{conn: c, done: make(chan struct{}),
-		req:   MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
-		hooks: MySQLHooks{BeforeBatch: h.BeforeBatch, BeforeStatement: h.BeforeStatement, AfterCommit: h.AfterCommit}}
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+		lw = newSerialLockWaitState(isTiDBRetryableError)
+	}
+	base := &mysqlRun{conn: c, done: make(chan struct{}), lockWait: lw,
+		req: MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
+		hooks: MySQLHooks{
+			BeforeBatch:             h.BeforeBatch,
+			BeforeStatement:         h.BeforeStatement,
+			AfterCommit:             h.AfterCommit,
+			ReleaseLockWait:         h.ReleaseLockWait,
+			ReleaseTerminalLockWait: h.ReleaseTerminalLockWait,
+		}}
 	scanRows := 0
 	if singleISOHandle(p.Plan) {
 		scanRows = req.ISOScanRows
@@ -213,12 +223,14 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if err != nil {
 		return sessionError(op, ErrTiDBWrite)
 	}
+	txStart := time.Now()
 	committed := false
 	defer func() {
 		if committed {
 			return
 		}
 		if err := tx.Rollback(); err != nil {
+			r.lastDirectErr = 0
 			if out.Effect == Unknown {
 				failure = errors.Join(ErrCommitUnknown, ErrRollback)
 			} else {
@@ -233,23 +245,40 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if err != nil {
 		return err
 	}
-	eligible, err := tidbLock(op, tx, r.plan.Plan, keys, scope)
+	eligible, lockDiag, directErr, err := tidbLockWithDiag(op, tx, r.plan.Plan, keys, scope, txStart)
 	if err != nil {
+		if lockDiag.Phase != "" {
+			r.lastDiag = lockDiag
+			r.lastDirectErr = directErr
+			d := lockDiag
+			out.Diagnostic = &d
+		}
 		return err
 	}
 	if err = r.guardPage(op, tx, b, out); err != nil {
 		return err
 	}
 	var n int64
+	var delDiag BatchDiagnostic
 	if len(eligible) > 0 {
 		out.Phase, out.Effect = "execute", Unknown
-		n, err = tidbDelete(writeCtx, tx, r.plan.Plan, eligible, r.req.Window, scope)
+		n, delDiag, directErr, err = tidbDeleteWithDiag(writeCtx, tx, r.plan.Plan, eligible, r.req.Window, scope, txStart)
 		if err != nil {
+			if delDiag.Phase != "" {
+				r.lastDiag = delDiag
+				r.lastDirectErr = directErr
+				d := delDiag
+				out.Diagnostic = &d
+			}
 			return err
 		}
 	}
 	if r.plan.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
+		r.lastDiag = BatchDiagnostic{Phase: "rows_affected", Kind: "partial_batch", Registered: true, Before: delDiag.Before, Elapsed: delDiag.Elapsed}
+		r.lastDirectErr = 0
+		d := r.lastDiag
+		out.Diagnostic = &d
 		return ErrPartialBatch
 	}
 	out.Phase = "guard"
@@ -257,8 +286,13 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return err
 	}
 	out.Phase, out.Effect = "commit", Unknown
+	commitStart := time.Now()
 	committed = true // database/sql owns completion after Commit is attempted.
-	if tx.Commit() != nil {
+	if commitErr := tx.Commit(); commitErr != nil {
+		diag := classifyBatchDiagnostic("commit", commitErr, op, true, commitStart.Sub(txStart), time.Since(commitStart))
+		r.lastDiag = diag
+		r.lastDirectErr = 0
+		out.Diagnostic = &diag
 		return ErrCommitUnknown
 	}
 	out.Effect = Committed
