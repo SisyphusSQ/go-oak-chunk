@@ -29,6 +29,7 @@ type obRun struct {
 	eventReception  bool
 	pacing          bool
 	pressure        bool
+	adaptive        bool
 	sqlLoad         obSQLLoad
 	settlingDrain   bool // coordinator only, while joining and settling a drain
 	shareCatalog    bool

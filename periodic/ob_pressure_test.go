@@ -253,7 +253,7 @@ func TestOBPressureBackoffAndGap(t *testing.T) {
 	if p.receiptGap() {
 		t.Fatal("closed gap still blocking")
 	}
-	p.tuneWidth(p.issued)
+	p.tuneWidth(p.issued, time.Time{})
 	if p.width != 2 || p.clean != 0 {
 		t.Fatal("gap did not reduce admission")
 	}
@@ -277,7 +277,7 @@ func TestOBPressureBackoffAndGap(t *testing.T) {
 		t.Fatal("exceeded ceiling", p.width)
 	}
 	head.deleteDiag.Elapsed = 2300 * time.Millisecond
-	p.tuneWidth([]*obTurn{head})
+	p.tuneWidth([]*obTurn{head}, time.Time{})
 	if p.width != 2 || p.clean != 0 {
 		t.Fatal("slow DELETE did not reduce admission")
 	}

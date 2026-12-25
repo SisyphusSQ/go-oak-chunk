@@ -28,6 +28,7 @@ type obPipeline struct {
 	beforeBegin         []*obTurn
 	refreshing          *obCatalogRefresh // guarded by metaMu
 	receiptThrough      time.Time
+	reducedThrough      time.Time
 	lastPermit          obIOInterval
 	join                obIOInterval
 	lastReceipts        [2]obIOInterval
@@ -73,7 +74,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 	for i := range p.free {
 		p.free[i] = i
 	}
-	p.width = p.widthLimit()
+	p.width = p.initialWidth()
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
 	p.rateCtx, p.stopRate = r.pacingContext(readCtx)
 	defer func() { p.stopRate() }()
@@ -257,6 +258,10 @@ func (p *obPipeline) preparationStopped(ctx context.Context) bool {
 func (p *obPipeline) startPreparations(ctx context.Context) {
 	parked := p.beforeBegin[:0]
 	for _, t := range p.beforeBegin {
+		if p.prepareFull() {
+			parked = append(parked, t)
+			continue
+		}
 		if p.predictCold(t) {
 			if p.cold >= obColdWidth {
 				parked = append(parked, t)
@@ -619,6 +624,7 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	}
 	prefix := p.issued[:n]
 	p.issued = p.issued[n:]
+	previousThrough := p.receiptThrough
 	jobs := p.collect(prefix)
 	started := time.Now()
 	var settled time.Time
@@ -633,7 +639,7 @@ func (p *obPipeline) flush(ctx context.Context) error {
 		p.recovery.streak = 0
 	}
 	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, settled}
-	p.tuneWidth(prefix)
+	p.tuneWidth(prefix, previousThrough)
 	for _, t := range prefix {
 		p.retire(t, true)
 	}
@@ -646,7 +652,7 @@ func (p *obPipeline) reduceWidth() {
 }
 
 func (p *obPipeline) recoverWidth(n int) {
-	if p.width < p.widthLimit() && !p.halt.Load() {
+	if p.width < p.widthLimit() && !p.halt.Load() && !p.settlingDrain {
 		p.clean += n
 		if p.clean >= 8*p.width {
 			p.width++
@@ -847,7 +853,11 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	if p.pressure && slices.ContainsFunc(jobs, func(j obJob) bool { return j.lockWait && j.deleteDiag.ErrorNumber == 4012 }) {
+	// Only a successfully settled drain reaches this point. Back off once
+	// per group, even if several partitions timed out together.
+	if p.pressure && slices.ContainsFunc(jobs, func(j obJob) bool {
+		return j.lockWait && (j.deleteDiag.ErrorNumber == 4012 || p.adaptive && j.deleteDiag.ErrorNumber == 1205)
+	}) {
 		p.reduceWidth()
 	}
 	return p.afterLockWait(ctx, jobs)
