@@ -287,6 +287,39 @@ All partitions still share the original row and rate budgets. Retry
 eligibility, rollback evidence, ordered receipts and stop rules are unchanged.
 Callers without V3 keep the V2 ceiling.
 
+After V3 and before Run, optionally call
+`SetPartitionPacingV4(targetRowsPerSec int64) bool` once. It requires a
+positive target, e.g. 4200. The lesser of that goal and the approved rate
+guides admission. The original shared limiter still enforces the rate.
+The target is neither a throughput guarantee nor a new rate limit.
+Without V4, V3 keeps its clean-count policy.
+
+V4 starts at up to four and retains the V3 writer ceiling of eight.
+Each window needs at least 30 seconds and eight times the current width
+in acknowledged batches. Divide actual affected rows by elapsed time
+including scheduling and receipts. Track mean DELETE duration and
+nearest-rank p95 rounded up to 25 ms. Each width starts measuring at
+its first clean receipt. Windows include the opening receipt group and
+exclude the closing group. At the same width that group opens the next
+window. A late group from a prior width restarts sampling. Slow writes
+and ordering gaps still apply across windows.
+
+- Hold at target. Only when the approved rate is the goal, allow 3%
+  headroom for discrete token bucket refills. This does not change
+  reported throughput. After meeting the goal, allow a single ordinary
+  miss before probing one additional slot. Never increase with zero
+  progress or p95 at or above 1800 ms.
+- Below target, undo a probe unless it improves throughput by at least
+  3%, or 5% if DELETE cost rises. A cost rise means at least 10% and
+  25 ms for the mean, or 20% and 50 ms for p95.
+- At a stable width (goal or ceiling), hold on degradation (a miss
+  with loss over 5% and a cost rise). Above four, remove one slot on
+  two consecutive degradations. Keep a stable baseline at the ceiling
+  through gradual slowdowns. After either soft reduction, record target
+  hits but suppress changes at the next two window ends.
+- Hard pressure takes priority. Keep V3 halving and discard feedback
+  history immediately. Never count drain receipts toward growth.
+
 With timing enabled, `prepare_table_solo` and `prepare_table_parallel`
 split table checks by overlap with another table check in this run.
 `delete_active_1`, `delete_active_2_4` and `delete_active_5_plus` count

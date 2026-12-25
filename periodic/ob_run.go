@@ -30,6 +30,7 @@ type obRun struct {
 	pacing          bool
 	pressure        bool
 	adaptive        bool
+	feedbackTarget  int64
 	deleteBudget    bool
 	queryLimit      time.Duration
 	sqlLoad         obSQLLoad
