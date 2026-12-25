@@ -267,7 +267,7 @@ func validateOBStart(ctx context.Context, conns []*sql.Conn, req OBRequest, h OB
 	case h.AfterCommit == nil:
 		return ErrAfterCommit
 	case h.ReleaseAgedBatch != nil && (h.BeforeStatementWave == nil || h.AfterCommitWave == nil ||
-		req.Plan.Spec.Strategy != OBPartition || req.NextNumber != 1 || req.Confirmed != 0 || len(req.Resume) != 0):
+		req.Plan.Spec.Strategy != OBPartition):
 		return ErrBeforeStatement
 	}
 	return obValidate(req)

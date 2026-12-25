@@ -17,21 +17,24 @@ func TestOBTerminalLockWaitOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		victim   int64
-		total    int
+		code     uint16
+		pressure bool
+		streak   int
 		attempts int
 		ledger   []int
 		first    int
 	}{
-		{"first", 1, 2, 2, []int{-1, 2}, 1},
-		{"last", 2, 2, 2, []int{1, -2}, 2},
-		{"runner_limit", 1, 8, 0, []int{-1, 2}, 1},
-		{"concurrent", 0, 0, 0, []int{-1, -2}, 1},
+		{"first", 1, 1205, false, 2, 2, []int{-1, 2}, 1},
+		{"last", 2, 1205, false, 2, 2, []int{1, -2}, 2},
+		{"runner_limit", 0, 4012, true, 3, 0, []int{-1, -2}, 1},
+		{"concurrent", 0, 1205, false, 0, 0, []int{-1, -2}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, ledger := obLockWriters(t, tc.victim, &mysql.MySQLError{Number: 1205, Message: "private"})
+			f, ledger := obLockWriters(t, tc.victim, &mysql.MySQLError{Number: tc.code, Message: "private"})
+			f.hooks.RecoverDeleteTimeout = tc.code == 4012
 			f.hooks.ReleaseLockWait = func(context.Context, Batch, OBDeleteDiagnostic) error { t.Error("retry at terminal wait"); return nil }
 			f.hooks.ReleaseTerminalLockWait = func(_ context.Context, b Batch, d OBDeleteDiagnostic) error {
-				if d.Kind != "server" || d.ErrorNumber != 1205 || f.commits.Load()+f.deleteRollbacks.Load() != 2 {
+				if d.Kind != "server" || d.ErrorNumber != tc.code || f.commits.Load()+f.deleteRollbacks.Load() != 2 {
 					t.Error("not fully joined")
 				}
 				*ledger = append(*ledger, -b.Number)
@@ -42,7 +45,8 @@ func TestOBTerminalLockWaitOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := runner.(*obRun)
-			r.lockWait.total = tc.total
+			r.pressure = tc.pressure
+			r.lockWait.streak = tc.streak
 			if tc.attempts > 0 {
 				r.lockWait.partitions = map[string]*obLockWaitPartition{f.req.Plan.Partitions[tc.first-1]: {attempts: tc.attempts, size: 1}}
 			}
@@ -54,7 +58,7 @@ func TestOBTerminalLockWaitOrder(t *testing.T) {
 			if err != ErrWrite || out.Reason != oak.ControlledFailed || out.Phase != "execute" || out.Last == nil || out.Last.Number != tc.first || out.LastReceipt != nil ||
 				out.Effect != RolledBack || out.Ack != Durable || out.Frozen || len(out.Pending)+len(out.Deferred)+len(out.Dispositions) != 0 ||
 				out.ConfirmedRows != n || out.CommittedRows != n || int64(out.Batches) != n || out.NextNumber != 3 || f.writes.Load() != 2 ||
-				out.Cursors[out.Last.Next.Partition].Number != 0 || int64(len(out.Cursors)) != n || !slices.Equal(*ledger, tc.ledger) || r.lockWait.total != tc.total {
+				out.Cursors[out.Last.Next.Partition].Number != 0 || int64(len(out.Cursors)) != n || !slices.Equal(*ledger, tc.ledger) || r.lockWait.streak != tc.streak {
 				t.Fatalf("terminal result err=%v phase=%s effect=%v ack=%v frozen=%v pending=%d next=%d calls=%v", err, out.Phase, out.Effect, out.Ack, out.Frozen, len(out.Pending), out.NextNumber, *ledger)
 			}
 		})
@@ -109,7 +113,12 @@ func TestOBTerminalLockWaitRequiresProof(t *testing.T) {
 				t.Fatal(err)
 			}
 			if fault != "recoverable" {
-				runner.(*obRun).lockWait.total = 8
+				runner.(*obRun).lockWait.streak = 3
+				if fault != "second_release" && fault != "prefix" && fault != "unknown_commit" {
+					runner.(*obRun).lockWait.partitions = map[string]*obLockWaitPartition{f.req.Plan.Partitions[victim-1]: {attempts: 2, size: 1}}
+				} else if fault == "prefix" || fault == "unknown_commit" {
+					runner.(*obRun).lockWait.partitions = map[string]*obLockWaitPartition{f.req.Plan.Partitions[victim-1]: {attempts: 2, size: 1}}
+				}
 			}
 			out, err := runner.Run(context.Background())
 			if fault == "recoverable" {

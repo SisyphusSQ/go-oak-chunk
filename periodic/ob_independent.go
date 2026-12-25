@@ -629,7 +629,7 @@ func (p *obPipeline) flush(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	if p.recovery != nil && !p.halt.Load() {
+	if p.recovery != nil {
 		p.recovery.streak = 0
 	}
 	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, settled}
@@ -778,13 +778,16 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		// failures can settle a prefix but cannot spend a restart.
 		pure = prior == nil && p.readCtx.Err() == nil && p.control.checkTime(ctx) == nil && !p.blocked.Load() && !p.out.Frozen && (p.budgetCandidate(jobs) != nil ||
 			len(aged) > 0 && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect != Committed || j.err != nil || !j.registeredBudgetJob() }))
-		if pure {
-			limit = p.recovery.limit(p.currentTime())
+		if pure && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect == Committed && j.err == nil }) {
+			limit = p.recovery.limit()
 		}
 		round.alreadyRefreshed = pure && limit != ""
 		round.forbidLockRetry = len(aged) > 0
 	}
 	err := p.obSettleAfter(ctx, jobs, p.out, gap, &round)
+	if err == nil && !p.out.Frozen && p.recovery != nil && slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect == Committed && j.err == nil }) {
+		p.recovery.streak = 0
+	}
 	if len(p.aged) != 0 {
 		if p.out.Frozen || p.blocked.Load() || err != nil && p.out.Ack != Durable {
 			p.out.freezeAged(p.aged)
@@ -832,6 +835,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	if round.refresh {
 		p.reduceWidth()
 		if pure {
+			p.recordLockWaitCommits(jobs)
 			return p.resumeBudget(ctx)
 		}
 		// The single-refresh protocol has no recovery controller.

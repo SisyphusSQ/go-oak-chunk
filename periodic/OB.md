@@ -132,11 +132,14 @@ The observer receives no SQL, bindings, keys or partition identifiers. Timing sp
 
 ### Optional independent partition capabilities (V1)
 
-Existing callers retain the shared one-refresh policy. A new executor can opt in
-once before Run, after installing both atomic wave hooks, ReleaseAgedBatch
-and SetCommitBudgetRelease. Use 2–8 writers, NextNumber 1, no resume cursors,
-zero confirmed rows and no external history or handoff offset. Treat refusal
-of any required capability as a configuration error and discard the runner.
+Existing callers retain the shared one-refresh policy. A fresh or validly
+resumed executor can opt in once before Run, after installing both atomic wave
+hooks, ReleaseAgedBatch and SetCommitBudgetRelease. Use 2–8 writers with a
+validated cursor state (NextNumber 1 with zero Confirmed and empty Resume, or a
+reconciled resumed checkpoint). Consumers can probe
+`OBEngine.SupportsResumedPartitionRecoveryV1() bool` before enabling resumed
+recovery or unbounded-total recovery. Treat refusal of any required capability
+as a configuration error and discard the runner.
 
 ```go
 type recoveryV1 interface {
@@ -166,16 +169,18 @@ A failed undo or confirm (including panic or expired context) returns
 ErrOBRecoveryUnconfirmed, Frozen and Unconfirmed. Do not replay or manufacture
 a pending reservation. Wait for all writers and reconcile the original ledger.
 
-confirmDurableDrain receives the one-based event, stop reason, ordered batches,
-aligned effects, confirmed rows and next batch number. Verify each against
-the actual permits and successful receipts, including committed siblings.
-NoWrite and RolledBack release reservations without advancing cursors. Empty
-reason proposes a restart. A nonempty reason stops after settlement. Limits
-in priority order are total (8 recoveries), rate (4 per rolling 300 seconds),
-consecutive (3 until a separate successful flush). A drain spans at most one
-batch per slot, including the final event. Backoff takes 250, 500 or 1000 ms
-after closing all transactions. Cancellation can still prevent a proposed
-restart. Never retry ambiguous transactions, joined errors or receipt gaps.
+confirmDurableDrain receives the one-based per-runner event (unbounded), stop
+reason, ordered batches, aligned effects, confirmed rows and next batch number.
+Verify each against the actual permits and successful receipts, including
+committed siblings. NoWrite and RolledBack release reservations without
+advancing cursors. Empty reason proposes a restart. A nonempty reason
+(`"consecutive"`) stops after settlement once 3 consecutive recovery cycles
+occur without committing a new batch; any committed batch (in a flush or
+settled drain) resets the consecutive streak to 0. Fixed total and rolling-rate
+caps are removed. A drain spans at most one batch per slot, including the final
+event. Backoff takes 250, 500 or 1000 ms after closing all transactions.
+Cancellation can still prevent a proposed restart. Never retry ambiguous
+transactions, joined errors or receipt gaps.
 
 SetPartitionCoalescingV1 independently polls a bounded snapshot of ready events
 after a receipt flush. SetPartitionDiagnosticV1 observes redacted categories
@@ -330,11 +335,11 @@ A failed wave stops new dispatch and drains existing work. The controller must r
 - Set `OBHooks.RecoverDeleteTimeout` only if both installed lock-wait callbacks also accept 4012. With atomic partition hooks, an isolated direct server 4012 at DELETE uses the same bounded retry and terminal settlement as 1205. Both share one retry budget. Route and transaction checks, acknowledged rollback, joined peers and durable release remain mandatory. Wrapped errors, lost replies, ambiguous rollback and COMMIT errors cannot use this path. The option defaults to false.
 - V2 with both release callbacks allows simultaneous direct 4012 rollbacks on distinct partitions. Validate all peers and the entire retry budget before releasing in issue order. Charge one retry per rolled-back partition. Use the longest applicable backoff and a new authorization per page. Mixed 1205/4012 failures and exhausted budgets only qualify for terminal settlement. The timing observation `delete_retry_4012` reports the next DELETE attempt per released partition. Releasing a reservation alone does not produce this observation.
 - `ReleaseLockWait` is optional. It applies to atomic partition waves with both wave hooks. All writers must have joined, with one direct MySQL 1205 DELETE failure (or the opted-in 4012 cases above), verified rollback and any remaining active writers committed. In issue order, the controller must durably record each commit and release the original reservation for the rollback. An error, panic or lost release acknowledgement freezes progress. An unresolved earlier receipt blocks the release.
-- Only after settlement may the loop read a new page from the prior committed cursor. The original batch number is spent. The loop backs off for 250 ms, then 500 ms on the second conflict in a partition. It halves the affected page limit (minimum one), doubles it after each ten successful batches up to the configured limit, and refreshes checks and permissions. Limits are two retries per partition and eight per runner.
+- Only after settlement may the loop read a new page from the prior committed cursor. The original batch number is spent. The loop backs off for 250 ms, then 500 ms on the second consecutive conflict in a partition. It halves the affected page limit (minimum one), doubles it after each ten successful batches up to the configured limit, and refreshes checks and permissions. Limits are consecutive no-progress circuit breakers: two consecutive retries per partition without a commit on that partition, and three consecutive recovery cycles across the runner without committing any batch (both reset to zero on committed progress, with no fixed lifetime total cap).
 - A caller using `ReleaseLockWait` may also supply `ReleaseTerminalLockWait` for a wave that has exhausted either retry limit or contains multiple direct 1205 rollbacks. Every active writer must have committed or completed a verified 1205 or opted-in 4012 rollback. Persist each rollback with the same checks as a retry release and each commit in issue order. If every receipt succeeds, the run stops with `ErrWrite`, `RolledBack` and `Durable`. `Last` identifies the first rollback. Only the committed partitions advance. A successful callback alone cannot establish that later receipts succeeded. With no terminal hook or a different failure, the existing failure path applies. Cursor and takeover checks still apply.
 - A commit or rollback with uncertain outcome freezes the scope. A failed receipt after a known commit also freezes it. Retain reservations and do not repeat DELETE. A missing receipt requires a ledger read and reconciliation.
 - For a failed Tx.Commit, use the pending batch number to read its own OBDisposition.Commit. It reports a sanitized category, the server error number where available, time from successful BeginTx to Commit, and time spent in Commit. An empty category means no such observation. Timing includes client and network delays. Even an error numbered 1205 or 6002 at commit leaves the outcome unknown.
-- ReleaseAgedBatch is optional and only available on a fresh partition run (both wave hooks, NextNumber 1, Confirmed 0, no Resume). Check the oldest BEGIN and earliest deadline at registration, then check each slot after its own binding and route checks, immediately before DELETE. Remaining time is the minimum across the client statement, run window, transaction and idle limits. Reserve 40% of the tightest observed session/statement limit at startup. Increase the reserve to the peak combined DELETE, proof and commit duration of the last 64 verified writes plus the existing commit margin, capped at 80% of the limit. The check refuses equality. No estimate can rule out a new latency spike after dispatch.
+- ReleaseAgedBatch is optional on atomic partition runs (both wave hooks, fresh or validly resumed). Check the oldest BEGIN and earliest deadline at registration, then check each slot after its own binding and route checks, immediately before DELETE. Remaining time is the minimum across the client statement, run window, transaction and idle limits. Reserve 40% of the tightest observed session/statement limit at startup. Increase the reserve to the peak combined DELETE, proof and commit duration of the last 64 verified writes plus the existing commit margin, capped at 80% of the limit. The check refuses equality. No estimate can rule out a new latency spike after dispatch.
 - Only the dispatch decisions are ordered. Prechecks and writes may overlap. After a refusal, the affected batch and subsequent permits form a no-write suffix. Verify all rollbacks and settle the earlier receipts first. Record each no-write receipt in issue order, without advancing its cursor. A lost acknowledgement freezes the gap and suffix. Without the recovery V1 extension, allow one fresh selection with a new permit and batch number. A second fully acknowledged no-write refusal returns ErrOBTransactionBudget with guard / NoWrite / Durable. Existing earlier commit-budget failures keep their own disposition.
 - Independent writers back off 250 ms before a single refresh or use the bounded V1 backoff. After budget recovery, halve active slots down to two or the original width if smaller. Add one slot after eight acknowledged batches per active slot, up to the approved width. Neither row limits nor rate limits increase.
 - Independent controllers can install `SetPartitionDispatchGuardV1() bool` before Run to guard attempts without ReleaseAgedBatch, including takeover. This mode stops on refusal and leaves reservations for reconciliation. It cannot authorize recovery.
@@ -355,8 +360,9 @@ For OBPartition, each CHAR or VARCHAR primary-key component may declare up to 10
 
 After the run finishes, the optional method
 `PartitionRecoveryStatsV1() (int, bool, bool, bool)` returns actual restarts
-and the total, rolling-window and consecutive limit flags, respectively.
-Multiple limits may apply at once. A confirmed drain interrupted during
+(unbounded) and the total, rolling-window and consecutive limit flags,
+respectively. The total and rolling-window flags are always false now that only
+the consecutive no-progress limit applies. A confirmed drain interrupted during
 backoff counts as a confirmation only. Before completion all values are zero.
 
 ## Time-budget drain

@@ -114,13 +114,23 @@ func TestOBAgedWave(t *testing.T) {
 	}
 }
 
-func TestOBAgedWaveRequiresFreshAtomicRun(t *testing.T) {
+func TestOBAgedWaveRequiresAtomicPartitionRun(t *testing.T) {
 	f, _ := obLockWriters(t, -1, nil)
-	for _, mode := range []string{"number", "watermark", "resume", "plan", "register", "receipt"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want error
+	}{
+		{"number", ErrCursor},
+		{"watermark", ErrCursor},
+		{"resume", ErrCursor},
+		{"plan", ErrBeforeStatement},
+		{"register", ErrBeforeStatement},
+		{"receipt", ErrBeforeStatement},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
 			q, h := f.req, f.hooks
 			h.ReleaseAgedBatch = func(context.Context, Batch, time.Duration) error { return nil }
-			switch mode {
+			switch tc.mode {
 			case "number":
 				q.NextNumber++
 			case "watermark":
@@ -134,8 +144,8 @@ func TestOBAgedWaveRequiresFreshAtomicRun(t *testing.T) {
 			case "receipt":
 				h.AfterCommitWave = nil
 			}
-			if _, err := f.engine.NewRun(context.Background(), f.conns, q, h); !errors.Is(err, ErrBeforeStatement) {
-				t.Fatalf("unexpected admission: %v", err)
+			if _, err := f.engine.NewRun(context.Background(), f.conns, q, h); !errors.Is(err, tc.want) {
+				t.Fatalf("unexpected admission: got %v want %v", err, tc.want)
 			}
 		})
 	}
