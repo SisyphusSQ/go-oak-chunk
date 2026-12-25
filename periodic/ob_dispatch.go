@@ -42,6 +42,11 @@ func (r *obRun) writeReserve(limit time.Duration) time.Duration {
 	r.metaMu.Lock()
 	peak := r.history.peak
 	r.metaMu.Unlock()
+	if r.deleteBudget {
+		// Cover slow cold checks even while the write history is empty. Never
+		// let a single outlier permanently disallow a fresh transaction.
+		return max(limit*55/100, min(limit*4/5, peak+obProofReserve(limit)))
+	}
 	// Start with 40% (2s of a 5s statement). A near-timeout outlier
 	// cannot permanently prevent sampling after a fresh, smaller admission.
 	return max(limit*2/5, min(limit*4/5, peak+min(100*time.Millisecond, limit/10)))
@@ -92,14 +97,7 @@ func (r *obRun) dispatchBudget(ctx context.Context, j *obJob) error {
 		return nil
 	}
 	if j.remaining <= reserve || j.previous != nil && j.previous.aged {
-		j.budgetAt = now
-		if j.gate == nil {
-			j.trace.point, j.trace.reason = "before_delete", "budget"
-			return ErrBeforeStatement
-		}
-		j.gate.aged = true
-		j.phase = "guard"
-		return errOBDispatchBudget
+		return j.rejectDispatchBudget()
 	}
 	return nil
 }
