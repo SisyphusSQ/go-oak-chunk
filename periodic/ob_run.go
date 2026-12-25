@@ -27,6 +27,8 @@ type obRun struct {
 	grouping        bool
 	burstGrouping   bool
 	eventReception  bool
+	pacing          bool
+	sqlLoad         obSQLLoad
 	settlingDrain   bool // coordinator only, while joining and settling a drain
 	shareCatalog    bool
 	drainAt         time.Time
@@ -348,6 +350,9 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
+	tableLoad          string
+	deleteLoad         string
+	deleteTable        string
 	prepTiming         *obPrepareTiming
 	trace              obWriteTrace
 	previous, gate     *obDispatchGate
@@ -960,7 +965,13 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
 			tableCtx = context.WithValue(op, obStatementKey{}, "table")
 		}
-		if _, err = obCheckTableID(tableCtx, tx, r.req.Plan.Spec.Target); err != nil {
+		if err = func() error {
+			if r.pacing && r.req.OnPhaseTiming != nil {
+				defer r.sqlLoad.trackTable(j)()
+			}
+			_, checkErr := obCheckTableID(tableCtx, tx, r.req.Plan.Spec.Target)
+			return checkErr
+		}(); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
 				j.structureStage = detail.stage
@@ -1324,7 +1335,12 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		deleteCtx = context.WithValue(j.writeCtx, obStatementKey{}, "delete")
 	}
 	start := time.Now()
-	res, err := tx.ExecContext(deleteCtx, body, args...)
+	res, err := func() (sql.Result, error) {
+		if r.pacing && r.req.OnPhaseTiming != nil {
+			defer r.sqlLoad.trackDelete(j)()
+		}
+		return tx.ExecContext(deleteCtx, body, args...)
+	}()
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
 	if err != nil {
 		var server *mysql.MySQLError

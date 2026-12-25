@@ -252,6 +252,10 @@ func (r *obRun) observeWrite(j *obJob) {
 	r.learnWrite(j)
 	if j.deleteDiag.Kind != "" || j.deleteDiag.Elapsed > 0 || j.effect == Committed || j.effect == RolledBack {
 		r.observePhase("delete", j.deleteDiag.Elapsed)
+		if j.deleteLoad != "" {
+			r.observePhase(j.deleteLoad, j.deleteDiag.Elapsed)
+			r.observePhase(j.deleteTable, j.deleteDiag.Elapsed)
+		}
 		if r.req.IndependentPartitions {
 			switch j.proof.cache {
 			case "hit":

@@ -98,10 +98,18 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 		last, phase = p.lastReceipts[1], "receipt_group_wait"
 	}
 	cost := last.end.Sub(last.start)
+	// Collect skewed completions before paying another full synchronous
+	// ledger round trip. Keep the deadline anchored at the oldest completion.
+	if p.pacing && last.end.IsZero() {
+		cost = 96 * time.Millisecond
+	}
 	if cost < 64*time.Millisecond {
 		return
 	}
 	wait := min(cost/32, 5*time.Millisecond)
+	if p.pacing {
+		wait = min(cost/8, 20*time.Millisecond)
+	}
 	now := time.Now()
 	until := first.Add(wait)
 	if !p.drainAt.IsZero() {

@@ -238,6 +238,24 @@ callbacks per call, including failures and deferred evidence. These
 are not extra costs. An event accepted earlier can still wait for a
 serial hook. Compare total queue and total receipt wait as well.
 
+After event reception, `SetPartitionPacingV1() bool` schedules at most two
+predicted cold preparations at once. Parked readers retain row and rate
+reservations before BEGIN. The last backend is a scheduling hint only.
+A proxy change can still make a warm prediction cold. The transaction
+checks its actual backend with unchanged cache lifetime and timeouts.
+The first callback of each type uses a 96 ms cost estimate for grouping.
+After that the observed cost must reach 64 ms. The grace period is 1/8
+of the estimate, capped at 20 ms from the oldest completion. The same
+headroom, receipt prefix, stop and deadline rules apply.
+
+With timing enabled, `prepare_table_solo` and `prepare_table_parallel`
+split table checks by overlap with another table check in this run.
+`delete_active_1`, `delete_active_2_4` and `delete_active_5_plus` count
+concurrent calls at dispatch including this DELETE. `delete_with_table`
+and `delete_without_table` split by overlap with any table check during
+execution. These are client intervals and cannot establish lock contention.
+Each split reuses the same stage duration.
+
 Under the original grouping policy, for a lone ready permit or receipt, the coordinator can collect a peer
 already in flight if the preceding callback of the same kind took at
 least 64 ms. The grace period is 1/32 of that cost, capped at 5 ms from

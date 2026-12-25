@@ -122,13 +122,14 @@ func TestOBAdmissionQueueAttribution(t *testing.T) {
 // Those slots have not consumed numbers. Neither their rate holds nor their
 // reserved rows may be lost when reducing width and selecting again.
 func TestOBRecoveryWithUnopenedTurns(t *testing.T) {
-	t.Run("nonblocking", func(t *testing.T) { testOBUnopenedRecovery(t, false, false, false) })
-	t.Run("grouped", func(t *testing.T) { testOBUnopenedRecovery(t, true, false, false) })
-	t.Run("burst", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, false) })
-	t.Run("reception", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, true) })
+	t.Run("nonblocking", func(t *testing.T) { testOBUnopenedRecovery(t, false, false, false, false) })
+	t.Run("grouped", func(t *testing.T) { testOBUnopenedRecovery(t, true, false, false, false) })
+	t.Run("burst", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, false, false) })
+	t.Run("reception", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, true, false) })
+	t.Run("paced", func(t *testing.T) { testOBUnopenedRecovery(t, true, true, true, true) })
 }
 
-func testOBUnopenedRecovery(t *testing.T, grouped, burst, reception bool) {
+func testOBUnopenedRecovery(t *testing.T, grouped, burst, reception, paced bool) {
 	synctest.Test(t, func(t *testing.T) {
 		f := independentFixture(t, 8)
 		f.txLimitMicros = 300000
@@ -197,7 +198,7 @@ func testOBUnopenedRecovery(t *testing.T, grouped, burst, reception bool) {
 		if grouped && (!r.SetPartitionGroupingV1() || !r.SetPartitionCatalogSharingV1() || burst && !r.SetPartitionBurstGroupingV1()) {
 			t.Fatal("grouping")
 		}
-		if reception && !r.SetPartitionEventReceptionV1() {
+		if reception && !r.SetPartitionEventReceptionV1() || paced && !r.SetPartitionPacingV1() {
 			t.Fatal("reception")
 		}
 		start := time.Now()
@@ -211,7 +212,7 @@ func testOBUnopenedRecovery(t *testing.T, grouped, burst, reception bool) {
 		if elapsed := time.Since(start); elapsed != wantElapsed {
 			t.Fatalf("lost or over-refunded rate holds: %s", elapsed)
 		}
-		if grouped && (checks != 2 || followers != 3) {
+		if grouped && (checks != 2 || !paced && followers != 3 || paced && followers != 1) {
 			t.Fatalf("recovery checks=%d followers=%d", checks, followers)
 		}
 		if err != nil || releases != 1 || len(out.Cursors) != 8 || out.ConfirmedRows != rows || len(f.receipts) != 16 || f.writes.Load() != 16 || out.Frozen || len(out.Pending) != 0 || out.NextNumber != 18 {
