@@ -90,13 +90,16 @@ func (p *obPipeline) report(t *obTurn, point, reason string, n, deadlineSlot int
 	}
 	p.diagnostic(point, reason, n, t.slot+1, deadlineSlot, t.guardEntered, m)
 }
-func (p *obPipeline) reportAge(deadline time.Time) {
+
+// Only registered turns have an operation and own this budget sample.
+// Later arrivals in p.ready may not even have opened a transaction.
+func (p *obPipeline) reportAge(wave []*obTurn, deadline time.Time) {
 	if p.diagnostic == nil && p.diagnosticV2 == nil {
 		return
 	}
-	oldest := p.ready[0]
+	oldest := wave[0]
 	slot := 0
-	for _, t := range p.ready {
+	for _, t := range wave {
 		if t.beginRequested.Before(oldest.beginRequested) {
 			oldest = t
 		}
