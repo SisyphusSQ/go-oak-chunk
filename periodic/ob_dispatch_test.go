@@ -380,3 +380,23 @@ func TestOBDispatchRecoveryWidth(t *testing.T) {
 		t.Fatal("exceeded configured width")
 	}
 }
+
+func TestOBDeleteDeadlineGuard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 5 * time.Second
+		r := &obRun{pressure: true, recovery: &obRecovery{}, txLimit: limit}
+		r.req.IndependentPartitions = true
+		r.req.Remaining.Statement = limit
+		r.learnWrite(&obJob{routeProbed: true, deleteDiag: OBDeleteDiagnostic{Elapsed: 2153826 * time.Microsecond}, routeElapsed: 108413 * time.Microsecond, commitElapsed: 33999 * time.Microsecond})
+		if !r.SetPartitionDeleteBudgetV1() {
+			t.Fatal("guard refused")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2510447*time.Microsecond)
+		defer cancel()
+		j := &obJob{writeCtx: ctx, beginRequested: time.Now().Add(-2452412 * time.Microsecond), txLimit: limit}
+		j.sequence(nil)
+		if err := r.dispatchBudget(ctx, j); err != errOBDispatchBudget {
+			t.Fatalf("unsafe dispatch %v remaining %v reserve %v", err, j.remaining, j.reserve)
+		}
+	})
+}

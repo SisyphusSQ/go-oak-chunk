@@ -30,6 +30,8 @@ type obRun struct {
 	pacing          bool
 	pressure        bool
 	adaptive        bool
+	deleteBudget    bool
+	queryLimit      time.Duration
 	sqlLoad         obSQLLoad
 	settlingDrain   bool // coordinator only, while joining and settling a drain
 	shareCatalog    bool
@@ -752,7 +754,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		}
 		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	} else {
-		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit, r)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -945,7 +947,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	j.proof.previous = compareOB(j.previousBackend != 0, route.Backend == j.previousBackend)
 	if !fresh {
 		j.prepTiming.enter(prepSession)
-		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit, r)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -1328,14 +1330,22 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		j.peerStopped = true
 		return ErrBeforeStatement
 	}
+	deleteCtx := j.writeCtx
+	if r.deleteBudget {
+		var cancel context.CancelFunc
+		body, deleteCtx, cancel = r.boundedDelete(j, body)
+		if cancel == nil {
+			return j.rejectDispatchBudget()
+		}
+		defer cancel()
+	}
 	if j.gate != nil {
 		j.gate.allowed = true
 		close(j.gate.done)
 	}
 	j.phase, j.effect = "execute", Unknown
-	deleteCtx := j.writeCtx
 	if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
-		deleteCtx = context.WithValue(j.writeCtx, obStatementKey{}, "delete")
+		deleteCtx = context.WithValue(deleteCtx, obStatementKey{}, "delete")
 	}
 	start := time.Now()
 	res, err := func() (sql.Result, error) {
@@ -1346,6 +1356,11 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return tx.ExecContext(deleteCtx, body, args...)
 	}()
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
+	// Only our own expired child deadline can cause a budget rollback.
+	// Never convert wrapped errors, cancellation or an early driver timeout.
+	childEnd, bounded := deleteCtx.Deadline()
+	overran := r.deleteBudget && bounded && !time.Now().Before(childEnd)
+	childTimeout := overran && route.Proxy != 0 && err == context.DeadlineExceeded && deleteCtx.Err() == context.DeadlineExceeded
 	if err != nil {
 		var server *mysql.MySQLError
 		// A wrapped or joined error can carry cancellation or another cause.
@@ -1435,10 +1450,14 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return errors.Join(err, probeErr, ErrCommitUnknown, j.rollback())
 	}
 
-	if err == nil {
-		err = r.control.checkTime(ctx)
-		if err == nil && !j.canCommit(ctx, time.Now()) {
-			j.budgetAt = time.Now()
+	// A late reply cannot authorize COMMIT. The same transaction must
+	// still be verifiable and rollback must succeed before settlement.
+	if err == nil || childTimeout {
+		now := time.Now()
+		if stop := r.control.checkTime(ctx); stop != nil {
+			err = stop
+		} else if overran || !j.canCommit(ctx, now) {
+			j.budgetAt = now
 			err = ErrOBCommitBudget
 		}
 	}

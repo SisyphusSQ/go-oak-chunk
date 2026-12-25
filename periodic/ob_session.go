@@ -73,7 +73,7 @@ func obReadFailure(ctx context.Context, stage string, kind, err error) error {
 }
 
 func obInspectSession(ctx context.Context, q mysqlQuery, t Target, worker string) (Session, error) {
-	return obInspectSessionLimits(ctx, q, t, worker, nil)
+	return obInspectSessionLimits(ctx, q, t, worker, nil, nil)
 }
 
 // GuardedTransactionLimit advertises the session ceiling supported by the
@@ -82,7 +82,7 @@ func (OBEngine) GuardedTransactionLimit() time.Duration { return obGuardedTransa
 
 const obGuardedTransactionLimit = 8 * time.Second
 
-func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker string, txLimit *time.Duration) (Session, error) {
+func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker string, txLimit *time.Duration, run *obRun) (Session, error) {
 	if strings.TrimSpace(t.Resource) == "" || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
 		return Session{}, ErrIdentity
 	}
@@ -120,6 +120,9 @@ func obInspectSessionLimits(ctx context.Context, q mysqlQuery, t Target, worker 
 		return Session{}, obIdentityError(ctx, "ob_account_mismatch", nil)
 	}
 	t.AccountDigest = hash
+	if run != nil && run.deleteBudget {
+		run.rememberQueryLimit(time.Duration(query) * time.Microsecond)
+	}
 	if txLimit != nil {
 		*txLimit = time.Duration(min(trx, idle)) * time.Microsecond
 	}
