@@ -35,6 +35,7 @@ type obPipeline struct {
 	lastReceipts        [2]obIOInterval
 	tentative           []*obTurn
 	aged                []*obJob
+	agedByBudget        bool
 	age                 time.Duration
 	events              chan *obTurn
 	running, preparing  int
@@ -587,7 +588,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 				p.reportAge(wave, deadline)
 			}
 			if p.hooks.ReleaseAgedBatch != nil {
-				p.age, p.aged = max(age, time.Nanosecond), jobs
+				p.age, p.aged, p.agedByBudget = max(age, time.Nanosecond), jobs, stale
 			}
 			p.halt.Store(true)
 			return
@@ -782,20 +783,27 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		gap = prior
 	}
 	round := obBudgetRound{alreadyRefreshed: p.refreshedWave}
-	aged := p.aged
 	limit := ""
-	pure := false
+	pure, mixed := false, false
+	var confirm OBConfirmRecovery
 	if p.recovery != nil {
-		// Classify the entire drain before assigning a terminal release. Mixed
-		// failures can settle a prefix but cannot spend a restart.
-		pure = prior == nil && p.readCtx.Err() == nil && p.control.checkTime(ctx) == nil && !p.blocked.Load() && !p.out.Frozen && (p.budgetCandidate(jobs) != nil ||
-			len(aged) > 0 && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect != Committed || j.err != nil || !j.registeredBudgetJob() }))
+		confirm = p.recovery.confirm
+		eligible := prior == nil && p.readCtx.Err() == nil && p.control.checkTime(ctx) == nil && !p.blocked.Load() && !p.out.Frozen
+		pure = eligible && (p.budgetCandidate(jobs) != nil ||
+			len(p.aged) > 0 && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect != Committed || j.err != nil || !j.registeredBudgetJob() }))
+		if eligible && !pure {
+			if prefix, tail, age, ok := p.mixedDrain(jobs); ok {
+				jobs, p.aged, p.age = prefix, tail, age
+				mixed, confirm = true, p.recovery.mixed
+			}
+		}
 		if pure && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect == Committed && j.err == nil }) {
 			limit = p.recovery.limit()
 		}
 		round.alreadyRefreshed = pure && limit != ""
-		round.forbidLockRetry = len(aged) > 0
+		round.forbidLockRetry = len(p.aged) > 0 && !mixed
 	}
+	aged := p.aged
 	err := p.obSettleAfter(ctx, jobs, p.out, gap, &round)
 	if err == nil && !p.out.Frozen && p.recovery != nil && slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect == Committed && j.err == nil }) {
 		p.recovery.streak = 0
@@ -811,8 +819,8 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		err = p.ackAgedWave(ctx, p.aged, p.age, p.out, &round, err)
 		p.aged = nil
 	}
-	if pure && (err == nil || err == ErrOBCommitBudget || err == ErrOBTransactionBudget) {
-		if confirmErr := p.confirmDrain(ctx, jobs, aged, limit); confirmErr != nil {
+	if (pure || mixed) && (err == nil || err == ErrOBCommitBudget || err == ErrOBTransactionBudget) {
+		if confirmErr := p.confirmDrain(ctx, jobs, aged, limit, confirm); confirmErr != nil {
 			return confirmErr
 		}
 	}
@@ -823,7 +831,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		if err = p.finishBudget(ctx, round); err != nil {
 			return err
 		}
-	} else if round.refresh && !pure {
+	} else if round.refresh && !pure && !mixed {
 		if stop := p.control.checkTime(ctx); stop != nil {
 			return stop
 		}
@@ -846,9 +854,13 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	p.lastGate = nil
 	if round.refresh {
 		p.reduceWidth()
+		if mixed {
+			// Charge both policies, invalidate caches and back off only once.
+			return p.resumeBudget(ctx, p.recordLockWait(jobs))
+		}
 		if pure {
 			p.recordLockWaitCommits(jobs)
-			return p.resumeBudget(ctx)
+			return p.resumeBudget(ctx, 0)
 		}
 		// The single-refresh protocol has no recovery controller.
 		select {

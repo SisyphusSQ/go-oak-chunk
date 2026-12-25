@@ -24,6 +24,7 @@ type OBConfirmRecovery = func(ctx context.Context, event int, limit string, batc
 
 type obRecovery struct {
 	confirm   OBConfirmRecovery
+	mixed     OBConfirmRecovery
 	undo      func(context.Context, []Batch) error
 	streak    int
 	total     int
@@ -98,7 +99,7 @@ func (p *obPipeline) undoTentative(ctx context.Context) error {
 	return nil
 }
 
-func (p *obPipeline) confirmDrain(ctx context.Context, jobs []obJob, aged []*obJob, limit string) error {
+func (p *obPipeline) confirmDrain(ctx context.Context, jobs []obJob, aged []*obJob, limit string, confirm OBConfirmRecovery) error {
 	return p.attest(ctx, func(op context.Context) error {
 		if len(jobs)+len(aged) > len(p.conns) || p.out.Frozen || p.out.Ack != Durable || p.out.CommittedRows != p.out.ConfirmedRows || len(p.out.Pending)+len(p.out.Deferred) > 0 {
 			return ErrReceipt
@@ -113,11 +114,11 @@ func (p *obPipeline) confirmDrain(ctx context.Context, jobs []obJob, aged []*obJ
 			bs = append(bs, copyBatch(j.batch))
 			effects = append(effects, NoWrite)
 		}
-		return p.recovery.confirm(op, p.recovery.total+1, limit, bs, effects, p.out.ConfirmedRows, p.out.NextNumber)
+		return confirm(op, p.recovery.total+1, limit, bs, effects, p.out.ConfirmedRows, p.out.NextNumber)
 	})
 }
 
-func (p *obPipeline) resumeBudget(ctx context.Context) error {
+func (p *obPipeline) resumeBudget(ctx context.Context, minimum time.Duration) error {
 	check := func() error {
 		if err := p.control.checkTime(ctx); err != nil {
 			return err
@@ -129,7 +130,7 @@ func (p *obPipeline) resumeBudget(ctx context.Context) error {
 	}
 	p.refreshBudget()
 	shift := min(max(p.recovery.streak, 0), obRecoveryMaxConsecutive-1)
-	timer := time.NewTimer((250 * time.Millisecond) << shift)
+	timer := time.NewTimer(max(minimum, (250*time.Millisecond)<<shift))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
