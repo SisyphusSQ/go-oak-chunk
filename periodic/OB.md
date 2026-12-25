@@ -263,6 +263,30 @@ times the current width in clean receipts, width grows by one up to
 the smaller of four and the configured writer count. This leaves
 in-flight transactions and all existing deadlines unchanged.
 
+After V2 and before Run, `SetPartitionPacingV3() bool` opts into adaptive
+partition admission. Each independent run starts at the smaller of four
+and the bound writer count. Each group of eight times the current width
+in consecutive clean, acknowledged batches increases admission by one,
+up to the bound writer count (at most eight). For eight writers the steps
+require 32, 40, 48 and 56 clean receipts respectively. Drain receipts do
+not raise concurrency. No warm-up credit carries over to a new runner.
+
+At most four preparations run concurrently even after warm-up. This cap
+applies before BEGIN, including predicted cache hits, since a proxy may
+rotate to a cold backend. Completed preparations release this capacity
+without waiting for DELETE. A single blocking head reduces admission
+only once even when delayed followers are collected in later groups.
+Those late groups do not earn clean credit.
+
+The V2 slow DELETE and ordering thresholds still apply. V3 includes
+time spent waiting for earlier writers across receipt groups. A verified
+retry after a 1205 lock wait also halves admission, as for a recovered
+4012 or transaction budget restart. Halving rounds down, with a floor of
+two, and clears the progress counter. Outstanding work keeps its slots.
+All partitions still share the original row and rate budgets. Retry
+eligibility, rollback evidence, ordered receipts and stop rules are unchanged.
+Callers without V3 keep the V2 ceiling.
+
 With timing enabled, `prepare_table_solo` and `prepare_table_parallel`
 split table checks by overlap with another table check in this run.
 `delete_active_1`, `delete_active_2_4` and `delete_active_5_plus` count

@@ -30,13 +30,32 @@ func (r *obRun) SetPartitionPacingV2() bool {
 	return true
 }
 
+// SetPartitionPacingV3 allows V2 to probe higher widths after sustained
+// successful settlement. Older callers retain the four-partition cap.
+func (r *obRun) SetPartitionPacingV3() bool {
+	r.control.mu.Lock()
+	defer r.control.mu.Unlock()
+	if r.control.started.Load() || !r.pressure || r.adaptive {
+		return false
+	}
+	r.adaptive = true
+	return true
+}
+
 // Bound outstanding partitions before reading instead of parking open
 // transactions behind a DELETE semaphore. Cold checks share this cap.
-func (p *obPipeline) widthLimit() int {
+func (p *obPipeline) initialWidth() int {
 	if p.pressure {
 		return min(len(p.conns), 4)
 	}
 	return len(p.conns)
+}
+
+func (p *obPipeline) widthLimit() int {
+	if p.adaptive {
+		return min(len(p.conns), 8)
+	}
+	return p.initialWidth()
 }
 
 const obColdWidth = 2
@@ -58,17 +77,36 @@ func (p *obPipeline) receiptGap() bool {
 
 // A slow DELETE or a long gap in an acknowledged prefix is a signal
 // for future admissions only. Never retire or reorder an in-flight job.
-func (p *obPipeline) tuneWidth(prefix []*obTurn) {
+func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 	if p.pressure {
-		through := prefix[0].finished
+		// V3 carries the prior high-water mark across callback groups, just
+		// like receipt_order. V2 only compares writers within this prefix.
+		if !p.adaptive {
+			through = prefix[0].finished
+		}
+		var delayed, reduce bool
 		for _, t := range prefix {
-			if t.deleteDiag.Elapsed >= 2250*time.Millisecond || through.Sub(t.finished) >= 750*time.Millisecond {
-				p.reduceWidth()
-				return
-			}
 			if t.finished.After(through) {
 				through = t.finished
 			}
+			slow := t.deleteDiag.Elapsed >= 2250*time.Millisecond
+			if slow || through.Sub(t.finished) >= 750*time.Millisecond {
+				// Late followers may arrive in separate callbacks. Count the
+				// same blocking head only once, without awarding clean credit.
+				if !p.adaptive || slow || through.After(p.reducedThrough) {
+					p.reducedThrough = through
+					reduce = true
+				}
+				delayed = true
+			}
+		}
+		if delayed {
+			if reduce {
+				p.reduceWidth()
+			} else {
+				p.clean = 0
+			}
+			return
 		}
 	}
 	p.recoverWidth(len(prefix))
@@ -80,9 +118,19 @@ func (p *obPipeline) predictCold(t *obTurn) bool {
 	return p.pacing && !p.pressure && !p.backendSafetyFresh(p.lastPreparedBackend[t.slot])
 }
 
+// Keep the V2 preparation ceiling even when DELETE concurrency grows.
+// Backend rotation can make a predicted cache hit cold. Bound all starts
+// before BEGIN, releasing the slot as soon as preparation completes.
+func (p *obPipeline) prepareFull() bool {
+	return p.adaptive && p.preparing >= 4
+}
+
 // When only throttled starts remain, block on a completion instead of
 // spinning. Every occupied slot publishes exactly one event, including on stop.
 func (p *obPipeline) canPrepare() bool {
+	if p.prepareFull() {
+		return false
+	}
 	for _, t := range p.beforeBegin {
 		if p.cold < obColdWidth || !p.predictCold(t) {
 			return true

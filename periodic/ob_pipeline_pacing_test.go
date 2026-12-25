@@ -28,10 +28,12 @@ func TestOBPacingColdBurst(t *testing.T) {
 						for old := peak.Load(); old < n && !peak.CompareAndSwap(old, n); old = peak.Load() {
 						}
 						seq := total.Add(1)
-						time.Sleep(40 * time.Millisecond)
 						if seq == 1 && mode == "cancel" {
+							// Cancel while both checks are still in flight.
+							time.Sleep(20 * time.Millisecond)
 							cancel()
 						}
+						time.Sleep(40 * time.Millisecond)
 						if mode == "identity" {
 							return ErrIdentity
 						}
@@ -44,6 +46,16 @@ func TestOBPacingColdBurst(t *testing.T) {
 				}
 				counts := map[string]int{}
 				f.req.OnPhaseTiming = func(k string, _ time.Duration) { counts[k]++ }
+				if mode == "paced" {
+					// Checks in a pair finish at the same virtual instant. Give
+					// registration a nonzero duration so both publish their
+					// completion before a DELETE can overlap the next pair.
+					issue := f.hooks.BeforeStatementWave
+					f.hooks.BeforeStatementWave = func(ctx context.Context, bs []Batch) ([]StatementPermit, error) {
+						time.Sleep(time.Millisecond)
+						return issue(ctx, bs)
+					}
+				}
 				if mode == "cancel" || mode == "identity" {
 					f.hooks.BeforeStatementWave = func(context.Context, []Batch) ([]StatementPermit, error) {
 						t.Error("registered after failed check")
