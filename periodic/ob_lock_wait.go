@@ -139,9 +139,9 @@ func (r *obRun) recordLockWaitCommits(jobs []obJob) {
 // Only reached after the entire wave has durable receipts. Read a new page
 // from the prior committed cursor with a new batch number and authorization.
 // The normal loop also enforces the original deadline, row and rate budgets.
-func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
+func (r *obRun) recordLockWait(jobs []obJob) time.Duration {
 	if r.hooks.ReleaseLockWait == nil {
-		return nil
+		return 0
 	}
 	var delay time.Duration
 	var hadCommit, hadLockWait bool
@@ -186,6 +186,11 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 	} else if hadLockWait {
 		r.lockWait.streak++
 	}
+	return delay
+}
+
+func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
+	delay := r.recordLockWait(jobs)
 	if delay == 0 {
 		return nil
 	}

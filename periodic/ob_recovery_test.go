@@ -179,3 +179,52 @@ func TestOBRecoveryProvisionalHolds(t *testing.T) {
 		}
 	}
 }
+
+// Dispatch may stop after the permit check but before ExecContext. A
+// committed sibling can reset the breaker, never a gap or a duplicate slot.
+func TestOBMixedDispatch(t *testing.T) {
+	f := independentFixture(t, 4)
+	f.hooks.RecoverDeleteTimeout = true
+	f.hooks.ReleaseLockWait = func(context.Context, Batch, OBDeleteDiagnostic) error { return nil }
+	f.hooks.ReleaseTerminalLockWait = f.hooks.ReleaseLockWait
+	r := &obRun{req: f.req, conns: f.conns, hooks: f.hooks, pressure: true, recovery: &obRecovery{streak: 3}}
+	if !r.SetPartitionMixedRecoveryV1(func(context.Context, int, string, []Batch, []Effect, int64, int) error { return nil }) {
+		t.Fatal("opt in")
+	}
+	p := obPipeline{obRun: r, out: &OBResult{NextNumber: 5}}
+	jobs := make([]obJob, 4)
+	for i, part := range []string{"p0", "p1", "p2", "p3"} {
+		j := &jobs[i]
+		j.part, j.guardEntered, j.batch.Next.Partition = part, true, part
+		j.batch.Number, j.batch.Limit = i+1, 500
+		j.deleteStarted = i < 3
+		j.phase, j.effect, j.err, j.lockWait = "execute", RolledBack, ErrWrite, true
+		j.deleteDiag = OBDeleteDiagnostic{Kind: "server", ErrorNumber: 4012}
+	}
+	jobs[1].effect, jobs[1].err, jobs[1].lockWait, jobs[1].commitAttempted = Committed, nil, false, true
+	jobs[3].phase, jobs[3].effect, jobs[3].err, jobs[3].lockWait = "guard", NoWrite, errOBDispatchBudget, false
+	prefix, tail, _, ok := p.mixedDrain(jobs)
+	if !ok || len(prefix) != 3 || len(tail) != 1 || tail[0].batch.Number != 4 {
+		t.Fatal("missing continuous dispatch suffix")
+	}
+	for mode, mutate := range map[string]func([]obJob){
+		"unknown":     func(js []obJob) { js[1].effect = Unknown },
+		"route":       func(js []obJob) { js[0].structureStage = "ob_tx_commit_route" },
+		"duplicate":   func(js []obJob) { js[3].part, js[3].batch.Next.Partition = "p0", "p0" },
+		"gap":         func(js []obJob) { js[1].batch.Number++ },
+		"started":     func(js []obJob) { js[3].deleteStarted = true },
+		"commit":      func(js []obJob) { js[0].commitAttempted = true },
+		"peer":        func(js []obJob) { js[2].peerStopped = true },
+		"interleaved": func(js []obJob) { js[1], js[3] = js[3], js[1]; js[1].batch.Number, js[3].batch.Number = 2, 4 },
+	} {
+		js := append([]obJob(nil), jobs...)
+		mutate(js)
+		if _, _, _, ok := p.mixedDrain(js); ok {
+			t.Errorf("admitted %s", mode)
+		}
+	}
+	if delay := r.recordLockWait(prefix); delay != 250*time.Millisecond || r.lockWait.total != 2 || r.lockWait.streak != 0 ||
+		r.lockWait.limit("p0", 500) != 250 || r.lockWait.limit("p2", 500) != 250 || r.lockWait.limit("p3", 500) != 500 {
+		t.Fatal("incorrect timeout charge or batch size")
+	}
+}
