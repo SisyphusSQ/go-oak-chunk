@@ -17,14 +17,19 @@ import (
 var _ MySQLAPI = MySQLEngine{}
 
 type mysqlRun struct {
-	conn    *sql.Conn
-	req     MySQLRequest
-	hooks   MySQLHooks
-	started atomic.Bool
-	mu      sync.Mutex
-	stopped bool
-	cancel  context.CancelFunc
-	done    chan struct{}
+	conn             *sql.Conn
+	req              MySQLRequest
+	hooks            MySQLHooks
+	lockWait         *serialLockWaitState
+	released         int
+	lastDiag         BatchDiagnostic
+	lastDirectErr    uint16
+	afterLockRelease func(context.Context) error
+	started          atomic.Bool
+	mu               sync.Mutex
+	stopped          bool
+	cancel           context.CancelFunc
+	done             chan struct{}
 }
 
 // NewRun re-derives the approved plan on the pinned writer. The caller
@@ -70,7 +75,28 @@ func (MySQLEngine) NewRun(ctx context.Context, conn *sql.Conn, req MySQLRequest,
 	if err := op.Err(); err != nil {
 		return nil, err
 	}
-	return &mysqlRun{conn: conn, req: req, hooks: h, done: make(chan struct{})}, nil
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+		lw = newSerialLockWaitState(isMySQLRetryableError)
+	}
+	return &mysqlRun{conn: conn, req: req, hooks: h, lockWait: lw, done: make(chan struct{})}, nil
+}
+
+// SerialLockWaitStatsV1 reports completed lock-wait retries and circuit-breaker
+// limit flags (consecutive, total). Read only after Wait.
+func (r *mysqlRun) SerialLockWaitStatsV1() (int, bool, bool) {
+	select {
+	case <-r.done:
+		if r.lockWait != nil {
+			return r.lockWait.total, r.lockWait.consecutiveHit, r.lockWait.totalHit
+		}
+	default:
+	}
+	return 0, false, false
+}
+
+func (r *mysqlRun) nextBatchNumber(out Result) int {
+	return r.req.NextNumber + out.Batches + r.released
 }
 
 func matchesPlan(actual, approved Plan) bool {
@@ -170,7 +196,7 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 		return out, oak.ErrExecutorAlreadyRun
 	}
 	req := r.req
-	out = Result{Effect: NoWrite, Ack: NotDue, CommittedRows: req.Confirmed, ConfirmedRows: req.Confirmed, DurableCursor: req.Resume}
+	out = Result{Effect: NoWrite, Ack: NotDue, CommittedRows: req.Confirmed, ConfirmedRows: req.Confirmed, DurableCursor: req.Resume, NextNumber: req.NextNumber}
 	ctx, readCtx, cancel := runContexts(parent, req.Window, req.Remaining.Duration)
 	r.mu.Lock()
 	r.cancel = cancel
@@ -193,6 +219,7 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 				out.Reason, err = oak.ControlledFailed, errors.New("periodic: callback or execution panic")
 			}
 		}
+		out.NextNumber = r.nextBatchNumber(out)
 		close(r.done)
 	}()
 	if parent.Err() != nil {
@@ -204,6 +231,9 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 	}
 	for {
 		limit := req.Remaining.BatchSize
+		if r.lockWait != nil {
+			limit = r.lockWait.limit("", limit)
+		}
 		if rows := req.Remaining.Rows; rows != nil {
 			left := *rows - (out.CommittedRows - req.Confirmed)
 			if left == 0 {
@@ -216,9 +246,10 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 			return failed(out, err)
 		}
 		started := time.Now()
-		out.Last, out.LastReceipt = nil, nil
+		out.Last, out.LastReceipt, out.Diagnostic = nil, nil, nil
 		out.Effect, out.Ack, out.Phase = NoWrite, NotDue, "select"
-		if out.CommittedRows > math.MaxInt64-int64(limit) || out.Batches >= math.MaxInt-req.NextNumber {
+		r.lastDiag, r.lastDirectErr, r.afterLockRelease = BatchDiagnostic{}, 0, nil
+		if out.CommittedRows > math.MaxInt64-int64(limit) || out.Batches+r.released >= math.MaxInt-req.NextNumber {
 			return failed(out, ErrBudget)
 		}
 		page, readErr := read(readCtx, out.DurableCursor, limit)
@@ -245,10 +276,17 @@ func (r *mysqlRun) run(parent context.Context, read func(context.Context, *Curso
 			return failed(out, err)
 		}
 		if err = write(ctx, page, batch, &out); err != nil {
-			return failed(out, err)
+			if recovered, stopErr := r.handleSerialLockWait(ctx, readCtx, batch, &out, err); recovered {
+				continue
+			} else {
+				return failed(out, stopErr)
+			}
 		}
 		if err = r.receipt(ctx, &out); err != nil {
 			return failed(out, err)
+		}
+		if r.lockWait != nil {
+			r.lockWait.recordCommit("", req.Remaining.BatchSize)
 		}
 		if rows := req.Remaining.Rows; rows != nil && out.CommittedRows-req.Confirmed == *rows {
 			out.Reason = oak.ControlledBudgetReached
@@ -287,7 +325,7 @@ func (r *mysqlRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor
 
 func (r *mysqlRun) batch(page []Cursor, limit int, out Result) (Batch, error) {
 	req := r.req
-	b := oak.ControlledBatch{Number: req.NextNumber + out.Batches, Limit: limit, CommittedRows: out.CommittedRows}
+	b := oak.ControlledBatch{Number: r.nextBatchNumber(out), Limit: limit, CommittedRows: out.CommittedRows}
 	next := copyCursor(page[len(page)-1])
 	next.Version, next.RunID, next.Digest = req.Plan.Version, req.Binding.RunID, req.Plan.Digest
 	next.Number, next.Confirmed = b.Number, b.CommittedRows
@@ -296,6 +334,87 @@ func (r *mysqlRun) batch(page []Cursor, limit int, out Result) (Batch, error) {
 		return Batch{}, err
 	}
 	return Batch{ControlledBatch: b, Binding: req.Binding, Writer: req.Writer, CandidateDigest: digest, Next: next}, nil
+}
+
+func (r *mysqlRun) isRecoverableLockWait(ctx context.Context, out Result, cause error) bool {
+	if r.lockWait == nil || r.lastDirectErr == 0 || !r.lockWait.isRetryable(r.lastDirectErr) ||
+		ctx.Err() != nil || out.Diagnostic == nil ||
+		out.Diagnostic.Kind != "server" || out.Diagnostic.ErrorNumber != r.lastDirectErr ||
+		errors.Is(cause, ErrRollback) || errors.Is(cause, ErrCommitUnknown) || errors.Is(cause, ErrPrimaryCheckpoint) {
+		return false
+	}
+	if out.Phase == "execute" && out.Effect == RolledBack && out.Ack == NotDue && out.Diagnostic.Registered {
+		return true
+	}
+	if out.Phase == "lock" && out.Effect == NoWrite && out.Ack == NotDue && !out.Diagnostic.Registered {
+		return true
+	}
+	return false
+}
+
+func (r *mysqlRun) willSettleRegisteredLockWait(ctx context.Context, out Result, cause error) bool {
+	return r.isRecoverableLockWait(ctx, out, cause) && out.Diagnostic.Registered &&
+		(r.hooks.ReleaseLockWait != nil || r.hooks.ReleaseTerminalLockWait != nil)
+}
+
+func (r *mysqlRun) handleSerialLockWait(ctx, readCtx context.Context, b Batch, out *Result, cause error) (bool, error) {
+	runAfter := func(baseErr error) error {
+		if r.afterLockRelease == nil {
+			return baseErr
+		}
+		fn := r.afterLockRelease
+		r.afterLockRelease = nil
+		if afterErr := fn(ctx); afterErr != nil {
+			return errors.Join(baseErr, afterErr)
+		}
+		return baseErr
+	}
+	if !r.isRecoverableLockWait(ctx, *out, cause) {
+		return false, runAfter(cause)
+	}
+	diag := *out.Diagnostic
+	canRetry := r.hooks.ReleaseLockWait != nil && r.lockWait.canRetry() && r.checkTime(ctx) == nil && readCtx.Err() == nil
+	if canRetry {
+		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, r.hooks.ReleaseLockWait, b, diag); err != nil {
+			out.Ack = Unconfirmed
+			r.afterLockRelease = nil
+			return false, err
+		}
+		if diag.Registered {
+			r.released++
+		}
+		if err := runAfter(nil); err != nil {
+			out.Ack = Durable
+			return false, errors.Join(cause, err)
+		}
+		delay := r.lockWait.recordWait("", b.Limit)
+		out.Ack = Durable
+		if waitErr := waitSerialBackoff(ctx, readCtx, delay, r.checkTime); waitErr != nil {
+			out.Phase = "backoff"
+			out.Diagnostic = nil
+			return false, waitErr
+		}
+		out.Diagnostic = nil
+		return true, nil
+	}
+	r.lockWait.markExhausted()
+	if r.hooks.ReleaseTerminalLockWait != nil {
+		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, r.hooks.ReleaseTerminalLockWait, b, diag); err != nil {
+			out.Ack = Unconfirmed
+			r.afterLockRelease = nil
+			return false, err
+		}
+		if diag.Registered {
+			r.released++
+		}
+		if err := runAfter(nil); err != nil {
+			out.Ack = Durable
+			return false, errors.Join(cause, err)
+		}
+		out.Ack = Durable
+		return false, cause
+	}
+	return false, runAfter(cause)
 }
 
 func (r *mysqlRun) prepare(ctx context.Context, b Batch, out *Result) error {
@@ -348,11 +467,13 @@ func (r *mysqlRun) writeChecked(ctx context.Context, page []Cursor, b Batch, out
 	if err != nil {
 		return sessionError(op, ErrWrite)
 	}
+	txStart := time.Now()
 	defer func() {
 		// Preserve a failed cleanup of a read/lock transaction as a distinct
 		// diagnostic. It does not imply a DELETE was sent.
 		if out.Effect == NoWrite {
 			if rb := tx.Rollback(); rb != nil {
+				r.lastDirectErr = 0
 				failure = errors.Join(failure, ErrRollback)
 			}
 		} else if out.Effect == Unknown && failure == nil {
@@ -378,7 +499,14 @@ func (r *mysqlRun) writeChecked(ctx context.Context, page []Cursor, b Batch, out
 		return ErrStructure
 	}
 	out.Phase = "lock"
-	if err = lockPage(op, tx, fresh, page); err != nil {
+	lockDiag, directErr, err := lockPageWithDiag(op, tx, fresh, page, txStart)
+	if err != nil {
+		if lockDiag.Phase != "" {
+			r.lastDiag = lockDiag
+			r.lastDirectErr = directErr
+			d := lockDiag
+			out.Diagnostic = &d
+		}
 		return err
 	}
 	if err = r.checkTime(op); err != nil {
@@ -396,23 +524,40 @@ func (r *mysqlRun) writeChecked(ctx context.Context, page []Cursor, b Batch, out
 		return err
 	}
 	out.Effect, out.Phase = Unknown, "execute"
-	n, err := deletePage(writeCtx, tx, fresh, page, r.req.Window)
-	if err == nil && fresh.Spec.RequireFullBatch && n != int64(len(page)) {
+	n, delDiag, directErr, err := deletePageWithDiag(writeCtx, tx, fresh, page, r.req.Window, txStart)
+	if err != nil {
+		if delDiag.Phase != "" {
+			r.lastDiag = delDiag
+			r.lastDirectErr = directErr
+		}
+	} else if fresh.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
 		err = ErrPartialBatch
-	}
-	if err == nil {
-		err = r.checkTime(op)
+		r.lastDiag = BatchDiagnostic{Phase: "rows_affected", Kind: "partial_batch", Registered: true, Before: delDiag.Before, Elapsed: delDiag.Elapsed}
+		r.lastDirectErr = 0
+	} else if err = r.checkTime(op); err != nil {
+		r.lastDiag = classifyBatchDiagnostic("execute", err, op, true, delDiag.Before, delDiag.Elapsed)
+		r.lastDirectErr = 0
 	}
 	if err != nil {
+		if r.lastDiag.Phase != "" {
+			d := r.lastDiag
+			out.Diagnostic = &d
+		}
 		if tx.Rollback() != nil {
+			r.lastDirectErr = 0
 			return errors.Join(ErrCommitUnknown, ErrRollback)
 		}
 		out.Effect = RolledBack
 		return err
 	}
 	out.Phase = "commit"
+	commitStart := time.Now()
 	if err = tx.Commit(); err != nil {
+		diag := classifyBatchDiagnostic("commit", err, op, true, commitStart.Sub(txStart), time.Since(commitStart))
+		r.lastDiag = diag
+		r.lastDirectErr = 0
+		out.Diagnostic = &diag
 		return ErrCommitUnknown
 	}
 	out.CommittedRows += n
