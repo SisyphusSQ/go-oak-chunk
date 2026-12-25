@@ -36,6 +36,7 @@ type obPipeline struct {
 	age                 time.Duration
 	events              chan *obTurn
 	running, preparing  int
+	cold                int
 	reserved            int64
 	rate                obRate
 	halt, blocked       atomic.Bool
@@ -48,7 +49,7 @@ type obPipeline struct {
 type obTurn struct {
 	obJob
 	slot                                         int
-	readObserved, preparedOK                     bool
+	cold, readObserved, preparedOK               bool
 	preparedAt, receivedAt, beginReady           time.Time
 	beginWait, receiveWait, readyWait, issueWait time.Duration
 	receiptOverlap, permitOverlap                time.Duration
@@ -109,7 +110,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		}
 		// Take the ready events before bounded grouping. Never wait for all readers,
 		// pinned transactions or an unrelated later receipt to line up.
-		if !p.flushable() && len(p.ready) == 0 && len(p.beforeBegin) == 0 && !p.halt.Load() {
+		if !p.flushable() && len(p.ready) == 0 && !p.canPrepare() && !p.halt.Load() {
 			if p.running == 0 {
 				p.out.Frozen = true
 				return p.drain(ctx, ErrReceipt)
@@ -249,7 +250,16 @@ func (p *obPipeline) preparationStopped(ctx context.Context) bool {
 }
 
 func (p *obPipeline) startPreparations(ctx context.Context) {
+	parked := p.beforeBegin[:0]
 	for _, t := range p.beforeBegin {
+		if p.predictCold(t) {
+			if p.cold >= obColdWidth {
+				parked = append(parked, t)
+				continue
+			}
+			p.cold++
+			t.cold = true
+		}
 		p.preparing++
 		p.running++
 		go func(t *obTurn) {
@@ -261,7 +271,8 @@ func (p *obPipeline) startPreparations(ctx context.Context) {
 			p.prepare(ctx, t)
 		}(t)
 	}
-	p.beforeBegin = nil
+	clear(p.beforeBegin[len(parked):])
+	p.beforeBegin = parked
 }
 
 func (p *obPipeline) prepare(ctx context.Context, t *obTurn) {
@@ -374,6 +385,10 @@ func (p *obPipeline) routeEvent(t *obTurn) {
 	}
 	if t.readObserved {
 		p.preparing--
+		if t.cold {
+			p.cold--
+			t.cold = false
+		}
 	}
 	if t.preparedOK {
 		t.receivedAt = time.Now()
@@ -419,6 +434,9 @@ func (p *obPipeline) reportPrepared(t *obTurn) {
 	if t.prepTiming != nil {
 		p.reportPreparation(t.prepTiming)
 		if t.prepTiming.seen[prepTable] {
+			if t.tableLoad != "" {
+				p.observePhase(t.tableLoad, t.prepTiming.elapsed[prepTable])
+			}
 			switch t.proof.cache {
 			case "miss", "expired", "disabled":
 				p.observePhase("prepare_table_"+t.proof.cache, t.prepTiming.elapsed[prepTable])
