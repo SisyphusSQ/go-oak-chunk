@@ -13,6 +13,7 @@ type obLockWaitBudget struct {
 
 type obLockWaitPartition struct {
 	attempts, size, stable int
+	retry4012              bool
 }
 
 func (b *obLockWaitBudget) limit(part string, size int) int {
@@ -37,6 +38,10 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 		r.req.Plan.Spec.Strategy != OBPartition {
 		return nil, false
 	}
+	// Count every rolled-back partition against the run budget before
+	// the first release. Only homogeneous direct 4012s may share a retry.
+	waits := 0
+	onlyTimeouts := r.pressure && r.hooks.ReleaseTerminalLockWait != nil
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" && len(j.page) == 0 && j.err == nil {
@@ -54,7 +59,16 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 			return nil, false
 		}
 		p := r.lockWait.partitions[j.part]
-		if first != nil || r.lockWait.total >= 8 || p != nil && p.attempts >= 2 {
+		waits++
+		onlyTimeouts = onlyTimeouts && j.deleteDiag.ErrorNumber == 4012
+		if waits > 1 && onlyTimeouts {
+			for k := 0; k < i; k++ {
+				if jobs[k].part == j.part {
+					return nil, false
+				}
+			}
+		}
+		if waits > 1 && !onlyTimeouts || r.lockWait.total+waits > 8 || p != nil && p.attempts >= 2 {
 			if r.hooks.ReleaseTerminalLockWait == nil {
 				return nil, false
 			}
@@ -113,9 +127,10 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 			}
 			r.lockWait.total++
 			p.attempts++
+			p.retry4012 = r.pressure && j.deleteDiag.ErrorNumber == 4012
 			p.stable = 0
 			p.size = max(1, j.batch.Limit/2)
-			delay = time.Duration(p.attempts) * 250 * time.Millisecond
+			delay = max(delay, time.Duration(p.attempts)*250*time.Millisecond)
 		case Committed:
 			if p != nil && p.size < r.req.Remaining.BatchSize {
 				p.stable++

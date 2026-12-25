@@ -89,12 +89,13 @@ type OBHooks struct {
 	// The caller must accept both error numbers in those hooks.
 	RecoverDeleteTimeout bool
 	// ReleaseLockWait opts atomic partition waves into bounded recovery from
-	// a single confirmed lock-wait rollback. It must durably release and audit
+	// a single confirmed lock-wait rollback. Partition pacing V2 also admits
+	// a bounded set of confirmed 4012 rollbacks in distinct partitions. It must durably release and audit
 	// precisely this reservation, without moving a cursor, before returning nil.
 	// A failure freezes the wave. A subsequent page always needs fresh permits.
 	ReleaseLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
 	// ReleaseTerminalLockWait additionally opts into settling (never retrying)
-	// exhausted or simultaneous verified waits. Like ReleaseLockWait it must
+	// exhausted or non-retryable simultaneous verified waits. Like ReleaseLockWait it must
 	// durably release exactly one reservation. All active writers must have
 	// committed or confirmed a direct 1205 (or opted-in 4012) rollback. Successful settlement
 	// reports ErrWrite, Last = first rollback, Effect = RolledBack, Ack = Durable.

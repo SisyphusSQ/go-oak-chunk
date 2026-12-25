@@ -28,6 +28,7 @@ type obRun struct {
 	burstGrouping   bool
 	eventReception  bool
 	pacing          bool
+	pressure        bool
 	sqlLoad         obSQLLoad
 	settlingDrain   bool // coordinator only, while joining and settling a drain
 	shareCatalog    bool
@@ -371,6 +372,7 @@ type obJob struct {
 	commitAttempted    bool
 	routeElapsed       time.Duration
 	commitElapsed      time.Duration
+	deleteStarted      bool
 	deleteDiag         OBDeleteDiagnostic
 	commitDiag         OBCommitDiagnostic
 	lockWait           bool
@@ -1339,6 +1341,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		if r.pacing && r.req.OnPhaseTiming != nil {
 			defer r.sqlLoad.trackDelete(j)()
 		}
+		j.deleteStarted = true
 		return tx.ExecContext(deleteCtx, body, args...)
 	}()
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
@@ -1565,6 +1568,10 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 	if round.forbidLockRetry {
 		release, terminal = nil, false
 	}
+	// A classified recovery must settle the complete set in order even
+	// if the caller stops during an acknowledgement. Cancellation gates
+	// the restart, not the durable recording of confirmed rollbacks.
+	settleWaits := release != nil && (terminal || r.pressure)
 	budget := r.budgetCandidate(jobs)
 	terminalBudgetStop := round.alreadyRefreshed && budget != nil
 	// A known stop permits prefix settlement. An unverified route, lost
@@ -1585,7 +1592,7 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 			} else {
 				continue
 			}
-		} else if failure == nil && (terminal && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
+		} else if failure == nil && (settleWaits && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
 			// Acknowledge in issue order. Later peers may only advance their
 			// watermarks when all preceding receipts, including this one, exist.
 			releaseErr := r.releaseLockWait(ctx, j, terminal)
