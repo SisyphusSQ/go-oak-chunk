@@ -250,6 +250,12 @@ func (r *obRun) observeWrites(jobs []obJob) {
 
 func (r *obRun) observeWrite(j *obJob) {
 	r.learnWrite(j)
+	if j.deleteStarted {
+		if part := r.lockWait.partitions[j.part]; part != nil && part.retry4012 {
+			part.retry4012 = false
+			r.observePhase("delete_retry_4012", j.deleteDiag.Elapsed)
+		}
+	}
 	if j.deleteDiag.Kind != "" || j.deleteDiag.Elapsed > 0 || j.effect == Committed || j.effect == RolledBack {
 		r.observePhase("delete", j.deleteDiag.Elapsed)
 		if j.deleteLoad != "" {

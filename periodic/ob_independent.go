@@ -73,7 +73,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 	for i := range p.free {
 		p.free[i] = i
 	}
-	p.width = n
+	p.width = p.widthLimit()
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
 	p.rateCtx, p.stopRate = r.pacingContext(readCtx)
 	defer func() { p.stopRate() }()
@@ -171,6 +171,11 @@ func (p *obPipeline) receiveReady() {
 func (p *obPipeline) fill(ctx context.Context) error {
 	l := p.req.Remaining
 	n := min(len(p.parts), len(p.free), p.width-(len(p.conns)-len(p.free)))
+	// Outstanding turns can exceed a newly reduced limit. Keep the row
+	// reservation invariant checked even when no new reader can start.
+	if n < 0 || p.receiptGap() {
+		n = 0
+	}
 	credit := int64(n * l.BatchSize)
 	if l.Rows != nil {
 		credit = min(credit, *l.Rows-(p.out.CommittedRows-p.req.Confirmed)-p.reserved)
@@ -628,7 +633,7 @@ func (p *obPipeline) flush(ctx context.Context) error {
 		p.recovery.streak = 0
 	}
 	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, settled}
-	p.recoverWidth(n)
+	p.tuneWidth(prefix)
 	for _, t := range prefix {
 		p.retire(t, true)
 	}
@@ -641,7 +646,7 @@ func (p *obPipeline) reduceWidth() {
 }
 
 func (p *obPipeline) recoverWidth(n int) {
-	if p.width < len(p.conns) && !p.halt.Load() {
+	if p.width < p.widthLimit() && !p.halt.Load() {
 		p.clean += n
 		if p.clean >= 8*p.width {
 			p.width++
@@ -837,6 +842,9 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			return p.readCtx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
+	}
+	if p.pressure && slices.ContainsFunc(jobs, func(j obJob) bool { return j.lockWait && j.deleteDiag.ErrorNumber == 4012 }) {
+		p.reduceWidth()
 	}
 	return p.afterLockWait(ctx, jobs)
 }
