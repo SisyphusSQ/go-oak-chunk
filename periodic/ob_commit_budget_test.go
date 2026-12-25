@@ -391,7 +391,7 @@ func TestOBBudgetMixedDrain(t *testing.T) {
 				}
 				r := runner.(*obRun)
 				if mode == "terminal_wait" {
-					r.lockWait.total = 8
+					r.lockWait.streak = 3
 				}
 				r.SetCommitBudgetRelease(func(_ context.Context, b Batch, stop bool) error {
 					if stop != (b.Number == 3) {

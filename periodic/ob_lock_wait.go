@@ -6,8 +6,11 @@ import (
 	"time"
 )
 
+const obLockWaitMaxConsecutive = 3
+
 type obLockWaitBudget struct {
 	total      int
+	streak     int
 	partitions map[string]*obLockWaitPartition
 }
 
@@ -38,9 +41,10 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 		r.req.Plan.Spec.Strategy != OBPartition {
 		return nil, false
 	}
-	// Count every rolled-back partition against the run budget before
-	// the first release. Only homogeneous direct 4012s may share a retry.
+	// Validate every active writer before the first release. Only homogeneous
+	// direct 4012s may share a retry.
 	waits := 0
+	committed := false
 	onlyTimeouts := r.pressure && r.hooks.ReleaseTerminalLockWait != nil
 	for i := range jobs {
 		j := &jobs[i]
@@ -52,6 +56,7 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 			return nil, false
 		}
 		if j.effect == Committed && j.err == nil {
+			committed = true
 			continue
 		}
 		if j.effect != RolledBack || j.phase != "execute" || j.err != ErrWrite || !j.lockWait ||
@@ -68,7 +73,7 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 				}
 			}
 		}
-		if waits > 1 && !onlyTimeouts || r.lockWait.total+waits > 8 || p != nil && p.attempts >= 2 {
+		if waits > 1 && !onlyTimeouts || p != nil && p.attempts >= 2 {
 			if r.hooks.ReleaseTerminalLockWait == nil {
 				return nil, false
 			}
@@ -77,6 +82,12 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 		if first == nil {
 			first = j
 		}
+	}
+	if first != nil && !committed && r.lockWait.streak >= obLockWaitMaxConsecutive {
+		if r.hooks.ReleaseTerminalLockWait == nil {
+			return nil, false
+		}
+		terminal = true
 	}
 	return first, terminal
 }
@@ -102,6 +113,29 @@ func (r *obRun) releaseLockWait(ctx context.Context, j *obJob, terminal bool) (e
 	return nil
 }
 
+func (r *obRun) recordLockWaitCommits(jobs []obJob) {
+	if r.hooks.ReleaseLockWait == nil {
+		return
+	}
+	for i := range jobs {
+		j := &jobs[i]
+		if j.effect != Committed {
+			continue
+		}
+		r.lockWait.streak = 0
+		if p := r.lockWait.partitions[j.part]; p != nil {
+			p.attempts = 0
+			if p.size < r.req.Remaining.BatchSize {
+				p.stable++
+				if p.stable >= 10 {
+					p.size = min(r.req.Remaining.BatchSize, p.size*2)
+					p.stable = 0
+				}
+			}
+		}
+	}
+}
+
 // Only reached after the entire wave has durable receipts. Read a new page
 // from the prior committed cursor with a new batch number and authorization.
 // The normal loop also enforces the original deadline, row and rate budgets.
@@ -110,6 +144,7 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 		return nil
 	}
 	var delay time.Duration
+	var hadCommit, hadLockWait bool
 	for i := range jobs {
 		j := &jobs[i]
 		p := r.lockWait.partitions[j.part]
@@ -125,6 +160,7 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 				p = &obLockWaitPartition{}
 				r.lockWait.partitions[j.part] = p
 			}
+			hadLockWait = true
 			r.lockWait.total++
 			p.attempts++
 			p.retry4012 = r.pressure && j.deleteDiag.ErrorNumber == 4012
@@ -132,14 +168,23 @@ func (r *obRun) afterLockWait(ctx context.Context, jobs []obJob) error {
 			p.size = max(1, j.batch.Limit/2)
 			delay = max(delay, time.Duration(p.attempts)*250*time.Millisecond)
 		case Committed:
-			if p != nil && p.size < r.req.Remaining.BatchSize {
-				p.stable++
-				if p.stable >= 10 {
-					p.size = min(r.req.Remaining.BatchSize, p.size*2)
-					p.stable = 0
+			hadCommit = true
+			if p != nil {
+				p.attempts = 0
+				if p.size < r.req.Remaining.BatchSize {
+					p.stable++
+					if p.stable >= 10 {
+						p.size = min(r.req.Remaining.BatchSize, p.size*2)
+						p.stable = 0
+					}
 				}
 			}
 		}
+	}
+	if hadCommit {
+		r.lockWait.streak = 0
+	} else if hadLockWait {
+		r.lockWait.streak++
 	}
 	if delay == 0 {
 		return nil

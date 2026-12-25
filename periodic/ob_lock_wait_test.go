@@ -197,9 +197,13 @@ func TestOBLockWaitBudget(t *testing.T) {
 			t.Fatal("early growth")
 		}
 	}
-	r.lockWait.total = 8
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); r.lockWait.limit("p1", 600) != 600 || candidate != nil || terminal {
-		t.Fatal("growth or total cap")
+	r.lockWait.total = 10
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); r.lockWait.limit("p1", 600) != 600 || candidate == nil || terminal {
+		t.Fatal("growth or unbounded total after progress")
+	}
+	r.lockWait.streak = 3
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); candidate != nil || terminal {
+		t.Fatal("consecutive streak cap")
 	}
 }
 

@@ -5,35 +5,46 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
 )
 
 func TestOBRecoveryLimits(t *testing.T) {
-	now := time.Unix(1234, 0)
+	if !(OBEngine{}).SupportsResumedPartitionRecoveryV1() {
+		t.Fatal("missing resumed recovery capability")
+	}
 	var b obRecovery
 	for i := 0; i < 3; i++ {
-		if b.limit(now) != "" {
+		if b.limit() != "" {
 			t.Fatal(i)
 		}
-		b.consume(now)
+		b.consume()
 	}
-	if b.limit(now) != "consecutive" {
-		t.Fatal("fourth must stop")
+	if b.limit() != "consecutive" || !b.streakHit {
+		t.Fatal("fourth consecutive no-progress cycle must stop")
 	}
-	b.streak = 0
-	b.consume(now)
-	if b.limit(now.Add(300*time.Second-time.Nanosecond)) != "rate" || b.limit(now.Add(300*time.Second)) != "" {
-		t.Fatal("rolling limit")
-	}
-	for i := 0; i < 4; i++ {
+	// Resetting streak on committed progress permits >8 total and >4 rapid
+	// recoveries without tripping any fixed total or sliding-window cap.
+	for cycle := 0; cycle < 15; cycle++ {
 		b.streak = 0
-		b.consume(now.Add(300 * time.Second))
+		if b.limit() != "" || b.streakHit {
+			t.Fatalf("unexpected stop after commit reset at cycle=%d total=%d", cycle, b.total)
+		}
+		b.consume()
 	}
-	b.streak = 3
-	if b.limit(now.Add(300*time.Second)) != "total" || !b.rateHit || !b.streakHit || !b.totalHit {
-		t.Fatal("simultaneous limits")
+	if b.total != 18 {
+		t.Fatalf("unexpected total=%d", b.total)
 	}
-	if b.limit(now.Add(time.Hour)) != "total" {
-		t.Fatal("total")
+	// Another 3 consecutive no-progress cycles still trip the breaker.
+	b.streak = 0
+	for i := 0; i < 3; i++ {
+		if b.limit() != "" {
+			t.Fatal(i)
+		}
+		b.consume()
+	}
+	if b.limit() != "consecutive" || !b.streakHit {
+		t.Fatal("consecutive breaker did not trip after unbounded progress")
 	}
 }
 
@@ -95,8 +106,9 @@ func TestOBRecoveryV1(t *testing.T) {
 					t.Fatalf("recovery %v %d %+v", err, released, out)
 				}
 			case "exhaust":
-				if err != ErrOBTransactionBudget || out.Frozen || released != 4 || out.Ack != Durable {
-					t.Fatal(err, released)
+				if err != ErrOBTransactionBudget || out.Frozen || released != 4 || out.Ack != Durable ||
+					out.Effect != NoWrite || out.Phase != "guard" || out.Reason != oak.ControlledGuardDenied || len(out.Pending) != 0 {
+					t.Fatal(err, released, out.Phase, out.Reason, out.Effect, out.Ack)
 				}
 			case "cancel":
 				if err == nil || r.recovery.total != 0 || released != 1 {

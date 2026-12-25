@@ -100,7 +100,7 @@ type OBHooks struct {
 	// committed or confirmed a direct 1205 (or opted-in 4012) rollback. Successful settlement
 	// reports ErrWrite, Last = first rollback, Effect = RolledBack, Ack = Durable.
 	ReleaseTerminalLockWait func(context.Context, Batch, OBDeleteDiagnostic) error
-	// ReleaseAgedBatch opts fresh partition waves into a pre-DELETE budget
+	// ReleaseAgedBatch opts atomic partition waves into a pre-DELETE budget
 	// check. Persist a no-write receipt for this exact reservation. Called
 	// only for a rolled-back no-write suffix after settling the prefix.
 	// age includes the oldest BEGIN round trip. Never advance a cursor.

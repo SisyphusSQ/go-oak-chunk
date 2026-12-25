@@ -38,6 +38,7 @@ type obFixture struct {
 	deleteResult                  func(int64) (driver.Result, error)
 	commitError                   func(int64) error
 	txLimitMicros                 int64
+	maxKey                        int64
 	driftWriter                   int64
 	emptyPartition                string
 	deleteRollbacks               atomic.Int32
@@ -554,7 +555,11 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 					key = int64(args[2].Value.(uint64)) + 1
 				}
 			}
-			if key > 2 {
+			maxKey := f.maxKey
+			if maxKey <= 0 {
+				maxKey = 2
+			}
+			if key > maxKey {
 				return mysqlRows("ts,id"), nil
 			}
 			if partitioned {

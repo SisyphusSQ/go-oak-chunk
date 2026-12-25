@@ -120,10 +120,10 @@ func TestOBPressureMultiTimeout(t *testing.T) {
 				}
 				r := pressureRunner(t, f)
 				if mode == "exact" {
-					r.lockWait.total = 4
+					r.lockWait.total = 6
 				}
 				if mode == "run_limit" {
-					r.lockWait.total = 7
+					r.lockWait.streak = 3
 				}
 				if mode == "partition_limit" {
 					r.lockWait.partitions = map[string]*obLockWaitPartition{"p1": {attempts: 2, size: 1}}
@@ -134,7 +134,7 @@ func TestOBPressureMultiTimeout(t *testing.T) {
 				case "retry", "commit_between", "exact":
 					want, total := 2, 2
 					if mode == "exact" {
-						want, total = 4, 8
+						want, total = 4, 10
 					}
 					if err != nil || out.Frozen || out.ConfirmedRows != rows || len(out.Pending)+len(out.Deferred) != 0 || retries != want || len(order) != int(rows)+want || len(permits) != int(rows)+want || r.lockWait.total != total || len(terminal) != 0 {
 						t.Fatal("incomplete recovery")

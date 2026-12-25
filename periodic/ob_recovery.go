@@ -6,30 +6,39 @@ import (
 	"time"
 )
 
+const obRecoveryMaxConsecutive = 3
+
 // ErrOBRecoveryUnconfirmed fences a runner even if all individual receipts succeeded.
 var ErrOBRecoveryUnconfirmed = errors.New("OceanBase recovery confirmation unavailable")
 
+// SupportsResumedPartitionRecoveryV1 advertises that OBPartition runs with
+// validated resumed checkpoints accept ReleaseAgedBatch, SetPartitionRecoveryV1,
+// pre-BEGIN parking, coalescing/grouping/pacing, and consecutive-only recovery
+// without fixed total or rolling-window caps.
+func (OBEngine) SupportsResumedPartitionRecoveryV1() bool { return true }
+
 // OBConfirmRecovery runs after durable settlement of a pure budget drain.
-// limit is empty on a proposed restart, or total/rate/consecutive on exhaustion.
+// limit is empty on a proposed restart, or "consecutive" on exhaustion.
 // Batches and effects are aligned, ordered and include committed siblings.
 type OBConfirmRecovery = func(ctx context.Context, event int, limit string, batches []Batch, effects []Effect, confirmed int64, next int) error
 
 type obRecovery struct {
-	confirm                      OBConfirmRecovery
-	undo                         func(context.Context, []Batch) error
-	streak, total                int
-	totalHit, rateHit, streakHit bool
-	recent                       [4]time.Time
+	confirm   OBConfirmRecovery
+	undo      func(context.Context, []Batch) error
+	streak    int
+	total     int
+	streakHit bool
 }
 
-// SetPartitionRecoveryV1 opts a fresh atomic pipeline into bounded recovery.
+// SetPartitionRecoveryV1 opts an atomic independent partition pipeline
+// (fresh or validly resumed) into consecutive-bounded recovery.
 // BeforeBatch MUST be speculative. undo balances its holds after verified
 // rollback if admission halted before the registration callback.
 func (r *obRun) SetPartitionRecoveryV1(confirm OBConfirmRecovery, undo func(context.Context, []Batch) error) bool {
 	r.control.mu.Lock()
 	defer r.control.mu.Unlock()
 	if confirm == nil || undo == nil || r.control.started.Load() || r.recovery != nil || r.releaseBudget == nil || r.hooks.ReleaseAgedBatch == nil ||
-		!r.req.IndependentPartitions || r.req.NextNumber != 1 || r.req.Confirmed != 0 || len(r.req.Resume) != 0 || len(r.conns) < 2 || len(r.conns) > 8 {
+		!r.req.IndependentPartitions || len(r.conns) < 2 || len(r.conns) > 8 {
 		return false
 	}
 	r.recovery = &obRecovery{confirm: confirm, undo: undo}
@@ -47,23 +56,14 @@ func (r *obRun) SetPartitionCoalescingV1() bool {
 	return true
 }
 
-func (b *obRecovery) limit(now time.Time) string {
-	b.totalHit = b.total >= 8
-	b.rateHit = b.total >= len(b.recent) && now.Sub(b.recent[b.total%len(b.recent)]) < 5*time.Minute
-	b.streakHit = b.streak >= 3
-	switch {
-	case b.totalHit:
-		return "total"
-	case b.rateHit:
-		return "rate"
-	case b.streakHit:
+func (b *obRecovery) limit() string {
+	b.streakHit = b.streak >= obRecoveryMaxConsecutive
+	if b.streakHit {
 		return "consecutive"
-	default:
-		return ""
 	}
+	return ""
 }
-func (b *obRecovery) consume(now time.Time) {
-	b.recent[b.total%len(b.recent)] = now
+func (b *obRecovery) consume() {
 	b.total++
 	b.streak++
 }
@@ -128,7 +128,8 @@ func (p *obPipeline) resumeBudget(ctx context.Context) error {
 		return err
 	}
 	p.refreshBudget()
-	timer := time.NewTimer((250 * time.Millisecond) << p.recovery.streak)
+	shift := min(max(p.recovery.streak, 0), obRecoveryMaxConsecutive-1)
+	timer := time.NewTimer((250 * time.Millisecond) << shift)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -138,18 +139,19 @@ func (p *obPipeline) resumeBudget(ctx context.Context) error {
 	if err := check(); err != nil {
 		return err
 	}
-	p.recovery.consume(p.currentTime())
+	p.recovery.consume()
 	return nil
 }
 
-// PartitionRecoveryStatsV1 reports completed restarts and every limit hit,
-// in total, rolling-rate and consecutive order. Read only after Wait.
-// A canceled backoff and a terminal confirmation never count as restarts.
+// PartitionRecoveryStatsV1 reports completed restarts and limit flags in
+// total, rolling-rate and consecutive order. Read only after Wait.
+// Fixed total and rolling-rate limits are removed, so those flags are always
+// false. A canceled backoff and a terminal confirmation never count as restarts.
 func (r *obRun) PartitionRecoveryStatsV1() (int, bool, bool, bool) {
 	select {
 	case <-r.control.done:
 		if b := r.recovery; b != nil {
-			return b.total, b.totalHit, b.rateHit, b.streakHit
+			return b.total, false, false, b.streakHit
 		}
 	default:
 	}
