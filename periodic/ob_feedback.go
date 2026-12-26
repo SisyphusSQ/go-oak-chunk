@@ -40,12 +40,15 @@ type obPerformance struct {
 }
 
 const (
-	obSlowDelete   = 2250 * time.Millisecond
-	obLatencyBin   = 25 * time.Millisecond
-	obHoldFraction = 0.90
+	obSlowDelete     = 2250 * time.Millisecond
+	obProbeTailLimit = 1650 * time.Millisecond
+	obLatencyBin     = 25 * time.Millisecond
+	obHoldFraction   = 0.90
 )
 
 type obFeedbackWindow struct {
+	earlyChecked                  bool
+	stages                        obStageTotals
 	start                         time.Time
 	rows, batches                 int64
 	total                         time.Duration
@@ -69,6 +72,36 @@ func (w *obFeedbackWindow) performance(elapsed time.Duration) obPerformance {
 	return result
 }
 
+// A low start count can reflect time spent outside DELETE. Require real
+// samples and avoid treating rate-limited work as idle writer capacity.
+func (w *obFeedbackWindow) hasHeadroom(width int) bool {
+	return w != nil && w.batches > 0 && w.activeSum > 0 &&
+		4*w.activeSum <= 3*int64(width)*w.batches && w.stages.throttle == 0
+}
+
+// Only shorten a clean, clearly productive upward probe, never a baseline,
+// confirmation, hold or cooldown. Check once, not after each lucky burst.
+func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) bool {
+	if w.batches < int64(8*p.width) {
+		return false
+	}
+	if elapsed >= 30*time.Second {
+		return true
+	}
+	f := &p.feedback
+	if elapsed < 15*time.Second || w.earlyChecked || p.width >= 7 || p.width >= p.widthLimit() ||
+		p.groupRecovery || f.probe.rate <= 0 || f.confirming || f.cooldown > 0 || f.pressure != obNoPressure {
+		return false
+	}
+	w.earlyChecked = true
+	if !w.hasHeadroom(p.width) {
+		return false
+	}
+	m := w.performance(elapsed)
+	return m.rate >= 1.10*f.probe.rate && m.rate < float64(p.feedbackTarget)*obHoldFraction &&
+		m.mean < obSlowDelete/2 && m.p95 < obProbeTailLimit && !m.slowerThan(f.probe)
+}
+
 // Only a successful ordered settlement reaches this point. Include all
 // pacing, scheduling and durable hook time in the throughput denominator.
 func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
@@ -90,7 +123,7 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 	// one instant belongs to a single window, even on the boundary.
 	if w.start.IsZero() {
 		w.start = now
-	} else if elapsed := now.Sub(w.start); elapsed >= 30*time.Second && w.batches >= int64(8*p.width) {
+	} else if elapsed := now.Sub(w.start); p.feedbackDue(w, elapsed) {
 		p.groupRecovery = false
 		current := w.performance(elapsed)
 		goal := float64(p.feedbackTarget)
@@ -121,6 +154,7 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 			w.lastPermit = t.permitFirst
 			w.permits++
 		}
+		w.stages.add(t)
 		w.activeSum += int64(t.deleteActive)
 		w.activePeak = max(w.activePeak, int64(t.deleteActive))
 		w.batches++
@@ -150,6 +184,29 @@ func (m obPerformance) canHoldLatency(width int, goal float64) bool {
 		m.mean < obSlowDelete/2 && m.p95 < obSlowDelete*4/5
 }
 
+// Apply the same low-utilization test to both failed probes. Reducing
+// latency at equal throughput must not cost a window of confirmation.
+func (f *obFeedback) recheckReason(width int, previous, current obPerformance, goal float64, slower bool) string {
+	if current.rate < previous.rate*0.95 {
+		return ""
+	}
+	nearGoal := min(previous.rate, current.rate) >= goal*obHoldFraction
+	if slower && nearGoal && current.canHoldLatency(width, goal) {
+		return "probe_hold_latency"
+	}
+	if width < 6 || !f.window.hasHeadroom(width) {
+		return ""
+	}
+	if nearGoal && current.canHoldLatency(width, goal) {
+		return "probe_recheck"
+	}
+	if (current.rate >= previous.rate*1.015 || (width >= 7 && nearGoal)) &&
+		current.mean < 1200*time.Millisecond && current.p95 < obProbeTailLimit {
+		return "probe_recheck"
+	}
+	return ""
+}
+
 func (f *obFeedback) decide(width, limit int, current obPerformance, goal float64) (int, string) {
 	pressure := f.pressure
 	f.pressure = obNoPressure
@@ -173,26 +230,30 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	probeReason := "probe"
 	if previous.rate > 0 {
 		slower := current.slowerThan(previous)
+		failure := ""
 		switch {
 		case slower && current.rate < previous.rate*1.05:
-			if !confirming && pressure != obLatencyHold &&
-				previous.rate >= goal*obHoldFraction && current.rate >= previous.rate*0.95 &&
-				current.canHoldLatency(width, goal) {
-				f.probe, f.pressure = previous, obLatencyHold
-				return width, "probe_hold_latency"
-			}
-			return f.backOff(width), "probe_latency"
+			failure = "probe_latency"
 		case current.rate < previous.rate*1.03:
 			if pressure == obLatencyHold || current.rate < previous.rate*1.015 || current.p95 >= obSlowDelete/2 {
-				return f.backOff(width), "probe_insufficient"
-			}
-			if !confirming {
+				failure = "probe_insufficient"
+			} else if !confirming {
 				f.probe, f.confirming = previous, true
 				return width, "confirm_gain"
+			} else {
+				probeReason = "confirmed_gain"
 			}
-			probeReason = "confirmed_gain"
 		default:
 			probeReason = "probe_gain"
+		}
+		if failure != "" {
+			if !confirming && pressure != obLatencyHold {
+				if reason := f.recheckReason(width, previous, current, goal, slower); reason != "" {
+					f.probe, f.pressure = previous, obLatencyHold
+					return width, reason
+				}
+			}
+			return f.backOff(width), failure
 		}
 	}
 

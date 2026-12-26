@@ -296,8 +296,23 @@ The target is neither a throughput guarantee nor a new rate limit.
 Without V4, V3 keeps its clean-count policy.
 
 V4 starts at up to four and retains the V3 writer ceiling of eight.
-Each window needs at least 30 seconds and eight times the current width
-in acknowledged batches. Divide actual affected rows by elapsed time
+When a follower completes before the head, V4 may use a free slot for
+one speculative page per blocking head. This requires a gap shorter
+than 750 ms, no observed slow follower and no hard recovery in progress.
+The page consumes the normal row and rate reservations. It parks before
+BEGIN until the gap closes and the prefix settles. No batch number or
+permit is issued for a parked page. A drain still discards these reads.
+
+Each window needs eight times the current width in acknowledged batches
+and normally at least 30 seconds. An upward probe below seven slots
+and below the writer ceiling has one early check after 15 seconds.
+The check requires at least 10% gain, throughput below 90% of the
+configured target, mean DELETE below 1125 ms and p95 below 1650 ms.
+Neither latency metric may show the relative cost rise defined below.
+It applies only when average active calls at DELETE start are at most
+75% of width with no throttle wait. Never shorten a baseline, recovery,
+confirmation, pressure or cooldown window. A failed early check keeps
+the original 30-second measurement. Divide actual affected rows by elapsed time
 including scheduling and receipts. Track mean DELETE duration and
 nearest-rank p95 rounded up to 25 ms. Each width starts measuring at
 its first clean receipt. Windows include the opening receipt group and
@@ -335,8 +350,18 @@ and ordering gaps still apply across windows.
     degradation (`hold_latency`). A third consecutive degradation
     reduces width even if throughput remains near the goal. A width
     held only because it reached the writer ceiling does not qualify.
-  - Both holds keep the shorter grouping wait and leave the approved
-    rate and time budgets unchanged.
+- A failed probe at six or more slots can also get a single recheck
+  (`probe_recheck`) under the same low concurrency and zero throttle
+  conditions as the early check. Require at least 1.5% gain or, at
+  seven or eight slots, both rates at or above 90% of the effective
+  goal with at most 5% loss. Mean DELETE must be below 1200 ms and p95
+  below 1650 ms. The existing near-goal latency hold also applies
+  to low-utilization probes with equal or better latency (mean below
+  1125 ms and p95 below 1800 ms). The same recheck applies whether
+  latency rose or the gain was simply too small.
+  Keep the original reference and require a normal gain
+  or target hit next. All latency holds share one allowance, use the
+  shorter grouping wait and preserve the approved rate and time budgets.
 - Hard pressure takes priority. Keep V3 halving and discard feedback
   history immediately. Never count drain receipts toward growth.
 
@@ -370,6 +395,23 @@ No SQL, keys, connection details or raw errors are included.
   `target_rps`. DELETE mean and histogram p95 are in microseconds.
   Divide `batches` by `permit_groups` or `receipt_groups` for the
   grouping factor. A permit spanning two windows counts once in each.
+- Stage fields ending in `_mean_us` average microseconds over the same
+  committed batches, counting a shared operation once per participant.
+  `candidate` and `throttle` measure selection and rate waits.
+  `begin_wait` includes catalog waiting and time parked behind an
+  earlier receipt after a speculative read. A parked page suppresses
+  additional receipt grouping waits. Compare `gap_read_batches` with
+  `receipt_groups` and `settlement_mean_us` to assess the trade-off.
+  `prepare`
+  covers transaction preparation. `queue` runs from prepared to registration
+  start. `permit`, `precheck` and `gate` measure registration, write checks
+  and ordered dispatch. After DELETE, `post_delete_proof` and `commit`
+  measure route proof and commit. `receipt_order` waits for earlier writers,
+  `receipt_coordinator` for collection and `settlement` measures the
+  settlement call for the whole prefix. Times overlap between batches.
+  `gap_read_batches` counts sampled batches read ahead during a gap.
+  Zero batches yield zero means. Compare whole runs by final confirmed
+  rows divided by full elapsed time, including warm-up and drain.
 - `reason` identifies a probe, confirmation, hold or reduction. Hard
   reductions and a nonempty final partial window use `complete=false`.
   The triggering prefix is excluded from clean samples. `trigger_us`

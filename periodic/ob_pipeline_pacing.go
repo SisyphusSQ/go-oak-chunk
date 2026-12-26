@@ -1,6 +1,7 @@
 package periodic
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -59,9 +60,10 @@ func (p *obPipeline) widthLimit() int {
 }
 
 const obColdWidth = 2
+const obReceiptGapLimit = 750 * time.Millisecond
 
 // A completed follower cannot be acknowledged until the prefix closes.
-// Avoid adding more work behind that gap. Look only at coordinator-owned
+// Keep new transactions behind that gap. Look only at coordinator-owned
 // timestamps; a writer may still be updating every other field of its job.
 func (p *obPipeline) receiptGap() bool {
 	if !p.pressure || len(p.issued) < 2 || !p.issued[0].finished.IsZero() {
@@ -73,6 +75,30 @@ func (p *obPipeline) receiptGap() bool {
 		}
 	}
 	return false
+}
+
+// V4 may hide one candidate read behind a short reordering delay. The
+// normal slot, row and rate charges apply. No repeated scans on an empty
+// page. Only the coordinator inspects the completion timestamps.
+func (p *obPipeline) allowGapRead(ctx context.Context) bool {
+	if p.feedbackTarget == 0 || p.recovery == nil || p.groupRecovery ||
+		p.issued[0].gapReadIssued || p.preparationStopped(ctx) {
+		return false
+	}
+	now := time.Now()
+	for _, t := range p.issued[1:] {
+		if !t.finished.IsZero() && (now.Sub(t.finished) >= obReceiptGapLimit || t.deleteDiag.Elapsed >= obSlowDelete) {
+			return false
+		}
+	}
+	return true
+}
+
+// Use the same predicate when deciding whether to block on events and
+// when granting BEGIN. Settlement can shrink the width under parked reads.
+func (p *obPipeline) parkGapRead(t *obTurn) bool {
+	return t.gapRead && (p.flushable() || p.receiptGap() ||
+		len(p.issued)+len(p.ready)+p.preparing >= p.width)
 }
 
 // A slow DELETE or a long gap in an acknowledged prefix is a signal
@@ -92,7 +118,7 @@ func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 			}
 			slow := t.deleteDiag.Elapsed >= obSlowDelete
 			worstDelete = max(worstDelete, t.deleteDiag.Elapsed)
-			if slow || through.Sub(t.finished) >= 750*time.Millisecond {
+			if slow || through.Sub(t.finished) >= obReceiptGapLimit {
 				// Late followers may arrive in separate callbacks. Count the
 				// same blocking head only once, without awarding clean credit.
 				if !p.adaptive || slow || through.After(p.reducedThrough) {
@@ -146,7 +172,7 @@ func (p *obPipeline) canPrepare() bool {
 		return false
 	}
 	for _, t := range p.beforeBegin {
-		if p.cold < obColdWidth || !p.predictCold(t) {
+		if !p.parkGapRead(t) && (p.cold < obColdWidth || !p.predictCold(t)) {
 			return true
 		}
 	}
