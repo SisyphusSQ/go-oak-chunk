@@ -17,13 +17,22 @@ func (r *obRun) SetPartitionPacingV4(targetRowsPerSec int64) bool {
 // Coordinator-owned. The window pointer also identifies the admission
 // generation. Keep it on same-width resets so in-flight work still counts.
 type obFeedback struct {
-	window           *obFeedbackWindow
-	probe            obPerformance
-	confirming       bool
-	cooldown         int
-	held             obPerformance
-	missed, degraded bool
+	window     *obFeedbackWindow
+	probe      obPerformance
+	confirming bool
+	cooldown   int
+	held       obPerformance
+	missed     bool
+	pressure   obFeedbackPressure
 }
+
+type obFeedbackPressure uint8
+
+const (
+	obNoPressure obFeedbackPressure = iota
+	obFirstPressure
+	obLatencyHold
+)
 
 type obPerformance struct {
 	rate      float64
@@ -31,8 +40,9 @@ type obPerformance struct {
 }
 
 const (
-	obSlowDelete = 2250 * time.Millisecond
-	obLatencyBin = 25 * time.Millisecond
+	obSlowDelete   = 2250 * time.Millisecond
+	obLatencyBin   = 25 * time.Millisecond
+	obHoldFraction = 0.90
 )
 
 type obFeedbackWindow struct {
@@ -132,7 +142,17 @@ func (f *obFeedback) backOff(width int) int {
 	return width - 1
 }
 
+// Allow one more clean window only in the top two slots of the eight-writer
+// policy. Keep headroom for both typical and tail latency. Hard reductions
+// bypass decide and clear all feedback, including this hold.
+func (m obPerformance) canHoldLatency(width int, goal float64) bool {
+	return width >= 7 && m.rate >= goal*obHoldFraction &&
+		m.mean < obSlowDelete/2 && m.p95 < obSlowDelete*4/5
+}
+
 func (f *obFeedback) decide(width, limit int, current obPerformance, goal float64) (int, string) {
+	pressure := f.pressure
+	f.pressure = obNoPressure
 	previous, confirming := f.probe, f.confirming
 	f.probe, f.confirming = obPerformance{}, false
 	cooling := f.cooldown > 0
@@ -141,24 +161,29 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	}
 	if current.rate >= goal {
 		f.held = current
-		f.missed, f.degraded = false, false
+		f.missed = false
 		return width, "target"
 	}
 	if cooling {
 		return width, "cooldown"
 	}
 
-	// Preserve the original reference for exactly one more clean window
-	// when a small gain could be discrete-batch noise. A cost increase,
-	// loss or high tail never gets this relaxation.
+	// A probe can get one follow-up window: either to verify a small
+	// gain or to recheck latency. Never chain these two allowances.
 	probeReason := "probe"
 	if previous.rate > 0 {
 		slower := current.slowerThan(previous)
 		switch {
 		case slower && current.rate < previous.rate*1.05:
+			if !confirming && pressure != obLatencyHold &&
+				previous.rate >= goal*obHoldFraction && current.rate >= previous.rate*0.95 &&
+				current.canHoldLatency(width, goal) {
+				f.probe, f.pressure = previous, obLatencyHold
+				return width, "probe_hold_latency"
+			}
 			return f.backOff(width), "probe_latency"
 		case current.rate < previous.rate*1.03:
-			if current.rate < previous.rate*1.015 || current.p95 >= obSlowDelete/2 {
+			if pressure == obLatencyHold || current.rate < previous.rate*1.015 || current.p95 >= obSlowDelete/2 {
 				return f.backOff(width), "probe_insufficient"
 			}
 			if !confirming {
@@ -174,13 +199,18 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	// After reaching the goal, distinguish a transient miss from a
 	// sustained loss accompanied by DELETE pressure.
 	if f.held.rate > 0 && current.rate < f.held.rate*0.95 && current.slowerThan(f.held) {
-		if f.degraded && width > 4 {
+		if pressure != obNoPressure && width > 4 {
+			// A single exceptional target hit can overstate the loss.
+			// Keep that baseline, but bound the wait to one extra window.
+			if pressure == obFirstPressure && f.held.rate >= goal && current.canHoldLatency(width, goal) {
+				f.pressure = obLatencyHold
+				return width, "hold_latency"
+			}
 			return f.backOff(width), "sustained_pressure"
 		}
-		f.missed, f.degraded = false, true
+		f.missed, f.pressure = false, obFirstPressure
 		return width, "pressure"
 	}
-	f.degraded = false
 	if width >= limit || current.rate == 0 || current.p95 >= obSlowDelete*4/5 {
 		if f.held.rate == 0 || (current.rate >= f.held.rate && current.mean <= f.held.mean && current.p95 <= f.held.p95) {
 			f.held = current
