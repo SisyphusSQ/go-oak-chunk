@@ -85,15 +85,18 @@ func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 			through = prefix[0].finished
 		}
 		var delayed, reduce bool
+		var worstDelete, worstGap time.Duration
 		for _, t := range prefix {
 			if t.finished.After(through) {
 				through = t.finished
 			}
 			slow := t.deleteDiag.Elapsed >= obSlowDelete
+			worstDelete = max(worstDelete, t.deleteDiag.Elapsed)
 			if slow || through.Sub(t.finished) >= 750*time.Millisecond {
 				// Late followers may arrive in separate callbacks. Count the
 				// same blocking head only once, without awarding clean credit.
 				if !p.adaptive || slow || through.After(p.reducedThrough) {
+					worstGap = max(worstGap, through.Sub(t.finished))
 					p.reducedThrough = through
 					reduce = true
 				}
@@ -102,7 +105,11 @@ func (p *obPipeline) tuneWidth(prefix []*obTurn, through time.Time) {
 		}
 		if delayed {
 			if reduce {
-				p.reduceWidth()
+				if worstDelete >= obSlowDelete {
+					p.reduceFor("slow_delete", worstDelete)
+				} else {
+					p.reduceFor("receipt_gap", worstGap)
+				}
 			} else {
 				p.clean = 0
 				p.feedback = obFeedback{}
@@ -174,6 +181,7 @@ func (l *obSQLLoad) trackDelete(j *obJob) func() {
 	l.mu.Lock()
 	start, overlap := l.starts, l.tables > 0
 	l.deletes++
+	j.deleteActive = l.deletes
 	switch {
 	case l.deletes == 1:
 		j.deleteLoad = "delete_active_1"

@@ -16,10 +16,13 @@ import (
 // and connection from selection through acknowledgement. The channel transfers
 // exclusive access to the job, including the pinned transaction.
 type obPipeline struct {
-	lastGate *obDispatchGate
-	width    int
-	clean    int
-	feedback obFeedback
+	lastGate       *obDispatchGate
+	width          int
+	clean          int
+	feedback       obFeedback
+	logSequence    uint64
+	feedbackLogger *obFeedbackLogger
+	groupRecovery  bool
 	*obRun
 	out                 *OBResult
 	parts               []string
@@ -50,7 +53,8 @@ type obPipeline struct {
 }
 
 type obTurn struct {
-	sample *obFeedbackWindow
+	sample      *obFeedbackWindow
+	permitFirst int
 	obJob
 	slot                                         int
 	cold, readObserved, preparedOK               bool
@@ -78,6 +82,11 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		p.free[i] = i
 	}
 	p.width = p.initialWidth()
+	if r.feedbackTarget > 0 {
+		defer func() {
+			p.reportFeedback(p.feedback.window, time.Now(), obFeedbackEvent{next: p.width, reason: "run_end"})
+		}()
+	}
 	p.rate.init(n*r.req.Remaining.BatchSize, r.req.Remaining.RowsPerSec)
 	p.rateCtx, p.stopRate = r.pacingContext(readCtx)
 	defer func() { p.stopRate() }()
@@ -549,6 +558,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 	limit := p.transactionLimit()
 	reserve := p.writeReserve(limit)
 	for _, t := range wave {
+		t.permitFirst = wave[0].batch.Number
 		t.trace.registered = registered
 		t.trace.permitLeft = t.timeLeft(t.op, registered, min(limit, t.txLimit))
 		t.remaining = t.trace.permitLeft
@@ -653,8 +663,17 @@ func (p *obPipeline) flush(ctx context.Context) error {
 }
 
 func (p *obPipeline) reduceWidth() {
+	p.reduceFor("budget_refresh", 0)
+}
+
+func (p *obPipeline) reduceFor(reason string, trigger time.Duration) {
+	next := min(len(p.conns), max(2, p.width/2))
+	if p.feedbackTarget > 0 {
+		p.groupRecovery = true
+		p.reportFeedback(p.feedback.window, time.Now(), obFeedbackEvent{next: next, reason: reason, trigger: trigger})
+	}
 	p.feedback = obFeedback{}
-	p.width = min(len(p.conns), max(2, p.width/2))
+	p.width = next
 	p.clean = 0
 }
 
@@ -853,11 +872,13 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	p.rate.discard()
 	p.lastGate = nil
 	if round.refresh {
-		p.reduceWidth()
 		if mixed {
+			_, elapsed := p.lockPressure(jobs)
+			p.reduceFor("mixed_budget_lock_wait", elapsed)
 			// Charge both policies, invalidate caches and back off only once.
 			return p.resumeBudget(ctx, p.recordLockWait(jobs))
 		}
+		p.reduceWidth()
 		if pure {
 			p.recordLockWaitCommits(jobs)
 			return p.resumeBudget(ctx, 0)
@@ -873,10 +894,32 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	}
 	// Only a successfully settled drain reaches this point. Back off once
 	// per group, even if several partitions timed out together.
-	if p.pressure && slices.ContainsFunc(jobs, func(j obJob) bool {
-		return j.lockWait && (j.deleteDiag.ErrorNumber == 4012 || p.adaptive && j.deleteDiag.ErrorNumber == 1205)
-	}) {
-		p.reduceWidth()
+	if p.pressure {
+		if reason, elapsed := p.lockPressure(jobs); reason != "" {
+			p.reduceFor(reason, elapsed)
+		}
 	}
 	return p.afterLockWait(ctx, jobs)
+}
+
+// Choose the longest eligible statement, including a zero-duration timeout.
+func (p *obPipeline) lockPressure(jobs []obJob) (string, time.Duration) {
+	var reason string
+	var worst time.Duration
+	for i := range jobs {
+		j := &jobs[i]
+		if !j.lockWait || j.deleteDiag.Elapsed < worst {
+			continue
+		}
+		switch {
+		case j.deleteDiag.ErrorNumber == 4012:
+			reason = "delete_timeout_4012"
+		case p.adaptive && j.deleteDiag.ErrorNumber == 1205:
+			reason = "lock_wait_1205"
+		default:
+			continue
+		}
+		worst = j.deleteDiag.Elapsed
+	}
+	return reason, worst
 }
