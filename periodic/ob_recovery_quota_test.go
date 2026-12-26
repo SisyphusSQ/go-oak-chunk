@@ -756,6 +756,10 @@ func TestOBLockWaitUnboundedWithProgressAndBreakers(t *testing.T) {
 			f.deleteResult = func(id int64) (driver.Result, error) {
 				if total4012.Load() < 12 && !failedSinceCommit[id].Swap(true) {
 					if total4012.Add(1) <= 12 {
+						// This test isolates retries across committed progress.
+						// Let all ready permits finish before returning the error.
+						// TestOBMixedRecovery separately forces a permit race.
+						time.Sleep(time.Millisecond)
 						return nil, &mysql.MySQLError{Number: 4012}
 					}
 				}

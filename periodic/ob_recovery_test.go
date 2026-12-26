@@ -203,7 +203,7 @@ func TestOBMixedDispatch(t *testing.T) {
 	}
 	jobs[1].effect, jobs[1].err, jobs[1].lockWait, jobs[1].commitAttempted = Committed, nil, false, true
 	jobs[3].phase, jobs[3].effect, jobs[3].err, jobs[3].lockWait = "guard", NoWrite, errOBDispatchBudget, false
-	prefix, tail, _, ok := p.mixedDrain(jobs)
+	prefix, tail, _, ok := p.mixedDrain(jobs, &obBudgetRound{})
 	if !ok || len(prefix) != 3 || len(tail) != 1 || tail[0].batch.Number != 4 {
 		t.Fatal("missing continuous dispatch suffix")
 	}
@@ -219,12 +219,73 @@ func TestOBMixedDispatch(t *testing.T) {
 	} {
 		js := append([]obJob(nil), jobs...)
 		mutate(js)
-		if _, _, _, ok := p.mixedDrain(js); ok {
+		if _, _, _, ok := p.mixedDrain(js, &obBudgetRound{}); ok {
 			t.Errorf("admitted %s", mode)
 		}
 	}
 	if delay := r.recordLockWait(prefix); delay != 250*time.Millisecond || r.lockWait.total != 2 || r.lockWait.streak != 0 ||
 		r.lockWait.limit("p0", 500) != 250 || r.lockWait.limit("p2", 500) != 250 || r.lockWait.limit("p3", 500) != 500 {
 		t.Fatal("incorrect timeout charge or batch size")
+	}
+	// Replacing a 4012 with a budget rollback requires a distinct proof,
+	// even when the mixed no-write protocol is already installed.
+	r.releaseBudget = func(context.Context, Batch, bool) error { return nil }
+	jobs[2].err, jobs[2].lockWait, jobs[2].deleteDiag = ErrOBCommitBudget, false, OBDeleteDiagnostic{}
+	if _, _, _, ok := p.mixedDrain(jobs, &obBudgetRound{}); ok {
+		t.Fatal("legacy mixed proof accepted a budget rollback")
+	}
+	r.recovery.rollbackMixed = r.recovery.mixed
+	round := obBudgetRound{}
+	prefix, tail, _, ok = p.mixedDrain(jobs, &round)
+	if !ok || !round.rollbackMixed || round.terminalMixed || len(prefix) != 3 || len(tail) != 1 {
+		t.Fatal("lost committed sibling or no-write suffix")
+	}
+	for mode, mutate := range map[string]func([]obJob){
+		"1205":       func(js []obJob) { js[0].deleteDiag.ErrorNumber = 1205 },
+		"wrapped":    func(js []obJob) { js[0].lockWait = false },
+		"commit":     func(js []obJob) { js[2].commitAttempted = true },
+		"unverified": func(js []obJob) { js[2].err = errors.Join(ErrOBCommitBudget, ErrRollback) },
+		"duplicate":  func(js []obJob) { js[2].part, js[2].batch.Next.Partition = "p0", "p0" },
+		"gap":        func(js []obJob) { js[2].batch.Number++ },
+		"no_delete":  func(js []obJob) { js[2].deleteStarted = false },
+		"no_wait":    func(js []obJob) { js[0].effect, js[0].err = Committed, nil },
+	} {
+		js := append([]obJob(nil), jobs...)
+		mutate(js)
+		var invalid obBudgetRound
+		if _, _, _, ok := p.mixedDrain(js, &invalid); ok || invalid.rollbackMixed || invalid.terminalMixed {
+			t.Errorf("invalid mixed evidence accepted for %s", mode)
+		}
+	}
+}
+
+func TestOBPartitionRollbackProofContract(t *testing.T) {
+	if !(OBEngine{}).SupportsPartitionRollbackProofV1() {
+		t.Fatal("missing rollback proof capability")
+	}
+	confirm := func(context.Context, int, string, []Batch, []Effect, int64, int) error { return nil }
+	f := independentFixture(t, 2)
+	r := &obRun{req: f.req, recovery: &obRecovery{}}
+	if r.SetPartitionRollbackProofV1(confirm) {
+		t.Fatal("missing delete budget")
+	}
+	r.deleteBudget = true
+	if r.SetPartitionRollbackProofV1(confirm) {
+		t.Fatal("missing mixed confirmation")
+	}
+	r.recovery.mixed = confirm
+	r.req.Remaining.Statement = 4 * time.Second
+	if r.SetPartitionRollbackProofV1(confirm) {
+		t.Fatal("short statement")
+	}
+	r.req.Remaining.Statement = 5 * time.Second
+	r.req.Writers[1].OBRoute.Proxy = 0
+	if r.SetPartitionRollbackProofV1(confirm) {
+		t.Fatal("unguarded writer")
+	}
+	r.req.Writers[1].OBRoute.Proxy = 102
+	r.control.started.Store(true)
+	if r.SetPartitionRollbackProofV1(confirm) {
+		t.Fatal("late opt-in")
 	}
 }

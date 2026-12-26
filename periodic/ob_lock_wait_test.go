@@ -176,7 +176,7 @@ func TestOBLockWaitBudget(t *testing.T) {
 	cancel()
 	j := obJob{part: "p1", guardEntered: true, effect: RolledBack, phase: "execute", err: ErrWrite, lockWait: true, deleteDiag: OBDeleteDiagnostic{Kind: "server", ErrorNumber: 1205}}
 	j.batch.Number, j.batch.Limit, j.batch.Next.Partition = 2, 600, "p1"
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); candidate == nil || terminal {
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); candidate == nil || terminal {
 		t.Fatal("missing candidate")
 	}
 	r.catalogCheckedAt = time.Now()
@@ -198,11 +198,11 @@ func TestOBLockWaitBudget(t *testing.T) {
 		}
 	}
 	r.lockWait.total = 10
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); r.lockWait.limit("p1", 600) != 600 || candidate == nil || terminal {
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); r.lockWait.limit("p1", 600) != 600 || candidate == nil || terminal {
 		t.Fatal("growth or unbounded total after progress")
 	}
 	r.lockWait.streak = 3
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); candidate != nil || terminal {
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); candidate != nil || terminal {
 		t.Fatal("consecutive streak cap")
 	}
 }

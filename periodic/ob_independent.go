@@ -723,6 +723,10 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			if t.tx != nil && t.effect == NoWrite {
 				if rb := t.rollback(); rb != nil {
 					t.err = errors.Join(t.err, rb)
+				} else if t.guardEntered && t.phase == "guard" && !t.deleteStarted && !t.commitAttempted {
+					// Independent evidence for a permit that returned while
+					// an earlier writer was publishing a recoverable timeout.
+					t.permitRolledBack = true
 				}
 			}
 			if t.cancel != nil {
@@ -811,9 +815,15 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		pure = eligible && (p.budgetCandidate(jobs) != nil ||
 			len(p.aged) > 0 && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect != Committed || j.err != nil || !j.registeredBudgetJob() }))
 		if eligible && !pure {
-			if prefix, tail, age, ok := p.mixedDrain(jobs); ok {
+			if prefix, tail, age, ok := p.mixedDrain(jobs, &round); ok {
 				jobs, p.aged, p.age = prefix, tail, age
 				mixed, confirm = true, p.recovery.mixed
+				if round.rollbackMixed {
+					confirm = p.recovery.rollbackMixed
+					if round.terminalMixed {
+						limit = "terminal"
+					}
+				}
 			}
 		}
 		if pure && !slices.ContainsFunc(jobs, func(j obJob) bool { return j.effect == Committed && j.err == nil }) {
@@ -838,7 +848,7 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 		err = p.ackAgedWave(ctx, p.aged, p.age, p.out, &round, err)
 		p.aged = nil
 	}
-	if (pure || mixed) && (err == nil || err == ErrOBCommitBudget || err == ErrOBTransactionBudget) {
+	if (pure || mixed) && (err == nil || err == ErrOBCommitBudget || err == ErrOBTransactionBudget || round.terminalMixed && err == ErrWrite) {
 		if confirmErr := p.confirmDrain(ctx, jobs, aged, limit, confirm); confirmErr != nil {
 			return confirmErr
 		}

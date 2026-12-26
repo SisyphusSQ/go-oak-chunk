@@ -17,18 +17,20 @@ var ErrOBRecoveryUnconfirmed = errors.New("OceanBase recovery confirmation unava
 // without fixed total or rolling-window caps.
 func (OBEngine) SupportsResumedPartitionRecoveryV1() bool { return true }
 
-// OBConfirmRecovery runs after durable settlement of a pure budget drain.
-// limit is empty on a proposed restart, or "consecutive" on exhaustion.
+// OBConfirmRecovery runs after durable settlement of an eligible drain.
+// limit is empty on a proposed restart, "consecutive" on budget exhaustion
+// or "terminal" on a terminal mixed rollback (SetPartitionRollbackProofV1).
 // Batches and effects are aligned, ordered and include committed siblings.
 type OBConfirmRecovery = func(ctx context.Context, event int, limit string, batches []Batch, effects []Effect, confirmed int64, next int) error
 
 type obRecovery struct {
-	confirm   OBConfirmRecovery
-	mixed     OBConfirmRecovery
-	undo      func(context.Context, []Batch) error
-	streak    int
-	total     int
-	streakHit bool
+	confirm       OBConfirmRecovery
+	mixed         OBConfirmRecovery
+	rollbackMixed OBConfirmRecovery
+	undo          func(context.Context, []Batch) error
+	streak        int
+	total         int
+	streakHit     bool
 }
 
 // SetPartitionRecoveryV1 opts an atomic independent partition pipeline

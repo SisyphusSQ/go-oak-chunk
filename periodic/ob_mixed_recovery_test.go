@@ -19,11 +19,19 @@ import (
 // The first DELETE returns only after registration of the second batch
 // has consumed its write reserve. Both txs must close before any release.
 func TestOBMixedRecovery(t *testing.T) {
-	for _, mode := range []string{"recover", "dispatch", "legacy", "1205", "wrapped", "wait_rollback", "aged_rollback", "lost_wait", "lost_aged", "lost_confirmation", "cancel", "attempts", "streak", "budget"} {
+	for _, mode := range []string{
+		"recover", "dispatch", "legacy", "1205", "wrapped", "wait_rollback", "aged_rollback",
+		"lost_wait", "lost_aged", "lost_confirmation", "cancel", "attempts", "streak", "budget",
+		"permit_race", "permit_legacy", "permit_rollback", "permit_lost", "permit_1205",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := independentFixture(t, 2)
 				f.txLimitMicros = 240000
+				permitRace := strings.HasPrefix(mode, "permit_")
+				if permitRace {
+					budgetSession(t, f, 3000000, 8000000, 8000000)
+				}
 				rows := int64(2)
 				f.req.Remaining.Rows = &rows
 				started, aged := make(chan struct{}), make(chan struct{})
@@ -35,6 +43,13 @@ func TestOBMixedRecovery(t *testing.T) {
 				}
 				var delayDispatch atomic.Bool
 				agePermit := func() {
+					if permitRace {
+						// Let the first writer publish its timeout before
+						// registration returns, without consuming the budget.
+						close(aged)
+						synctest.Wait()
+						return
+					}
 					time.Sleep(175 * time.Millisecond)
 					close(aged)
 				}
@@ -55,7 +70,7 @@ func TestOBMixedRecovery(t *testing.T) {
 					close(started)
 					awaitOBPeer(t, aged, "second permit")
 					e := &mysql.MySQLError{Number: 4012}
-					if mode == "1205" {
+					if mode == "1205" || mode == "permit_1205" {
 						e.Number = 1205
 					}
 					if mode == "wrapped" {
@@ -95,7 +110,7 @@ func TestOBMixedRecovery(t *testing.T) {
 				}
 				f.hooks.ReleaseAgedBatch = func(_ context.Context, b Batch, _ time.Duration) error {
 					releases = append(releases, b.Number)
-					if mode == "lost_aged" {
+					if mode == "lost_aged" || mode == "permit_lost" {
 						return ErrReceipt
 					}
 					return nil
@@ -108,9 +123,15 @@ func TestOBMixedRecovery(t *testing.T) {
 				}
 				r := rr.(*obRun)
 				configureOBDrivers(t, f, func(id uint64, s *mysqlScript) {
+					if permitRace {
+						exec := s.exec
+						s.exec = func(q string, args []driver.NamedValue) (driver.Result, error) {
+							return exec(strings.Replace(q, " QUERY_TIMEOUT(3000000)", "", 1), args)
+						}
+					}
 					rb := s.rollback
 					s.rollback = func() error {
-						if mode == "wait_rollback" && id == f.req.Writers[0].ConnectionID || mode == "aged_rollback" && id == f.req.Writers[1].ConnectionID {
+						if mode == "wait_rollback" && id == f.req.Writers[0].ConnectionID || (mode == "aged_rollback" || mode == "permit_rollback") && id == f.req.Writers[1].ConnectionID {
 							return ErrRollback
 						}
 						rolled.Add(1)
@@ -135,8 +156,18 @@ func TestOBMixedRecovery(t *testing.T) {
 					}
 					return nil
 				}
-				if mode != "legacy" && (r.SetPartitionMixedRecoveryV1(nil) || !r.SetPartitionMixedRecoveryV1(confirm) || r.SetPartitionMixedRecoveryV1(confirm)) {
+				standard := confirm
+				if permitRace {
+					standard = func(context.Context, int, string, []Batch, []Effect, int64, int) error {
+						t.Error("unexpired permit used the old budget callback")
+						return ErrReceipt
+					}
+				}
+				if mode != "legacy" && (r.SetPartitionMixedRecoveryV1(nil) || !r.SetPartitionMixedRecoveryV1(standard) || r.SetPartitionMixedRecoveryV1(standard)) {
 					t.Fatal("opt in")
+				}
+				if permitRace && (!r.SetPartitionDeleteBudgetV1() || mode != "permit_legacy" && !r.SetPartitionRollbackProofV1(confirm)) {
+					t.Fatal("proof opt in")
 				}
 				switch mode {
 				case "attempts":
@@ -148,7 +179,7 @@ func TestOBMixedRecovery(t *testing.T) {
 				}
 				out, err := r.Run(ctx)
 				restarts, _, _, _ := r.PartitionRecoveryStatsV1()
-				if mode == "recover" || mode == "dispatch" {
+				if mode == "recover" || mode == "dispatch" || mode == "permit_race" {
 					if err != nil || out.Frozen || confirmed != 1 || restarts != 1 || r.lockWait.total != 1 || retries.Load() != 1 || len(issued) != 4 || !slices.Equal(f.calls, []int{1, 2, 3, 4}) || f.writes.Load() != 3 || out.ConfirmedRows != 2 || len(out.Cursors) != 2 {
 						t.Fatalf("err=%v frozen=%t releases=%v issued=%v writes=%d restarts=%d rows=%d", err, out.Frozen, releases, f.calls, f.writes.Load(), restarts, out.ConfirmedRows)
 					}
@@ -163,7 +194,7 @@ func TestOBMixedRecovery(t *testing.T) {
 					t.Fatalf("unsafe restart err=%v calls=%v releases=%v", err, f.calls, releases)
 				}
 				switch mode {
-				case "lost_wait", "lost_aged", "lost_confirmation":
+				case "lost_wait", "lost_aged", "lost_confirmation", "permit_lost":
 					want := 2
 					if mode == "lost_wait" {
 						want = 1

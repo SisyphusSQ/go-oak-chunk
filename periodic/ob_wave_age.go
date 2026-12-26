@@ -17,7 +17,11 @@ func (r *obRun) agedWave(active []*obJob, deadline time.Time) (time.Duration, bo
 	now := time.Now()
 	var age time.Duration
 	for _, j := range active {
-		r.rememberLimit(j.txLimit)
+		// prepare already recorded the verified session ceiling. Avoid
+		// feeding its statement-capped projection back as a server limit.
+		if j.txLimit < r.req.Remaining.Statement {
+			r.rememberLimit(j.txLimit)
+		}
 		// Include the BEGIN round trip in the conservative dispatch guard.
 		age = max(age, now.Sub(j.beginRequested))
 	}
@@ -60,8 +64,9 @@ func (r *obRun) releaseAgedWave(ctx context.Context, jobs []obJob, active []*obJ
 // Issued writers and later expired permits in a single drain share the
 // same snapshot. Invalidate cached proof only after all receipts are durable.
 type obBudgetRound struct {
-	alreadyRefreshed, refresh bool
-	forbidLockRetry           bool
+	alreadyRefreshed, refresh    bool
+	forbidLockRetry              bool
+	rollbackMixed, terminalMixed bool
 }
 
 func (r *obRun) finishBudget(ctx context.Context, round obBudgetRound) error {

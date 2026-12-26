@@ -36,7 +36,7 @@ func (r *obRun) recoverableDeleteNumber(n uint16) bool {
 // joined error or attempt settlement across an unconfirmed sibling outcome.
 // The first wait identifies the failure. Terminal settlement never authorizes
 // a retry, even when some other partition still has attempts left.
-func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
+func (r *obRun) lockWaitCandidate(jobs []obJob, rollbackMixed bool) (first *obJob, terminal bool) {
 	if r.hooks.ReleaseLockWait == nil || r.hooks.BeforeStatementWave == nil || r.hooks.AfterCommitWave == nil ||
 		r.req.Plan.Spec.Strategy != OBPartition {
 		return nil, false
@@ -57,6 +57,9 @@ func (r *obRun) lockWaitCandidate(jobs []obJob) (first *obJob, terminal bool) {
 		}
 		if j.effect == Committed && j.err == nil {
 			committed = true
+			continue
+		}
+		if rollbackMixed && r.canReleaseBudgetJob(j) {
 			continue
 		}
 		if j.effect != RolledBack || j.phase != "execute" || j.err != ErrWrite || !j.lockWait ||
