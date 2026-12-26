@@ -250,7 +250,8 @@ A proxy change can still make a warm prediction cold. The transaction
 checks its actual backend with unchanged cache lifetime and timeouts.
 The first callback of each type uses a 96 ms cost estimate for grouping.
 After that the observed cost must reach 64 ms. The grace period is 1/8
-of the estimate, capped at 20 ms from the oldest completion. The same
+of the estimate, capped at 20 ms from the oldest completion (see the
+V4 sparse-wave exception below). The same
 headroom, receipt prefix, stop and deadline rules apply.
 
 `SetPartitionPacingV2() bool` is optional after V1 and before Run. It
@@ -311,7 +312,11 @@ and ordering gaps still apply across windows.
   progress or p95 at or above 1800 ms.
 - Below target, undo a probe unless it improves throughput by at least
   3%, or 5% if DELETE cost rises. A cost rise means at least 10% and
-  25 ms for the mean, or 20% and 50 ms for p95.
+  25 ms for the mean, or 20% and 50 ms for p95. With no such rise and
+  p95 below 1125 ms, a 1.5% to under 3% gain gets one more window at
+  that width. Both windows must independently clear 1.5% against the
+  original reference for this exception. A normal gain or target hit
+  still qualifies on its own. A failed confirmation backs off as usual.
 - At a stable width (goal or ceiling), hold on degradation (a miss
   with loss over 5% and a cost rise). Above four, remove one slot on
   two consecutive degradations. Keep a stable baseline at the ceiling
@@ -319,6 +324,49 @@ and ordering gaps still apply across windows.
   hits but suppress changes at the next two window ends.
 - Hard pressure takes priority. Keep V3 halving and discard feedback
   history immediately. Never count drain receipts toward growth.
+
+For a sparse prefix (one or two ready permits or contiguous receipts)
+and estimated callback cost at least 96 ms, V4 allows up to 1/4 of
+that cost, capped at 40 ms from the oldest completion. This includes
+the initial 96 ms estimate. Only extend the wait above four slots
+or at the approved ceiling. Keep the original grace while establishing
+a four-slot baseline with room to grow, during recovery below it,
+during cooldown or degradation, and until the first complete window
+after a hard reduction. When a third peer joins, shorten the deadline
+to the original grace, never restarting it. Wait only for already
+launched peers. The entire permit wait must fit alongside write reserve,
+callback cost and 100 ms headroom. A stop, drain, unrelated event or tight peer still
+ends collection. The row budget, dispatch order and receipt rules do
+not change.
+
+### V4 window logs
+
+Look for `ob_pacing_v4` at INFO in the configured GOC logger or the Go
+standard logger when GOC logging is unconfigured. Task and run IDs
+are limited to 1–20 ASCII digits and otherwise replaced with a dash.
+No SQL, keys, connection details or raw errors are included.
+
+- `window` is the per-execution event sequence. `complete=true` marks a
+  decision window. `width`, `next` and `limit` are admission slots.
+  `delete_active_at_start_avg` and `delete_active_at_start_peak` measure
+  concurrent DELETE calls at dispatch, including the current call,
+  sampled on the acknowledged batches even without OnPhaseTiming.
+- Compare `rows_per_sec` from confirmed `rows` and elapsed time with
+  `target_rps`. DELETE mean and histogram p95 are in microseconds.
+  Divide `batches` by `permit_groups` or `receipt_groups` for the
+  grouping factor. A permit spanning two windows counts once in each.
+- `reason` identifies a probe, confirmation, hold or reduction. Hard
+  reductions and a nonempty final partial window use `complete=false`.
+  The triggering prefix is excluded from clean samples. `trigger_us`
+  records the slow DELETE, receipt gap or recovered statement duration
+  when available. For a drain, this is the longest eligible lock wait.
+  Partial windows shorter than 1 ms report zero rate. Use only complete
+  windows to assess sustained throughput. Partial and warm-up samples
+  are not run totals.
+- Output is asynchronous and best effort. Sort by window within a run.
+  A process with 32 outstanding log writes drops new records instead of
+  blocking transactions. Run and Wait do not flush logs, so a process
+  exit may lose the tail. A sink failure cannot authorize a retry.
 
 With timing enabled, `prepare_table_solo` and `prepare_table_parallel`
 split table checks by overlap with another table check in this run.

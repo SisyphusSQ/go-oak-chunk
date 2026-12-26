@@ -73,6 +73,11 @@ func TestOBFeedbackPipeline(t *testing.T) {
 	}
 }
 
+func (f *obFeedback) nextWidth(width, limit int, current obPerformance, goal float64) int {
+	next, _ := f.decide(width, limit, current, goal)
+	return next
+}
+
 func TestOBFeedbackDecisions(t *testing.T) {
 	baseline := obPerformance{3600, 900 * time.Millisecond, time.Second}
 	for _, tc := range []struct {

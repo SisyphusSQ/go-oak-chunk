@@ -85,6 +85,14 @@ func (p *obPipeline) groupHasBudget(now time.Time, cost, wait time.Duration) boo
 	return true
 }
 
+// groupStart has already checked that the finished prefix has no holes.
+func (p *obPipeline) sparseWave(receipt bool) bool {
+	if receipt {
+		return len(p.issued) < 3 || p.issued[2].finished.IsZero()
+	}
+	return len(p.ready) < 3
+}
+
 func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	if !p.grouping || p.halt.Load() || p.running == 0 || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
 		return
@@ -109,6 +117,15 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	wait := min(cost/32, 5*time.Millisecond)
 	if p.pacing {
 		wait = min(cost/8, 20*time.Millisecond)
+	}
+	// V4: a sparse wave can save a full ledger round trip. Only
+	// stretch for peers already in flight. Use the original anchor,
+	// budget the entire grace, and never renew it on another arrival.
+	baseWait := wait
+	if p.feedbackTarget > 0 && cost >= 96*time.Millisecond && !p.groupRecovery &&
+		!p.feedback.degraded && p.feedback.cooldown == 0 &&
+		(p.width > 4 || p.width == p.widthLimit()) && p.sparseWave(receipt) {
+		wait = min(cost/4, 40*time.Millisecond)
 	}
 	now := time.Now()
 	until := first.Add(wait)
@@ -142,6 +159,15 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 				return
 			}
 			oldest := p.groupStart(receipt)
+			if wait > baseWait && !p.sparseWave(receipt) {
+				// A third peer ends the extension, even mid-collection.
+				wait = baseWait
+				until = minDeadline(until, first.Add(baseWait))
+				if !time.Now().Before(until) {
+					return
+				}
+				timer.Reset(time.Until(until))
+			}
 			now = time.Now()
 			if oldest.IsZero() || oldest.Before(first) || !now.Before(until) || (!receipt && !p.groupHasBudget(now, cost, until.Sub(now))) {
 				return

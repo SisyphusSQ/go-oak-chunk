@@ -357,6 +357,7 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 type obJob struct {
 	tableLoad          string
 	deleteLoad         string
+	deleteActive       int
 	deleteTable        string
 	prepTiming         *obPrepareTiming
 	trace              obWriteTrace
@@ -1350,7 +1351,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	start := time.Now()
 	res, err := func() (sql.Result, error) {
-		if r.pacing && r.req.OnPhaseTiming != nil {
+		if r.feedbackTarget > 0 || r.pacing && r.req.OnPhaseTiming != nil {
 			defer r.sqlLoad.trackDelete(j)()
 		}
 		j.deleteStarted = true
