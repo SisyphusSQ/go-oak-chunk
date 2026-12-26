@@ -319,9 +319,24 @@ and ordering gaps still apply across windows.
   still qualifies on its own. A failed confirmation backs off as usual.
 - At a stable width (goal or ceiling), hold on degradation (a miss
   with loss over 5% and a cost rise). Above four, remove one slot on
-  two consecutive degradations. Keep a stable baseline at the ceiling
+  two consecutive degradations, subject to the bounded hold below.
+  Keep a stable baseline at the ceiling
   through gradual slowdowns. After either soft reduction, record target
   hits but suppress changes at the next two window ends.
+- At seven or eight slots, a clean window with at least 90% of the
+  effective goal, mean DELETE below 1125 ms and p95 below 1800 ms can
+  delay a latency-based reduction by **one** complete window:
+  - On the first costly probe result, require the pre-probe rate to
+    have reached 90% too and reject a throughput loss greater than 5%
+    immediately. Otherwise hold (`probe_hold_latency`) and recheck against that
+    original rate and latency. Require the normal 3% or 5% gain or a
+    target hit. Never combine this with small-gain confirmation.
+  - At a width that reached the goal, hold on the second consecutive
+    degradation (`hold_latency`). A third consecutive degradation
+    reduces width even if throughput remains near the goal. A width
+    held only because it reached the writer ceiling does not qualify.
+  - Both holds keep the shorter grouping wait and leave the approved
+    rate and time budgets unchanged.
 - Hard pressure takes priority. Keep V3 halving and discard feedback
   history immediately. Never count drain receipts toward growth.
 

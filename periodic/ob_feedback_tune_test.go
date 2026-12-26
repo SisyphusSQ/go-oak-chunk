@@ -88,6 +88,7 @@ func TestOBFeedbackGroupBounds(t *testing.T) {
 	}{
 		{"baseline", 0, 0, 0, 0, 20}, {"cap", 0, 0, 0, 0, 40}, {"oldest", 0, 27, 0, 0, 13}, {"tight", 280, 0, 0, 0, 0},
 		{"drain", 0, 0, 7, 0, 7}, {"cooldown", 0, 0, 0, 1, 20},
+		{"latency_hold", 0, 0, 0, 0, 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -108,6 +109,9 @@ func TestOBFeedbackGroupBounds(t *testing.T) {
 				if tc.name == "baseline" {
 					p.width = 4
 				}
+				if tc.name == "latency_hold" {
+					p.width, p.feedback.pressure = 8, obLatencyHold
+				}
 				p.feedback.cooldown = tc.cooldown
 				p.groupPeers(ctx, false)
 				if got := time.Since(now); got != time.Duration(tc.want)*time.Millisecond {
@@ -116,6 +120,51 @@ func TestOBFeedbackGroupBounds(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestOBFeedbackHoldWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := adaptiveRunner(t, independentFixture(t, 8))
+		r.req.Remaining.RowsPerSec = 4200
+		if !r.SetPartitionPacingV4(4200) {
+			t.Fatal("V4")
+		}
+		logs := make(chan obFeedbackEvent, 1)
+		p := &obPipeline{obRun: r, width: 8, feedbackLogger: &obFeedbackLogger{sink: func(e obFeedbackEvent) { logs <- e }}}
+		w := &obFeedbackWindow{}
+		p.feedback.window = w
+		p.feedback.probe = obPerformance{3850, 700 * time.Millisecond, time.Second}
+		// 3700 clears 90% only with limiter headroom. Preserve the window
+		// generation and count the closing receipt in the next window.
+		for _, step := range []struct {
+			rate   int64
+			mean   time.Duration
+			reason string
+		}{
+			{3700, 900, "probe_hold_latency"}, {4100, 700, "target"},
+			{3800, 900, "pressure"}, {3800, 900, "hold_latency"}, {4000, 700, "ceiling"},
+		} {
+			now := time.Now()
+			*w = obFeedbackWindow{start: now.Add(-30 * time.Second), rows: step.rate * 30, batches: 150, total: 150 * step.mean * time.Millisecond}
+			w.latency[step.mean/25] = 150
+			turn := &obTurn{sample: w, finished: now, obJob: obJob{effect: Committed, n: 850}}
+			turn.deleteDiag.Elapsed = 700 * time.Millisecond
+			p.tuneWidth([]*obTurn{turn}, now)
+			synctest.Wait()
+			if len(logs) != 1 {
+				t.Fatal("missing window")
+			}
+			if e := <-logs; !e.complete || e.reason != step.reason || e.width != 8 || e.next != 8 || e.rate != float64(step.rate) || e.target != 4200 {
+				t.Fatalf("want %s, got %s", step.reason, e.String())
+			}
+			if p.feedback.window != w || w.rows != 850 || w.batches != 1 || w.start != now {
+				t.Fatal("lost same-width receipt")
+			}
+		}
+		if p.feedback.pressure != obNoPressure {
+			t.Fatal("pressure survived recovery")
+		}
+	})
 }
 
 func TestOBFeedbackWindowLog(t *testing.T) {
@@ -172,6 +221,31 @@ func TestOBFeedbackRejectUnsafeConfirmation(t *testing.T) {
 			t.Fatalf("retained a costly probe: %v", m)
 		}
 	}
+}
+
+func TestOBFeedbackHoldReceiptWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := adaptiveRunner(t, independentFixture(t, 8))
+		if !r.SetPartitionPacingV4(4200) {
+			t.Fatal("V4")
+		}
+		p := &obPipeline{obRun: r, width: 8, readCtx: t.Context(), running: 1, issued: []*obTurn{{}, {writing: true}}}
+		for _, step := range []struct {
+			pressure obFeedbackPressure
+			wait     time.Duration
+		}{
+			{obFirstPressure, 20 * time.Millisecond}, {obLatencyHold, 20 * time.Millisecond}, {obNoPressure, 40 * time.Millisecond},
+		} {
+			now := time.Now()
+			p.lastReceipts[1] = obIOInterval{now.Add(-200 * time.Millisecond), now}
+			p.issued[0].finished = now
+			p.feedback.pressure = step.pressure
+			p.groupPeers(t.Context(), true)
+			if got := time.Since(now); got != step.wait {
+				t.Fatalf("pressure %d: wait %s", step.pressure, got)
+			}
+		}
+	})
 }
 
 func TestOBFeedbackReceiptFillsDuringGrace(t *testing.T) {

@@ -123,7 +123,7 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	// budget the entire grace, and never renew it on another arrival.
 	baseWait := wait
 	if p.feedbackTarget > 0 && cost >= 96*time.Millisecond && !p.groupRecovery &&
-		!p.feedback.degraded && p.feedback.cooldown == 0 &&
+		p.feedback.pressure == obNoPressure && p.feedback.cooldown == 0 &&
 		(p.width > 4 || p.width == p.widthLimit()) && p.sparseWave(receipt) {
 		wait = min(cost/4, 40*time.Millisecond)
 	}
