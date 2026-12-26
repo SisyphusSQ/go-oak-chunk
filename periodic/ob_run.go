@@ -370,6 +370,7 @@ type obJob struct {
 	waveIDs            map[uint64]bool
 	tx                 *sql.Tx
 	writeCtx           context.Context
+	runCtx             context.Context
 	beginRequested     time.Time
 	txStarted          time.Time
 	txLimit            time.Duration
@@ -384,6 +385,7 @@ type obJob struct {
 	isolation          sql.IsolationLevel
 	txID               uint64
 	guardEntered       bool
+	permitRolledBack   bool
 	peerStopped        bool
 	structureStage     string
 	part               string
@@ -882,6 +884,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return nil, nil, err
 		}
 	}
+	j.runCtx = parent
 	op, j.writeCtx, cancel = statementContexts(parent, r.req.Remaining.Statement)
 	if err = r.control.checkTime(op); err != nil {
 		return op, cancel, err
@@ -1397,11 +1400,16 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	// Even a failed DELETE or RowsAffected call may have changed the
 	// backend. A rollback acknowledgement is evidence only for the
-	// registered transaction. Keep the original operation deadline.
+	// registered transaction. Establish a single proof deadline before
+	// issuing any probe. Only a verified rollback may use the extra time.
+	proofCtx, stopProof := r.rollbackProofContext(j)
+	if stopProof != nil {
+		defer stopProof()
+	}
 	proofStart := time.Now()
 	j.structureStage = "ob_tx_commit_route"
 	j.routeProbed = true
-	after, probeErr := observeOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route", &j.trace)
+	after, probeErr := observeOBTxRoute(proofCtx, tx, "ob_tx_commit_route", &j.trace)
 	if probeErr == nil && after != route {
 		j.trace.point = "route_compare"
 		switch {
@@ -1417,16 +1425,16 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	if probeErr == nil && route.Proxy != 0 {
 		j.trace.point = "binding"
 		bindingStart := time.Now()
-		_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
+		_, probeErr = j.checkTxBinding(proofCtx, route.Backend, "ob_tx_commit_route")
 		j.trace.binding = time.Since(bindingStart)
 	}
 	// A driver may return valid-looking evidence after the last query's
-	// deadline. Only the hard write fence applies here: a soft stop still
-	// permits timely proof of rollback, including after a failed DELETE.
+	// deadline. A soft stop still permits timely proof of rollback,
+	// including after a failed DELETE.
 	if probeErr == nil {
 		j.trace.point = "proof_fence"
-		if cause := obProofContextErr(j.writeCtx); cause != nil {
-			probeErr = obIdentityError(j.writeCtx, "ob_tx_commit_route", cause)
+		if cause := obProofContextErr(proofCtx); cause != nil {
+			probeErr = obIdentityError(proofCtx, "ob_tx_commit_route", cause)
 		}
 	}
 	proofEnd := time.Now()
@@ -1452,13 +1460,18 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return errors.Join(err, probeErr, ErrCommitUnknown, j.rollback())
 	}
 
-	// A late reply cannot authorize COMMIT. The same transaction must
-	// still be verifiable and rollback must succeed before settlement.
+	// The original statement timer can expire during either the proof
+	// or ROLLBACK itself. It must still prevent COMMIT. A run deadline,
+	// window closure or cancellation must also prevent a restart.
+	statementExpired := func() bool {
+		return stopProof != nil && obProofContextErr(j.writeCtx) == context.DeadlineExceeded && r.control.checkTime(j.runCtx) == nil
+	}
 	if err == nil || childTimeout {
 		now := time.Now()
-		if stop := r.control.checkTime(ctx); stop != nil {
+		stop := r.control.checkTime(ctx)
+		if stop != nil && !(stop == context.DeadlineExceeded && statementExpired()) {
 			err = stop
-		} else if overran || !j.canCommit(ctx, now) {
+		} else if stop != nil || overran || !j.canCommit(ctx, now) {
 			j.budgetAt = now
 			err = ErrOBCommitBudget
 		}
@@ -1467,8 +1480,11 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		if rb := j.rollback(); rb != nil {
 			return errors.Join(err, ErrCommitUnknown, rb)
 		}
+		if stopProof != nil && !time.Now().Before(j.beginRequested.Add(obGuardedTransactionLimit)) {
+			return errors.Join(err, ErrCommitUnknown, ErrRollback)
+		}
 		j.effect = RolledBack
-		j.lockWait = j.lockWait && ctx.Err() == nil
+		j.lockWait = j.lockWait && (ctx.Err() == nil || statementExpired())
 		return err
 	}
 	j.phase = "commit"
@@ -1586,7 +1602,8 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 		}
 	}
 	peerStopped := false
-	release, terminal := r.lockWaitCandidate(jobs)
+	release, terminal := r.lockWaitCandidate(jobs, round.rollbackMixed)
+	terminal = terminal || round.terminalMixed
 	if round.forbidLockRetry {
 		release, terminal = nil, false
 	}
@@ -1681,7 +1698,7 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 			failure = errors.Join(failure, j.err)
 		}
 	}
-	if budget != nil && failure == nil {
+	if (budget != nil || round.rollbackMixed && !terminal) && failure == nil {
 		out.Effect, out.Ack = RolledBack, Durable
 		if terminalBudgetStop {
 			out.Phase, out.Last, out.LastReceipt = "execute", &budget.batch, nil

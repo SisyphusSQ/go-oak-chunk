@@ -44,8 +44,8 @@ func (j *obJob) rejectDispatchBudget() error {
 }
 
 // Ask OB to stop first. Cancelling a driver call may destroy its connection,
-// so a client deadline alone cannot authorize a retry. Proof and rollback
-// retain the original context. Round the hint down to limit SQL variants.
+// so a client deadline alone cannot authorize a retry. Only the optional
+// rollback proof has a separate fence. Round down to limit SQL variants.
 func (r *obRun) boundedDelete(j *obJob, body string) (string, context.Context, context.CancelFunc) {
 	r.metaMu.Lock()
 	queryLimit := r.queryLimit

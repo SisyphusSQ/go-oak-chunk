@@ -291,6 +291,9 @@ func TestOBAdaptiveMultiTimeoutAndStop(t *testing.T) {
 				var r *obRun
 				var active, released, after, retryPeak atomic.Int32
 				var fired atomic.Bool
+				// Multiple overlapping calls can each have observed seven
+				// active writers. Select exactly one peer of the eighth.
+				pair := make(chan struct{}, 1)
 				f.hooks.ReleaseLockWait = func(_ context.Context, b Batch, d OBDeleteDiagnostic) error {
 					if d.ErrorNumber != 4012 || f.deleteRollbacks.Load() != 2 {
 						t.Error("missing rollback evidence")
@@ -306,12 +309,23 @@ func TestOBAdaptiveMultiTimeoutAndStop(t *testing.T) {
 						for old := retryPeak.Load(); old < n && !retryPeak.CompareAndSwap(old, n); old = retryPeak.Load() {
 						}
 					}
-					if n == 8 && fired.CompareAndSwap(false, true) && mode == "stop" {
-						r.Stop()
+					if n == 8 && fired.CompareAndSwap(false, true) {
+						switch mode {
+						case "stop":
+							r.Stop()
+						case "pair":
+							pair <- struct{}{}
+							return nil, &mysql.MySQLError{Number: 4012}
+						}
 					}
-					time.Sleep(100 * time.Millisecond)
-					if mode == "pair" && n >= 7 && fired.Load() && released.Load() == 0 {
-						return nil, &mysql.MySQLError{Number: 4012}
+					if mode == "pair" && n == 7 {
+						select {
+						case <-pair:
+							return nil, &mysql.MySQLError{Number: 4012}
+						case <-time.After(100 * time.Millisecond):
+						}
+					} else {
+						time.Sleep(100 * time.Millisecond)
 					}
 					return driver.RowsAffected(1), nil
 				}
