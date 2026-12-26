@@ -12,6 +12,7 @@ import (
 // Snapshot only scalar fields. Never give a logger a job, a query, a cursor,
 // a connection, a caller-provided error, or a reference to a live window.
 type obFeedbackEvent struct {
+	stages                      obStageTotals
 	task, run, reason           string
 	sequence                    uint64
 	complete                    bool
@@ -36,7 +37,7 @@ func obLogID(s string) string {
 
 func (e obFeedbackEvent) String() string {
 	return fmt.Sprintf("ob_pacing_v4 task=%s run=%s window=%d complete=%t width=%d next=%d limit=%d reason=%s trigger_us=%d target_rps=%d elapsed_ms=%d rows=%d batches=%d rows_per_sec=%.2f delete_active_at_start_avg=%.2f delete_active_at_start_peak=%d delete_mean_us=%d delete_p95_us=%d permit_groups=%d receipt_groups=%d",
-		e.task, e.run, e.sequence, e.complete, e.width, e.next, e.limit, e.reason, e.trigger.Microseconds(), e.target, e.elapsed.Milliseconds(), e.rows, e.batches, e.rate, e.active, e.peak, e.mean.Microseconds(), e.p95.Microseconds(), e.permits, e.receipts)
+		e.task, e.run, e.sequence, e.complete, e.width, e.next, e.limit, e.reason, e.trigger.Microseconds(), e.target, e.elapsed.Milliseconds(), e.rows, e.batches, e.rate, e.active, e.peak, e.mean.Microseconds(), e.p95.Microseconds(), e.permits, e.receipts) + e.stages.summary(e.batches)
 }
 
 func (p *obPipeline) reportFeedback(w *obFeedbackWindow, now time.Time, e obFeedbackEvent) {
@@ -52,6 +53,7 @@ func (p *obPipeline) reportFeedback(w *obFeedbackWindow, now time.Time, e obFeed
 		e.rows, e.batches, e.rate, e.mean, e.p95 = w.rows, w.batches, m.rate, m.mean, m.p95
 		e.active, e.peak = float64(w.activeSum)/float64(w.batches), w.activePeak
 		e.permits, e.receipts = w.permits, w.receipts
+		e.stages = w.stages
 	} else if e.reason == "run_end" {
 		return
 	}

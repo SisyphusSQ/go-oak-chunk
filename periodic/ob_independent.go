@@ -53,8 +53,11 @@ type obPipeline struct {
 }
 
 type obTurn struct {
-	sample      *obFeedbackWindow
-	permitFirst int
+	receiptOrder, receiptCoordinator, settlement time.Duration
+	gapReadIssued                                bool // coordinator only, one speculative page per blocking head
+	gapRead                                      bool
+	sample                                       *obFeedbackWindow
+	permitFirst                                  int
 	obJob
 	slot                                         int
 	cold, readObserved, preparedOK               bool
@@ -186,8 +189,13 @@ func (p *obPipeline) fill(ctx context.Context) error {
 	n := min(len(p.parts), len(p.free), p.width-(len(p.conns)-len(p.free)))
 	// Outstanding turns can exceed a newly reduced limit. Keep the row
 	// reservation invariant checked even when no new reader can start.
-	if n < 0 || p.receiptGap() {
-		n = 0
+	n = max(0, n)
+	gap := p.receiptGap()
+	if gap {
+		n = min(n, 1)
+		if !p.allowGapRead(ctx) {
+			n = 0
+		}
 	}
 	credit := int64(n * l.BatchSize)
 	if l.Rows != nil {
@@ -206,7 +214,10 @@ func (p *obPipeline) fill(ctx context.Context) error {
 		if p.feedbackTarget > 0 && p.feedback.window == nil {
 			p.feedback.window = &obFeedbackWindow{}
 		}
-		t := &obTurn{slot: slot, sample: p.feedback.window, obJob: obJob{
+		if gap {
+			p.issued[0].gapReadIssued = true
+		}
+		t := &obTurn{slot: slot, gapRead: gap, sample: p.feedback.window, obJob: obJob{
 			part: part, conn: p.conns[slot], writer: p.req.Writers[slot], previousBackend: p.lastPreparedBackend[slot],
 			limit: limit, phase: "select", effect: NoWrite,
 		}}
@@ -273,7 +284,7 @@ func (p *obPipeline) preparationStopped(ctx context.Context) bool {
 func (p *obPipeline) startPreparations(ctx context.Context) {
 	parked := p.beforeBegin[:0]
 	for _, t := range p.beforeBegin {
-		if p.prepareFull() {
+		if p.prepareFull() || p.parkGapRead(t) {
 			parked = append(parked, t)
 			continue
 		}
@@ -655,6 +666,11 @@ func (p *obPipeline) flush(ctx context.Context) error {
 		p.recovery.streak = 0
 	}
 	p.lastReceipts[0], p.lastReceipts[1] = p.lastReceipts[1], obIOInterval{started, settled}
+	if p.feedbackTarget > 0 {
+		for _, t := range prefix {
+			t.settlement = settled.Sub(started)
+		}
+	}
 	p.tuneWidth(prefix, previousThrough)
 	for _, t := range prefix {
 		p.retire(t, true)
@@ -698,6 +714,7 @@ func (p *obPipeline) collect(turns []*obTurn) []obJob {
 			p.receiptThrough = t.finished
 		}
 		ready := p.receiptThrough
+		t.receiptOrder, t.receiptCoordinator = ready.Sub(t.finished), now.Sub(ready)
 		p.observeReceipt(t, ready, now)
 		jobs = append(jobs, t.obJob)
 	}
