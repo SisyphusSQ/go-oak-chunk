@@ -304,6 +304,9 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 		candidate, err = p.groupCandidate(ctx, c, preview)
 	} else if candidate != nil {
 		candidate.HighKey, candidate.highGroup = p.HighKey, p.highGroup
+		if verified && group != "" && len(p.HighKey) == 1 {
+			candidate.firstGroup = preview.FirstGroup.forPlan(*candidate)
+		}
 		p.highGroup = sql.NullString{}
 	}
 	if err == nil {

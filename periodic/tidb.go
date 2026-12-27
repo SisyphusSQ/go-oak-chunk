@@ -25,6 +25,7 @@ type TiDBPlan struct {
 	Fallback     string            `json:",omitempty"`
 	ScanStats    *TiDBScanStats    `json:",omitempty"`
 	highGroup    sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
+	firstGroup   sql.NullString    // transient split point, never a lower bound on the new scan
 	noPad        bool              // derived on every metadata check, bound into Shape
 }
 
