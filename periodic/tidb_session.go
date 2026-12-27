@@ -125,8 +125,18 @@ func (TiDBEngine) Release(ctx context.Context, c *sql.Conn, s Session) error {
 	return err
 }
 
-const tidbProcesses = "SELECT COUNT(CASE WHEN ID=? THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END) FROM information_schema.CLUSTER_PROCESSLIST WHERE ID IN (?,CONNECTION_ID())"
-const tidbTransactions = "SELECT COUNT(*) FROM information_schema.CLUSTER_TIDB_TRX WHERE SESSION_ID=?"
+// Use text protocol for the two distributed probes. Preparing a query with
+// CONNECTION_ID() can itself generate a plan-cache warning on TiDB. Keep
+// the live observer check in the same statement and reject every warning.
+// Only the decimal encoding of a uint64 is inserted into these fixed queries.
+func tidbProcesses(writer uint64) string {
+	id := strconv.FormatUint(writer, 10)
+	return "SELECT COUNT(CASE WHEN ID=" + id + " THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END) FROM information_schema.CLUSTER_PROCESSLIST WHERE ID IN (" + id + ",CONNECTION_ID())"
+}
+
+func tidbTransactions(writer uint64) string {
+	return "SELECT COUNT(*) FROM information_schema.CLUSTER_TIDB_TRX WHERE SESSION_ID=" + strconv.FormatUint(writer, 10)
+}
 
 // VerifyStopped is an independent observation, never commit evidence.
 // Read warning_count immediately after each distributed query: missing nodes
@@ -163,13 +173,13 @@ func (TiDBEngine) VerifyStopped(ctx context.Context, c *sql.Conn, prior Prior) (
 	clean := func() bool {
 		return c.QueryRowContext(op, "SELECT @@warning_count").Scan(&warnings) == nil && warnings == 0
 	}
-	if c.QueryRowContext(op, tidbProcesses, old.ConnectionID, old.ConnectionID).Scan(&present, &self) != nil || !clean() || self != 1 || present < 0 || present > 1 {
+	if c.QueryRowContext(op, tidbProcesses(old.ConnectionID)).Scan(&present, &self) != nil || !clean() || self != 1 || present < 0 || present > 1 {
 		return finish("inconclusive", "process_list")
 	}
 	if present == 1 {
 		return finish("active", "writer_present")
 	}
-	if c.QueryRowContext(op, tidbTransactions, old.ConnectionID).Scan(&trx) != nil || !clean() || trx < 0 {
+	if c.QueryRowContext(op, tidbTransactions(old.ConnectionID)).Scan(&trx) != nil || !clean() || trx < 0 {
 		return finish("inconclusive", "transactions")
 	}
 	if trx > 0 {
