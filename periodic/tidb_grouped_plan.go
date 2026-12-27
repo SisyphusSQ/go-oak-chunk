@@ -245,7 +245,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	err := l.do(ctx, false, func(op context.Context) (int, error) {
+	err := l.previewPrimary(ctx, func(op context.Context) (int, error) {
 		return tidbSampleISO(op, c, base)
 	})
 	if err != nil {

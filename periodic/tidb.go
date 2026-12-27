@@ -30,6 +30,10 @@ type TiDBScan struct {
 	ProbeTimeout                         time.Duration
 	AllowPrimary                         bool
 	RowsPerSec, RequestsPerSec, PageRows int
+	// PrimaryReadTimeout applies only to nonlocking ISO samples and
+	// primary data pages, including the preview prefix. Zero retains the
+	// original plan encoding and 3s query hint. Maximum 5s.
+	PrimaryReadTimeout time.Duration `json:",omitempty"`
 }
 
 type TiDBGroupColumn struct {

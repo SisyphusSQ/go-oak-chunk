@@ -178,7 +178,11 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 			scanRows = cfg.PageRows
 		}
 	}
-	l := newTiDBLimiter(p.Spec.TiDBScan, req.Remaining.Statement, h.OnScan)
+	readLimit := req.Remaining.Statement
+	if cfg := p.Spec.TiDBScan; cfg != nil && len(p.GroupColumns) == 0 && cfg.PrimaryReadTimeout > 0 {
+		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
+	}
+	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
 	return &tidbRun{limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
 }
 

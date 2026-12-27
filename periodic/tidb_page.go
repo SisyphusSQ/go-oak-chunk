@@ -111,7 +111,7 @@ func tidbSelect(p TiDBPlan, after *Cursor, limit int64, count, withDate bool) (s
 	}
 	cols := tidbColumns(base, "")
 	key, marks := tidbTuple(base, cols), tidbBinds(base)
-	selectCols := "/*+ MAX_EXECUTION_TIME(3000) */ " + cols
+	selectCols := base.Spec.TiDBScan.primaryReadHint() + cols
 	if withDate {
 		selectCols += ", " + quoted(base.Time.Name)
 	}
