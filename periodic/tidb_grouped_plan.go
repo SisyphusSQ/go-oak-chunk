@@ -154,28 +154,36 @@ func (p TiDBPlan) digest() (string, error) {
 var errTiDBIndexPlan = errors.New("periodic: ordered TiDB index range unavailable")
 var errTiDBGroups = errors.New("periodic: TiDB group limit exceeded")
 
+// When probing the high group, obtain the validated column name before
+// reading the ceiling. In both orders the catalog is read only once.
+func (p TiDBPlan) groupCandidate(ctx context.Context, c *sql.Conn, v TiDBPreview) (*TiDBPlan, error) {
+	if p.Spec.TiDBScan.GroupIndex == "" {
+		return nil, nil
+	}
+	ok, err := tidbGroupMetadata(ctx, c, &p, p.Spec.TiDBScan.GroupIndex, v.AllowDateIndex)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &p, nil
+}
+
 // Probe the complete group cardinality before counting, even if the first
 // group alone meets the cap. Only eligibility failures allow a pre-bind
 // fallback. A query failure, identity error or timeout always ends preview.
-func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, preview TiDBPreview) error {
+func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, preview TiDBPreview, candidate *TiDBPlan) error {
 	cfg := p.Spec.TiDBScan
 	if cfg.GroupIndex != "" {
-		candidate := *p
-		ok, err := tidbGroupMetadata(ctx, c, &candidate, cfg.GroupIndex, preview.AllowDateIndex)
-		if err != nil {
-			return err
-		}
-		if !ok {
+		if candidate == nil {
 			p.Fallback = "index_ineligible"
 		} else {
 			budget := cfg.ProbeTimeout
 			if preview.GroupDiscoveryTimeout != 0 {
 				budget = preview.GroupDiscoveryTimeout
 			}
-			err = candidate.countGroups(ctx, c, l, capRows, budget)
+			err := candidate.countGroups(ctx, c, l, capRows, budget)
 			switch {
 			case err == nil:
-				*p = candidate
+				*p = *candidate
 				return nil
 			case errors.Is(err, errTiDBGroups):
 				p.Fallback = "group_limit"
@@ -219,6 +227,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		}
 		groups = append(groups, *pos)
 		previous = pos
+		if pos.lastPreview {
+			break
+		}
 	}
 	if probe.Err() != nil {
 		return probe.Err()
@@ -274,10 +285,30 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	if err := preview.bounds(ctx, c, &p, l, verified); err != nil {
+	var candidate *TiDBPlan
+	var err error
+	var group string
+	if preview.ProbeHighGroup {
+		candidate, err = p.groupCandidate(ctx, c, preview)
+		if err != nil {
+			return p, err
+		}
+		if candidate != nil && len(candidate.GroupColumns) == 2 {
+			group = candidate.GroupColumns[0].Name
+		}
+	}
+	if err = preview.bounds(ctx, c, &p, l, verified, group); err != nil {
 		return p, err
 	}
-	err := p.chooseScan(ctx, c, l, count.Cap, preview)
+	if !preview.ProbeHighGroup {
+		candidate, err = p.groupCandidate(ctx, c, preview)
+	} else if candidate != nil {
+		candidate.HighKey, candidate.highGroup = p.HighKey, p.highGroup
+		p.highGroup = sql.NullString{}
+	}
+	if err == nil {
+		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)
+	}
 	if err != nil || ctx.Err() != nil {
 		p.Count.State = "unavailable"
 		if err == nil || errors.Is(err, ErrCandidate) {

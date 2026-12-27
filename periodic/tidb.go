@@ -24,6 +24,7 @@ type TiDBPlan struct {
 	GroupColumns []TiDBGroupColumn `json:",omitempty"`
 	Fallback     string            `json:",omitempty"`
 	ScanStats    *TiDBScanStats    `json:",omitempty"`
+	highGroup    sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
 	noPad        bool              // derived on every metadata check, bound into Shape
 }
 
