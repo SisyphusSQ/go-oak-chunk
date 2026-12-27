@@ -100,7 +100,7 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 	switch {
 	case q == tidbIdentitySQL:
 		id := f.connection
-		if f.trx && f.fault == "identity" {
+		if (f.trx && f.fault == "identity") || (f.fault == "changed" && f.warnings == 2) {
 			id++
 		}
 		zone := f.zone
@@ -234,17 +234,35 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		}
 		return mysqlRows("name,id", page...), nil
 	case strings.Contains(q, "PRIVILEGE_TYPE='PROCESS'"):
+		if f.fault == "no_process" {
+			return mysqlRows("process", []driver.Value{int64(0)}), nil
+		}
 		return mysqlRows("process", []driver.Value{int64(1)}), nil
-	case q == tidbProcesses:
+	case q == tidbProcesses(13) && len(a) == 0:
+		if f.fault == "process_error" {
+			return nil, errors.New("process list unavailable")
+		}
 		count, self := int64(0), int64(1)
 		if f.fault == "active" {
 			count = 1
+		}
+		if f.fault == "duplicate_writer" {
+			count = 2
+		}
+		if f.fault == "duplicate_self" {
+			self = 2
 		}
 		if f.fault == "observer" {
 			self = 0
 		}
 		return mysqlRows("present,self", []driver.Value{count, self}), nil
-	case q == tidbTransactions:
+	case q == tidbTransactions(13) && len(a) == 0:
+		if f.warnings != 1 {
+			f.t.Fatal("expected process warning check before transactions")
+		}
+		if f.fault == "trx_error" {
+			return nil, errors.New("transaction view unavailable")
+		}
 		n := int64(0)
 		if f.fault == "transaction" {
 			n++
@@ -252,6 +270,9 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		return mysqlRows("transactions", []driver.Value{n}), nil
 	case q == "SELECT @@warning_count":
 		f.warnings++
+		if f.fault == fmt.Sprint("diagnostics", f.warnings) {
+			return nil, errors.New("warning count unavailable")
+		}
 		n := int64(0)
 		if f.fault == fmt.Sprint("warning", f.warnings) {
 			n++
@@ -531,9 +552,36 @@ func TestTiDBNoWriteBounds(t *testing.T) {
 	}
 }
 
+func TestTiDBStopProbeUnsignedID(t *testing.T) {
+	const id = ^uint64(0)
+	if tidbProcesses(id) != "SELECT COUNT(CASE WHEN ID=18446744073709551615 THEN 1 END),COUNT(CASE WHEN ID=CONNECTION_ID() THEN 1 END) FROM information_schema.CLUSTER_PROCESSLIST WHERE ID IN (18446744073709551615,CONNECTION_ID())" {
+		t.Fatal("expected an unsigned writer ID and live observer in the same cluster query")
+	}
+	if tidbTransactions(id) != "SELECT COUNT(*) FROM information_schema.CLUSTER_TIDB_TRX WHERE SESSION_ID=18446744073709551615" {
+		t.Fatal("expected the same unsigned writer ID in the transaction query")
+	}
+}
+
 func TestTiDBIndependentStop(t *testing.T) {
-	for _, tc := range []struct{ fault, state string }{
-		{"clean", "stopped"}, {"active", "active"}, {"transaction", "active"}, {"warning1", "inconclusive"}, {"warning2", "inconclusive"}, {"observer", "inconclusive"}, {"reused", "inconclusive"},
+	for _, tc := range []struct {
+		fault, state, basis string
+		checks              int
+	}{
+		{"clean", "stopped", "cluster_session_and_transaction_absent", 2},
+		{"active", "active", "writer_present", 1},
+		{"transaction", "active", "transaction_present", 2},
+		{"warning1", "inconclusive", "process_list", 1},
+		{"warning2", "inconclusive", "transactions", 2},
+		{"diagnostics1", "inconclusive", "process_list", 1},
+		{"diagnostics2", "inconclusive", "transactions", 2},
+		{"observer", "inconclusive", "process_list", 1},
+		{"reused", "inconclusive", "observer_identity", 0},
+		{"changed", "inconclusive", "identity_changed", 2},
+		{"no_process", "inconclusive", "visibility", 0},
+		{"duplicate_writer", "inconclusive", "process_list", 1},
+		{"duplicate_self", "inconclusive", "process_list", 1},
+		{"process_error", "inconclusive", "process_list", 0},
+		{"trx_error", "inconclusive", "transactions", 1},
 	} {
 		t.Run(tc.fault, func(t *testing.T) {
 			f := newTiDBFixture(t)
@@ -546,7 +594,8 @@ func TestTiDBIndependentStop(t *testing.T) {
 				o.connection++
 			}
 			proof, err := (TiDBEngine{}).VerifyStopped(context.Background(), o.conn, Prior{Binding: f.req.Binding, Writers: []Session{f.req.Writer}})
-			if proof.State != tc.state || len(proof.Evidence) != 1 || proof.Evidence[0].ObservedAt.IsZero() || (tc.state == "inconclusive") != (err != nil) {
+			if proof.State != tc.state || len(proof.Evidence) != 1 || proof.Evidence[0].ObservedAt.IsZero() ||
+				proof.Evidence[0].Basis != tc.basis || o.warnings != tc.checks || (tc.state == "inconclusive") != (err != nil) || err != nil && !errors.Is(err, ErrStopProof) {
 				t.Fatal(proof, err)
 			}
 		})
