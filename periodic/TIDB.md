@@ -192,6 +192,24 @@ checks successors after a group ends. The hint is absent from JSON,
 the plan digest and checkpoints. A resumed scan uses ordinary seeks.
 Neither the statement budgets nor the locked row checks change.
 
+## Narrowing a fresh ceiling seek
+
+For a verified ISO preview with one clustered integer handle, a positive
+`HighReadTimeout` and `SampleFromHigh`, the optional
+`TiDBPreview.HighKeyHint` accepts a canonical decimal handle from a prior
+observation. A bound parameter restricts the descending lookup to handles
+at least that large. This can reduce distributed task construction on
+large tables. A nonempty suffix has the same maximum as the whole table.
+The ceiling always comes from the current read, including when a newer
+row has appeared. No date predicate is applied to the lookup.
+
+An empty suffix triggers a full lookup under the same high-read deadline
+and limiter. A read error, cancellation or inconsistent result stops the
+preview. Missing, invalid and inapplicable hints retain the original
+lookup. A cold preview still reads the full high-end sample once.
+The hint is absent from plans and receipts and never sets a lower bound
+on candidate rows. A resumed run retains its original signed ceiling.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.

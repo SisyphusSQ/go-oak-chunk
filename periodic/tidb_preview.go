@@ -32,6 +32,11 @@ type TiDBPreview struct {
 	// GroupDatePrefix, SampleFromHigh and a positive HighReadTimeout.
 	// The hint is in memory only and has no authority on resume.
 	ProbeHighGroup bool
+	// HighKeyHint is an optional canonical decimal lower bound for a
+	// verified, single-integer ISO high seek. It never becomes a ceiling
+	// by itself. An empty suffix requires a fresh unrestricted read;
+	// errors abort and cold samples retain their original scope.
+	HighKeyHint string `json:"-"`
 	// VerifyISO is called only for ISO columns, after the session, physical
 	// table, key, column and safety checks. True requires a verified successful
 	// sample for this exact target, schema and cleanup rule. The controller
@@ -120,9 +125,15 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 			return err
 		}
 	}
+	if verified && high > 0 && l != nil && v.HighKeyHint != "" && len(v.HighKeyHint) <= 20 &&
+		singleISOHandle(base) && base.Spec.TiDBScan != nil && base.Spec.TiDBScan.SampleFromHigh {
+		if arg, err := pageKey(base.PK[0], []byte(v.HighKeyHint)); err == nil {
+			return v.seekHigh(ctx, c, p, l, group, arg)
+		}
+	}
 	read := func(op context.Context) (int, error) {
 		if combined || group != "" {
-			ceiling, err := tidbPreviewHigh(op, c, base, high, combined, group)
+			ceiling, err := tidbPreviewHigh(op, c, base, high, combined, group, nil)
 			if err == nil {
 				p.HighKey, p.highGroup = ceiling.key, ceiling.group
 			}
@@ -155,13 +166,43 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 	return op.Err()
 }
 
+// The maximum of a nonempty suffix is the maximum of the table.
+// Only a successful empty suffix permits the full lookup. Both reads
+// use the same high-key deadline, with separate limiter charges.
+func (v TiDBPreview) seekHigh(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *tidbLimiter, group string, arg any) error {
+	op, cancel := context.WithTimeout(ctx, v.HighReadTimeout)
+	defer cancel()
+	for _, lower := range []any{arg, nil} {
+		var hit tidbCeiling
+		err := l.doWithin(op, false, v.HighReadTimeout, func(read context.Context) (int, error) {
+			var seekErr error
+			hit, seekErr = tidbPreviewHigh(read, c, p.Plan, v.HighReadTimeout, false, group, lower)
+			return hit.rows, seekErr
+		})
+		if err != nil {
+			return err
+		}
+		if lower != nil {
+			if hit.rows == 0 {
+				continue
+			}
+			if cmp, ok := tidbCompare(p.Plan, hit.key, [][]byte{[]byte(v.HighKeyHint)}); !ok || cmp < 0 {
+				return ErrStructure
+			}
+		}
+		p.HighKey, p.highGroup = hit.key, hit.group
+		return nil
+	}
+	return ErrStructure
+}
+
 type tidbCeiling struct {
 	key   [][]byte
 	group sql.NullString
 	rows  int
 }
 
-func tidbPreviewHigh(ctx context.Context, q mysqlQuery, p Plan, budget time.Duration, sample bool, group string) (tidbCeiling, error) {
+func tidbPreviewHigh(ctx context.Context, q mysqlQuery, p Plan, budget time.Duration, sample bool, group string, lower any) (tidbCeiling, error) {
 	var result tidbCeiling
 	columns, limit := tidbColumns(p, ""), 1
 	var value, hint sql.NullString
@@ -175,8 +216,14 @@ func tidbPreviewHigh(ctx context.Context, q mysqlQuery, p Plan, budget time.Dura
 		columns += ", " + quoted(group)
 		extra = append(extra, &hint)
 	}
-	stmt := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ ", budget.Milliseconds()) + columns + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, " DESC") + fmt.Sprintf(" LIMIT %d", limit)
-	rows, err := q.QueryContext(ctx, stmt)
+	stmt := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ ", budget.Milliseconds()) + columns + " FROM " + tidbSource(p)
+	var args []any
+	if lower != nil {
+		stmt += " WHERE " + tidbColumns(p, "") + " >= ?"
+		args = append(args, lower)
+	}
+	stmt += " ORDER BY " + tidbColumns(p, " DESC") + fmt.Sprintf(" LIMIT %d", limit)
+	rows, err := q.QueryContext(ctx, stmt, args...)
 	if err != nil {
 		return result, sessionError(ctx, ErrCandidate)
 	}
