@@ -3,6 +3,7 @@ package periodic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -35,7 +36,7 @@ func TestTiDBCompactPreviewLocal(t *testing.T) {
 				s.TiDBScan = nil
 			}
 			var seen TiDBISOCheck
-			visits := 0
+			visits, samples := 0, 0
 			options := TiDBPreview{PrefixRows: 1, HighReadTimeout: 8 * time.Second, VerifyISO: func(ctx context.Context, cur TiDBISOCheck) (bool, error) {
 				visits++
 				if seen.Shape == "" {
@@ -47,6 +48,19 @@ func TestTiDBCompactPreviewLocal(t *testing.T) {
 				}
 				return true, nil
 			}}
+			options.AfterISOSample = func(op context.Context) error {
+				// The sample must be closed before the controller rechecks
+				// the observed physical identity on the same connection.
+				var id int64
+				if err := c.QueryRowContext(op, "SELECT TIDB_TABLE_ID FROM information_schema.TABLES WHERE TABLE_SCHEMA='test' AND TABLE_NAME='events'").Scan(&id); err != nil {
+					return err
+				}
+				if seen.Target.TableID != fmt.Sprint(id) || samples != 0 {
+					return ErrIdentity
+				}
+				samples++
+				return nil
+			}
 			if mode == "grouped" {
 				options.GroupDiscoveryTimeout = 10 * time.Second
 			}
@@ -54,13 +68,13 @@ func TestTiDBCompactPreviewLocal(t *testing.T) {
 				return e.PlanWithPreview(ctx, c, s, CountRequest{Cap: 1, Timeout: 5 * time.Second}, options)
 			}
 			first, err := plan()
-			if err != nil || visits != 1 || string(first.HighKey[0]) != "2" || first.Count.Rows != 1 {
+			if err != nil || visits != 1 || samples != 1 || string(first.HighKey[0]) != "2" || first.Count.Rows != 1 {
 				t.Fatal("first", first.Count, err)
 			}
 			exec("INSERT INTO events VALUES (3,'a','2025-02-29')")
 			s.CutoffUTC = s.CutoffUTC.Add(24 * time.Hour)
 			p, err := plan()
-			if err != nil || visits != 2 || string(p.HighKey[0]) != "3" || p.Digest == first.Digest || (mode == "grouped") != (p.Index == "by_time") {
+			if err != nil || visits != 2 || samples != 1 || string(p.HighKey[0]) != "3" || p.Digest == first.Digest || (mode == "grouped") != (p.Index == "by_time") {
 				t.Fatal("renew", err)
 			}
 			writer, err := e.Acquire(ctx, c, p.Spec.Target, "lease")

@@ -30,6 +30,11 @@ type TiDBPreview struct {
 	// A miss returns false, nil. An error aborts admission. Never trust a
 	// caller-supplied flag or a previous plan as evidence.
 	VerifyISO func(context.Context, TiDBISOCheck) (bool, error)
+	// AfterISOSample runs synchronously on a VerifyISO miss, once the
+	// validated sample has been closed, before further planning. It can
+	// persist evidence for the exact scope seen by VerifyISO. Its success
+	// says nothing about plan eligibility. An error stops the preview.
+	AfterISOSample func(context.Context) error
 }
 
 // TiDBISOCheck describes freshly observed facts. Shape covers columns used
@@ -45,6 +50,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.AfterISOSample != nil && preview.VerifyISO == nil {
+		return TiDBPlan{}, ErrPlan
+	}
 	if d := preview.HighReadTimeout; d < 0 || d > 8*time.Second || d%time.Millisecond != 0 || preview.PrefixRows < 0 || preview.PrefixRows > 5000 {
 		return TiDBPlan{}, ErrBudget
 	}
@@ -73,6 +81,16 @@ func (v TiDBPreview) verified(ctx context.Context, id uint64, p Plan) (bool, err
 	return ok, nil
 }
 
+func (v TiDBPreview) sampled(ctx context.Context) error {
+	if v.AfterISOSample == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := v.AfterISOSample(ctx); err != nil {
+		return errors.Join(ErrStructure, err)
+	}
+	return ctx.Err()
+}
+
 // Always obtain a fresh ceiling, including on a verified hit and when the
 // date on the highest handle is NULL. Only publish it after EOF and Close.
 func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *tidbLimiter, verified bool) error {
@@ -81,6 +99,9 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 	combined := !verified && high > 0 && singleISOHandle(base) && base.Spec.TiDBScan != nil && base.Spec.TiDBScan.SampleFromHigh
 	if !verified && !combined && tidbISO(base) {
 		if err := l.previewPrimary(ctx, func(op context.Context) (int, error) { return tidbSampleISO(op, c, base) }); err != nil {
+			return err
+		}
+		if err := v.sampled(ctx); err != nil {
 			return err
 		}
 	}
@@ -106,7 +127,10 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 		return l.do(ctx, false, read)
 	}
 	if l != nil {
-		return l.doWithin(ctx, false, high, read)
+		if err := l.doWithin(ctx, false, high, read); err != nil || !combined {
+			return err
+		}
+		return v.sampled(ctx)
 	}
 	op, cancel := context.WithTimeout(ctx, high)
 	defer cancel()

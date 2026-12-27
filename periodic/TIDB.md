@@ -193,6 +193,15 @@ bounded count and group discovery are rebuilt for each fresh plan. A miss
 with a positive high-read budget and a high-end single integer scan reads
 the top eight handles and their dates in one query, including a NULL date
 on the highest handle. Other misses retain the normal sampling order.
+With `VerifyISO`, the optional synchronous `AfterISOSample` hook can
+record a successful miss-path inspection before counting or group discovery.
+It runs after the sample has been consumed and closed, including the empty
+case. A hit skips the hook. Bind the record to the verified identity and
+policy, check the current schema and ownership again, and return an error
+on any uncertainty. The hook receives the enclosing preview context.
+A later error still invalidates the entire plan. Only the sample evidence
+can be reused. Never treat it as a high key, candidate count or write permit.
+
 The preview includes any verifier work in its original deadline. Use
 whole milliseconds up to eight seconds for the ceiling and five seconds
 for each group seek. The enclosing probe, statement and run deadlines
