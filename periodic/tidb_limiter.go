@@ -10,6 +10,9 @@ func (s *TiDBScan) valid() bool {
 	if s == nil {
 		return true
 	}
+	if s.GroupDatePrefix && s.GroupIndex == "" {
+		return false
+	}
 	if d := s.PrimaryReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 {
 		return false
 	}

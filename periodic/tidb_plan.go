@@ -180,7 +180,11 @@ func (s *TiDBScan) primaryReadHint() string {
 func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) (int, error) {
 	n := 0
 	col := quoted(p.Time.Name)
-	query := "SELECT " + p.Spec.TiDBScan.primaryReadHint() + col + " FROM (SELECT " + col + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, "") + " LIMIT 8) AS sample WHERE " + col + " IS NOT NULL"
+	order := ""
+	if scan := p.Spec.TiDBScan; scan != nil && scan.SampleFromHigh {
+		order = " DESC"
+	}
+	query := "SELECT " + p.Spec.TiDBScan.primaryReadHint() + col + " FROM (SELECT " + col + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, order) + " LIMIT 8) AS sample WHERE " + col + " IS NOT NULL"
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return n, sessionError(ctx, ErrStructure)

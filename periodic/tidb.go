@@ -19,6 +19,7 @@ type TiDBPlan struct {
 	GroupColumns []TiDBGroupColumn `json:",omitempty"`
 	Fallback     string            `json:",omitempty"`
 	ScanStats    *TiDBScanStats    `json:",omitempty"`
+	noPad        bool              // derived on every metadata check, bound into Shape
 }
 
 // TiDBScan opts a single integer ISO handle into paced, bounded reads.
@@ -34,6 +35,12 @@ type TiDBScan struct {
 	// primary data pages, including the preview prefix. Zero retains the
 	// original plan encoding and 3s query hint. Maximum 5s.
 	PrimaryReadTimeout time.Duration `json:",omitempty"`
+	// GroupDatePrefix opts into an inclusive group/date index cursor.
+	// Equal dates are scanned again after the preceding durable receipt.
+	GroupDatePrefix bool `json:",omitempty"`
+	// SampleFromHigh reads the eight highest handles instead of the eight
+	// lowest when checking ISO values. Candidate validation is unchanged.
+	SampleFromHigh bool `json:",omitempty"`
 }
 
 type TiDBGroupColumn struct {

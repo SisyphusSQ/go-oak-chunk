@@ -77,13 +77,44 @@ plan, err := (periodic.TiDBEngine{}).Plan(ctx, read, spec,
 ```
 
 - Use an empty `GroupIndex` for primary scanning, including tasks that must inspect every non-null ISO value. A grouped scan can miss invalid values outside its index ranges. Sampling cannot establish full-column validity.
-- `"auto"` discovers a visible nonunique ascending BTREE on four complete VARCHAR columns ordered by group, date and two suffixes. The supported collations are `utf8mb4_bin`, `utf8_bin` and `ascii_bin`. The pinned session must also demonstrate PAD SPACE equality and binary ordering for each distinct collation. This check covers trailing ASCII spaces, case and tabs. The SDK repeats it with structural checks, preserves the original parameter and checkpoint bytes and trims trailing ASCII spaces only for local comparison and EXPLAIN matching. A failed comparison or NULL result makes the index ineligible before binding and stops a bound run. The implicit final sort key is the clustered handle. A specific index name restricts selection to that index. Grouped admission requires no additional filters.
-- Preview fixes `HighKey` once, jumps between groups with ordered single-row seeks and stops at the first group beyond `MaxGroups`. NULL forms a separate group before non-null values, including the empty string. Each group page uses the same ordered index range for counting and execution. The first and subsequent pages require a limited EXPLAIN plan with an ordered range on the selected index. Continuations must start at the full prior key, even when many rows share a date. Additional sorts, TopN, full scans and incomplete cursor bounds fail admission.
+- By default, `"auto"` discovers a visible nonunique ascending BTREE on four complete VARCHAR columns ordered by group, date and two suffixes. The supported collations are `utf8mb4_bin`, `utf8_bin` and `ascii_bin`. The pinned session must also demonstrate PAD SPACE equality and binary ordering for each distinct collation. This check covers trailing ASCII spaces, case and tabs. The SDK repeats it with structural checks, preserves the original parameter and checkpoint bytes and trims trailing ASCII spaces only for local comparison and EXPLAIN matching. A failed comparison or NULL result makes the index ineligible before binding and stops a bound run. The implicit final sort key is the clustered handle. A specific index name restricts selection to that index. Grouped admission requires no additional filters.
+- Preview fixes `HighKey` once, jumps between groups with ordered single-row seeks and stops at the first group beyond `MaxGroups`. NULL forms a separate group before non-null values, including the empty string. Each group page uses the same ordered index range for counting and execution. The first and subsequent pages require a limited EXPLAIN plan with an ordered range on the selected index. By default, continuations must start at the full prior key, even when many rows share a date. Additional sorts, TopN, full scans and incomplete cursor bounds fail admission.
 - Only `AllowPrimary` permits pre-bind fallback for `index_ineligible`, `group_limit` or `index_plan`. Inspect `plan.Fallback` and `plan.Index`. Session, permission, query and timeout failures stop preview. A primary preview evaluates a bounded physical prefix, including filter flags when present. `PlanWithISOPrefix` may further reduce this prefix. A capped count is a lower bound. `at_least=0` still scans. Only an empty table or an exact grouped zero from this run can finish immediately.
 - Group discovery and page counts are separate reads. `exact=0` means all discovered ranges returned no eligible rows within this run's ceiling. The statements have no common snapshot. A concurrent insert, group move or date backfill can fall behind an earlier read, even below `HighKey`. Execution rechecks identity and structure and skips the candidate scan for this result. Start a new preview from the beginning on the next scheduled run to cover these changes. Never reuse a zero count across runs.
 - Persist the entire plan. Its digest binds the chosen strategy, schema, physical index, high key, cutoff, scan settings and count result. Keep `ScanStats` for observation only. A nil `Spec.TiDBScan` preserves legacy digests and the request-level `ISOScanRows` behavior. When opted in, `PageRows` controls the primary read page and caps grouped pages. The deletion batch and remaining row budget independently bound admitted candidates.
 - Grouped checkpoints store six non-empty byte slices. The phase and ordinal (`row/N` or `end/N`) precede group, date, two suffixes and the decimal handle. A zero tag means NULL, a one tag precedes non-null bytes, and the end marker uses zero for absent fields and handle. Store these bytes unchanged. A group ends only after an empty page and a durable zero-row receipt. Reaching the maximum handle in a grouped page can still leave smaller handles at later dates or suffixes. Each candidate batch locks primary keys and rechecks the group and date. Index or access-plan drift during a run stops execution. A new run checks backfills behind the last checkpoint and above the previous high key.
 - Scan pacing counts sample, high-key, seek, count and candidate requests, including EXPLAIN and empty pages. It runs outside transactions and respects cancellation and the enclosing deadline. A slow request increases spacing up to eightfold. Fast data reads reduce the penalty gradually. A timeout stops the operation. The first page can be read immediately. The independent deletion throttle still applies. `plan.ScanStats` and the optional synchronous `TiDBHooks.OnScan` report cumulative scan statistics for preview and execution respectively. Rows are logical results returned to the SDK. Storage keys examined, schema and identity checks, locks, callbacks and writes are outside these scan counters.
+
+### Optional group and date prefix
+
+For an ISO table with a clustered integer handle, set
+`TiDBScan.GroupDatePrefix` and choose `GroupIndex` on a **new** plan.
+The SDK accepts a visible ascending nonunique BTREE with two to sixteen
+complete columns. The first two must be the group and date, both
+`VARCHAR` using `utf8mb4_bin`. Additional columns participate in the
+structure check but do not determine the cursor. The SDK verifies the
+session's binary ordering and handling of trailing spaces. The plan
+binds these semantics, the physical index and its full definition.
+
+The ordered range includes the group, the original cutoff, the immutable
+handle ceiling and, after a receipt, the **inclusive** last date. Each
+page must pass EXPLAIN. A sort, a full scan or a missing range boundary
+fails this check. A date may span several pages. After a successful
+delete and durable receipt, the next query can find other rows at that
+same date. Do not use the handle as a tie breaker. Both suffix slots in
+the six-part cursor must carry the zero tag. A repeated boundary handle
+in the next page fails closed. Only an empty range ends a group.
+A full preview page can return a lower bound below the requested count
+cap because preview never consumes the rows. A fresh run is still
+required to cover backfills behind the cursor.
+
+`TiDBScan.SampleFromHigh` independently selects the eight highest
+handles for the ISO sample. This can avoid old deleted ranges at the low
+end of the primary key. The physical row limit is applied before removing
+NULL dates. Sampling remains a format check. Every candidate and each
+locked row still require date validation. Neither switch changes the
+write, commit or receipt protocol. Both default to false and are omitted
+from older plan encodings. Resume with the entire original plan.
 
 ### Sizing the preview deadline
 
@@ -105,7 +136,7 @@ For 16 distinct non-null groups in a nullable column with no eligible rows, the 
 | 100 ms | 3.6 s | 7 s |
 | 140 ms | 5.04 s | 9.8 s |
 
-The last row exceeds the five-second probe deadline. It shows the modeled cost without cancellation. A real timeout stops preview. The example allows ten seconds for the complete preview, including session, catalog and collation checks. The five-second discovery budget shares that deadline. Each paced preview request has a separate limit of at most three seconds. Earlier caller deadlines and connection timeouts still apply. Measure actual request latency before choosing limits.
+The last row exceeds the five-second probe deadline. It shows the modeled cost without cancellation. A real timeout stops preview. The example allows ten seconds for the complete preview, including session, catalog and collation checks. The five-second discovery budget shares that deadline. Each paced preview request defaults to a separate limit of at most three seconds. The optional primary read budget above applies only to nonlocking primary reads. Earlier caller deadlines and connection timeouts still apply. Measure actual request latency before choosing limits.
 
 ## Offline regression
 
