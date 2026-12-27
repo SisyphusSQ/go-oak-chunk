@@ -18,7 +18,7 @@ func (p *TiDBPlan) bindDatePrefix(ctx context.Context, q mysqlQuery, idx *tidbGr
 		}
 		names = append(names, col.Name)
 	}
-	if idx.columns[0].Collation != "utf8mb4_bin" || idx.columns[1].Collation != "utf8mb4_bin" {
+	if idx.columns[0].Collation != "utf8mb4_bin" || !idx.leading && idx.columns[1].Collation != "utf8mb4_bin" {
 		return false, nil
 	}
 	// Older TiDB clusters can compare binary VARCHARs byte for byte.
@@ -45,14 +45,24 @@ func (p *TiDBPlan) bindDatePrefix(ctx context.Context, q mysqlQuery, idx *tidbGr
 		return false, nil
 	}
 	p.noPad = order.Int64 == 2
-	p.Index, p.Prefix, p.GroupColumns = idx.name, names, slices.Clone(idx.columns[:2])
 	var err error
+	if idx.leading {
+		p.Index, p.Prefix, p.GroupColumns = idx.name, names, slices.Clone(idx.columns[:1])
+		p.Shape, err = planHash(p.Shape, "tidb.date_index.v1", idx.name, idx.id, idx.columns, idx.nonunique, order.Int64)
+		return true, err
+	}
+	p.Index, p.Prefix, p.GroupColumns = idx.name, names, slices.Clone(idx.columns[:2])
 	p.Shape, err = planHash(p.Shape, "tidb.group_date.v1", idx.name, idx.id, idx.columns, order.Int64)
 	return true, err
 }
 
+// UsesDateIndex reports a single date range with no grouping column.
+func (p TiDBPlan) UsesDateIndex() bool {
+	return p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix && len(p.GroupColumns) == 1 && p.GroupColumns[0].Column == p.Time
+}
+
 func (p TiDBPlan) datePrefix() bool {
-	return p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix && len(p.GroupColumns) == 2
+	return p.UsesDateIndex() || p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix && len(p.GroupColumns) == 2
 }
 
 // Keep original bytes in the cursor and the locked predicate. Normalize
@@ -76,6 +86,25 @@ func (p TiDBPlan) groupLiteral(value sql.NullString) string {
 		return strconv.Quote(value.String)
 	}
 	return tidbRangeValue(value)
+}
+
+// A covering date-leading index is one ordered range. The handle bounds
+// the snapshot but is not part of the requested secondary order. Reread
+// ties after each confirmed page, regardless of any suffix column types.
+func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGroupQuery {
+	date, id := quoted(p.Time.Name), quoted(p.PK[0].Name)
+	floor, pred := "-inf", ""
+	var args []any
+	if pos.id != nil {
+		pred = date + " >= ? AND "
+		args = append(args, pos.fields[1].String)
+		floor = strconv.Quote(pos.fields[1].String)
+	}
+	cutoff := tidbCutoff(p.Plan)
+	pred += date + " < ? AND " + id + " <= ?"
+	args = append(args, cutoff, high, int64(limit))
+	stmt := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + date + " LIMIT ?"
+	return tidbGroupQuery{stmt, args, "[" + floor + "," + strconv.Quote(cutoff) + ")"}
 }
 
 // Equal dates are deliberately inclusive. A committed page removes its
