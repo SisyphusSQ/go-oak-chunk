@@ -15,6 +15,7 @@ import (
 var _ TiDBAPI = TiDBEngine{}
 
 type tidbRun struct {
+	engine       TiDBEngine
 	limiter      *tidbLimiter
 	scanRows     int
 	scanOnly     bool
@@ -71,12 +72,12 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 	return nil
 }
 
-func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
-	grantee, err := tidbWriter(ctx, q, s)
+func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
+	check, err := e.writer(ctx, q, s)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
-	p, err := tidbShape(ctx, q, expected.Spec, grantee)
+	p, err := e.shape(ctx, q, expected.Spec, check)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
@@ -117,7 +118,7 @@ func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan
 	return fresh, nil
 }
 
-func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
+func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
 	if ctx == nil || c == nil {
 		return nil, ErrIdentity
 	}
@@ -126,7 +127,7 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	}
 	op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
 	defer cancel()
-	p, err := tidbRecheck(op, c, req.Writer, req.Plan)
+	p, err := e.recheck(op, c, req.Writer, req.Plan)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +184,7 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
 	}
 	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
-	return &tidbRun{limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
@@ -306,7 +307,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 
 func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
 	out.Phase = "structure"
-	if _, err := tidbRecheck(op, q, r.req.Writer, r.plan); err != nil {
+	if _, err := r.engine.recheck(op, q, r.req.Writer, r.plan); err != nil {
 		return err
 	}
 	out.Phase = "guard"

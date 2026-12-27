@@ -96,14 +96,20 @@ func tidbParseISO(v string) (time.Time, error) {
 	return t, nil
 }
 
-func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan, error) {
+func (e TiDBEngine) shape(ctx context.Context, q mysqlQuery, s Spec, check tidbTableCheck) (Plan, error) {
 	t := s.Target
-	id, kind, err := tidbPhysical(ctx, q, t)
-	if err != nil || id != t.TableID {
-		return Plan{}, sessionError(ctx, ErrIdentity)
+	if t != check.target || t.TableID == "" || check.grantee == "" || (check.kind != "CLUSTERED" && check.kind != "NONCLUSTERED") {
+		return Plan{}, ErrIdentity
+	}
+	kind := check.kind
+	if !e.CompactChecks {
+		id, pk, err := tidbPhysical(ctx, q, t)
+		if err != nil || id != t.TableID || pk != kind {
+			return Plan{}, sessionError(ctx, ErrIdentity)
+		}
 	}
 	var visible, fk, trigger int
-	if q.QueryRowContext(ctx, tidbSafetySQL, grantee, t.Table, t.Schema, t.Schema, t.Table).Scan(&visible, &fk, &trigger) != nil || visible != 1 || fk != 0 || trigger != 0 {
+	if q.QueryRowContext(ctx, tidbSafetySQL, check.grantee, t.Table, t.Schema, t.Schema, t.Table).Scan(&visible, &fk, &trigger) != nil || visible != 1 || fk != 0 || trigger != 0 {
 		return Plan{}, sessionError(ctx, ErrStructure)
 	}
 	clustered := kind == "CLUSTERED"
@@ -205,8 +211,11 @@ func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) (int, error) {
 	return n, nil
 }
 
-func tidbHigh(ctx context.Context, q mysqlQuery, base Plan) ([][]byte, error) {
-	highSQL := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + tidbColumns(base, "") + " FROM " + tidbSource(base) + " ORDER BY " + tidbColumns(base, " DESC") + " LIMIT 1"
+func tidbHigh(ctx context.Context, q mysqlQuery, base Plan, budget time.Duration) ([][]byte, error) {
+	if budget == 0 {
+		budget = 3 * time.Second
+	}
+	highSQL := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ ", budget.Milliseconds()) + tidbColumns(base, "") + " FROM " + tidbSource(base) + " ORDER BY " + tidbColumns(base, " DESC") + " LIMIT 1"
 	high, err := tidbScan(q.QueryRowContext(ctx, highSQL), base)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -219,51 +228,50 @@ func tidbHigh(ctx context.Context, q mysqlQuery, base Plan) ([][]byte, error) {
 
 // Plan samples ISO columns, freezes the upper handle and runs a bounded
 // count. Never recalculate the upper handle when resuming an existing run.
-func (TiDBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequest) (TiDBPlan, error) {
-	return planTiDB(ctx, c, s, count, 0)
+func (e TiDBEngine) Plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequest) (TiDBPlan, error) {
+	return e.plan(ctx, c, s, count, TiDBPreview{})
 }
 
 // PlanWithISOPrefix limits ISO inspection by physical rows, never matches.
 // An incomplete prefix is only a lower bound, including when it yields zero.
 // The execution cursor always starts before the prefix.
-func (TiDBEngine) PlanWithISOPrefix(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, rows int) (TiDBPlan, error) {
+func (e TiDBEngine) PlanWithISOPrefix(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, rows int) (TiDBPlan, error) {
 	if rows < 1 || rows > 5000 {
 		return TiDBPlan{}, ErrBudget
 	}
-	return planTiDB(ctx, c, s, count, rows)
+	return e.plan(ctx, c, s, count, TiDBPreview{PrefixRows: rows})
 }
 
 func singleISOHandle(p Plan) bool {
 	return tidbISO(p) && p.Index == "PRIMARY" && len(p.PK) == 1 && mysqlIntegerBits(p.PK[0].SQLType) > 0 && !p.Spec.RequireFullBatch
 }
 
-func planTiDB(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, prefix int) (TiDBPlan, error) {
+func (e TiDBEngine) plan(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	prefix := preview.PrefixRows
 	if ctx == nil || c == nil || !tidbValidSpec(s) || count.Cap < 1 || count.Cap > 1_000_000_000 || count.Timeout <= 0 {
 		return TiDBPlan{}, ErrPlan
 	}
 	op, cancel := context.WithTimeout(ctx, count.Timeout)
 	defer cancel()
-	session, grantee, err := tidbIdentity(op, c, s.Target)
+	session, check, err := e.identity(op, c, s.Target)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
 	s.Target = session.Target
-	base, err := tidbShape(op, c, s, grantee)
+	base, err := e.shape(op, c, s, check)
+	if err != nil {
+		return TiDBPlan{}, err
+	}
+	verified, err := preview.verified(op, session.ConnectionID, base)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
 	if base.Spec.TiDBScan != nil {
-		return planTiDBScan(op, c, base, count, prefix)
-	}
-	if tidbISO(base) {
-		if _, err = tidbSampleISO(op, c, base); err != nil {
-			return TiDBPlan{}, err
-		}
+		return planTiDBScan(op, c, base, count, preview, verified)
 	}
 	p := TiDBPlan{Plan: base}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	p.HighKey, err = tidbHigh(op, c, base)
-	if err != nil {
+	if err := preview.bounds(op, c, &p, nil, verified); err != nil {
 		return p, err
 	}
 	if p.HighKey != nil {
