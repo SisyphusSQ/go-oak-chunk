@@ -295,3 +295,25 @@ physical ID and handle kind within one validation on one connection.
 No observation carries over to another validation. Each write still
 requires the locked date checks, metadata checks and controller fences.
 The zero values preserve the existing query paths and encoding.
+
+### Initial date pages and graceful shutdown
+
+A new grouped plan with `GroupDatePrefix` can set
+`spec.TiDBScan.FirstPageReadTimeout = 5 * time.Second`. Each group starts
+with a nonlocking date page that may scan an empty historical range.
+Use a positive whole number of milliseconds up to five seconds. Zero
+preserves the original encoding, three-second SQL hint and caller budget.
+The preview deadline still bounds the entire plan. During execution the
+shorter statement limit wins. Continuations, date-leading scans, EXPLAIN
+budgets, row locks and DELETE keep their previous limits. Keep a serialized
+plan unchanged when resuming it.
+
+A controller supplying `ReadSelectContext() context.Context` can also
+implement `TiDBReadDrainCause() error`. Return a stable, distinct comparable
+shutdown sentinel and use it as the exact cancellation cause of the read
+signal. Keep the parent cancelable for a hard stop. On this signal, an
+automatic TiDB read already in the driver has up to one second to return
+within the existing deadlines. Its result cannot advance the cursor or
+start another batch. A joined error or a different cancellation has no
+grace period. A useful session still requires the normal release checks.
+A drain signal alone provides no evidence of a stopped writer or a commit.

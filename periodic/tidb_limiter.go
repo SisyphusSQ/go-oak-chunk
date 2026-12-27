@@ -19,6 +19,9 @@ func (s *TiDBScan) valid() bool {
 	if d := s.GroupReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 || d > 0 && s.GroupIndex == "" {
 		return false
 	}
+	if d := s.FirstPageReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 || d > 0 && !s.GroupDatePrefix {
+		return false
+	}
 	if s.RowsPerSec < 1 || s.RowsPerSec > 100000 || s.RequestsPerSec < 1 || s.RequestsPerSec > 1000 || s.PageRows < 1 || s.PageRows > 5000 {
 		return false
 	}
@@ -91,12 +94,32 @@ func (l *tidbLimiter) doWithin(ctx context.Context, explain bool, limit time.Dur
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	op, cancel := context.WithTimeout(ctx, limit)
+	op, cancel, signal := tidbReadOperation(ctx, limit)
 	defer cancel()
+	if signal != nil && signal.Err() != nil {
+		return signal.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := op.Err(); err != nil {
+		return err
+	}
 	start := time.Now()
 	n, err := fn(op)
-	if op.Err() != nil {
-		err = op.Err()
+	if stopped := op.Err(); stopped != nil {
+		// Do not turn a simultaneous driver failure into a clean shutdown.
+		if err == nil || signal == nil || signal.Err() == nil {
+			err = stopped
+		} else if !errors.Is(err, stopped) {
+			err = errors.Join(err, stopped)
+		}
+	} else if err == nil && signal != nil {
+		// A successful, drained read cannot advance the cursor or admit a batch.
+		err = signal.Err()
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
 	l.account(start, time.Since(start), n, explain, err)
 	l.report()

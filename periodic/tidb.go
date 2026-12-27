@@ -51,6 +51,10 @@ type TiDBScan struct {
 	// GroupReadTimeout applies to nonlocking group discovery only, inside
 	// the existing probe or run budget. Zero keeps the 3s query hint.
 	GroupReadTimeout time.Duration `json:",omitempty"`
+	// FirstPageReadTimeout only bounds the initial nonlocking date page
+	// within each group. Zero keeps the three-second SQL hint and the
+	// regular statement budget. No effect on locking reads or writes.
+	FirstPageReadTimeout time.Duration `json:",omitempty"`
 }
 
 type TiDBGroupColumn struct {

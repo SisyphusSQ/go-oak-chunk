@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A date prefix does not depend on the types or the order of equal-date
@@ -107,6 +108,13 @@ func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGrou
 	return tidbGroupQuery{stmt, args, "[" + floor + "," + strconv.Quote(cutoff) + ")"}
 }
 
+func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
+	if pos.id == nil && len(p.GroupColumns) == 2 && p.datePrefix() {
+		return p.Spec.TiDBScan.FirstPageReadTimeout
+	}
+	return 0
+}
+
 // Equal dates are deliberately inclusive. A committed page removes its
 // locked rows before a successor is read. A tie can span any number of
 // pages, including a checkpoint. Only an empty range closes the group.
@@ -123,6 +131,10 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any) tidbGroup
 	cutoff := tidbCutoff(p.Plan)
 	pred += " AND " + date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
-	stmt := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + group + ", " + date + " LIMIT ?"
+	hint := "3000"
+	if d := p.firstPageReadTimeout(pos); d > 0 {
+		hint = strconv.FormatInt(d.Milliseconds(), 10)
+	}
+	stmt := "SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ " + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + group + ", " + date + " LIMIT ?"
 	return tidbGroupQuery{stmt, args, "[" + g + " " + floor + "," + g + " " + strconv.Quote(cutoff) + ")"}
 }
