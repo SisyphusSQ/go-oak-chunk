@@ -63,7 +63,6 @@ type obTurn struct {
 	cold, readObserved, preparedOK               bool
 	preparedAt, receivedAt, beginReady           time.Time
 	beginWait, receiveWait, readyWait, issueWait time.Duration
-	receiptOverlap, permitOverlap                time.Duration
 	queued, permit                               time.Duration
 	op                                           context.Context
 	cancel                                       context.CancelFunc
@@ -922,7 +921,11 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			return p.resumeBudget(ctx, p.recordLockWait(jobs))
 		}
 		if permitDelay > 0 {
-			p.resetWidth(p.width-1, "permit_budget", permitDelay)
+			reason := "permit_budget"
+			if permitDelay > p.lastPermit.end.Sub(p.lastPermit.start) {
+				reason = "ledger_budget"
+			}
+			p.resetWidth(p.width-1, reason, permitDelay)
 		} else {
 			p.reduceWidth()
 		}

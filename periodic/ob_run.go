@@ -355,6 +355,8 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
+	receiptOverlap, permitOverlap time.Duration // completed ledger I/O while queued after preparation
+
 	tableLoad          string
 	deleteLoad         string
 	deleteActive       int

@@ -229,15 +229,17 @@ func (l *obSQLLoad) trackDelete(j *obJob) func() {
 }
 
 // permitBudgetDelay classifies a confirmed no-write refresh. It never
-// authorizes a retry. A single slow registration must explain the entire
+// authorizes a retry. A single registration wave must explain the entire
 // suffix, with time still left when the budget guard declined dispatch.
+// Count only serial ledger callbacks after each transaction was prepared.
 func (p *obPipeline) permitBudgetDelay(jobs []obJob, aged []*obJob) time.Duration {
 	if p.feedbackTarget == 0 || p.recovery == nil || p.width < 5 || p.groupRecovery || p.recovery.streak != 0 ||
 		p.feedback.pressure != obNoPressure || p.feedback.cooldown != 0 || len(aged) == 0 || len(jobs) > len(p.issued) {
 		return 0
 	}
 	cost := p.lastPermit.end.Sub(p.lastPermit.start)
-	if cost < 500*time.Millisecond {
+	measured := cost
+	if cost < 150*time.Millisecond {
 		return 0
 	}
 	for i := range jobs {
@@ -254,7 +256,7 @@ func (p *obPipeline) permitBudgetDelay(jobs []obJob, aged []*obJob) time.Duratio
 		if !j.registeredBudgetJob() || j.effect != NoWrite || j.deleteStarted || j.commitAttempted ||
 			j.lockWait || j.phase != "guard" || j.trace.registered != p.lastPermit.end ||
 			j.beginRequested.IsZero() || j.beginRequested.After(p.lastPermit.start) ||
-			j.remaining <= 0 || j.reserve <= 0 || j.remaining+cost <= j.reserve+100*time.Millisecond {
+			j.remaining <= 0 || j.reserve <= 0 {
 			return 0
 		}
 		// A common guard can reject the whole wave, or an ordered
@@ -276,14 +278,23 @@ func (p *obPipeline) permitBudgetDelay(jobs []obJob, aged []*obJob) time.Duratio
 			return 0
 		}
 		direct = direct || short
-		// Require registration to dominate transaction age, not just overlap
-		// a slow preparation, route check or ordered dispatch wait.
-		if at.Sub(j.beginRequested) > 2*cost {
-			return 0
+		// Preserve the permit-only path. For a split delay the earlier
+		// hooks are disjoint and end before this registration. Never credit
+		// the whole queue, a sibling's wait, preparation or route checks.
+		age := at.Sub(j.beginRequested)
+		explains := func(d time.Duration) bool {
+			return d >= 500*time.Millisecond && age <= 2*d && j.remaining+d > j.reserve+100*time.Millisecond
+		}
+		if !explains(cost) {
+			prior := j.receiptOverlap + j.permitOverlap
+			if prior <= 0 || prior > p.lastPermit.start.Sub(j.beginRequested) || !explains(cost+prior) {
+				return 0
+			}
+			measured = max(measured, cost+prior)
 		}
 	}
 	if !direct {
 		return 0
 	}
-	return cost
+	return measured
 }

@@ -134,6 +134,15 @@ func (p *obPipeline) groupBeforeBegin(ctx context.Context) {
 	wait := min(cost/12, 10*time.Millisecond)
 	if p.alignBeforeBegin() {
 		wait = min(cost/6, 25*time.Millisecond)
+		// A measured candidate read can outlast the fixed grace. Only
+		// wait for a peer that can plausibly join inside one third of the
+		// cheaper hook. No transaction or permit is held by these readers.
+		w := p.feedback.window
+		candidate := w.stages.candidate / time.Duration(w.batches)
+		bound := min(cost/3, 45*time.Millisecond)
+		if candidate > wait && candidate <= bound {
+			wait = min(bound, candidate+5*time.Millisecond)
+		}
 	} else if len(p.beforeBegin) > 1 {
 		return
 	}
@@ -163,8 +172,11 @@ func (p *obPipeline) groupBeforeBegin(ctx context.Context) {
 // Only spend more grace when this hook has averaged at most two
 // batches per call and registration is competing with BEGIN for time.
 func (p *obPipeline) fragmentedWaves(receipt bool) bool {
-	w := p.feedback.window
-	if !w.hasHeadroom(p.width) || w.batches < int64(2*p.width) ||
+	return p.feedback.window.fragmented(p.width, receipt)
+}
+
+func (w *obFeedbackWindow) fragmented(width int, receipt bool) bool {
+	if !w.hasHeadroom(width) || w.batches < int64(2*width) ||
 		w.stages.beginWait/time.Duration(w.batches) < 80*time.Millisecond {
 		return false
 	}
