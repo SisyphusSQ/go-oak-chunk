@@ -335,6 +335,16 @@ func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
 	return keys, tidbScope{" AND " + pred, args}, nil
 }
 
+// TiDB can reuse the preceding hidden handle for a single-key read
+// or delete. Decide independently for each statement: after a locked
+// date check a multi-key page can have only one eligible handle.
+func tidbHandleHint(p Plan, n int) string {
+	if p.Index == "_tidb_rowid" && n == 1 {
+		return "/*+ IGNORE_PLAN_CACHE() */ "
+	}
+	return ""
+}
+
 func tidbLock(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, scope tidbScope) ([]Cursor, error) {
 	eligible, _, _, err := tidbLockWithDiag(ctx, tx, p, page, scope, time.Now())
 	return eligible, err
@@ -345,7 +355,7 @@ func tidbLockWithDiag(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, sc
 	if err != nil {
 		return nil, BatchDiagnostic{}, 0, err
 	}
-	cols := tidbColumns(p, "")
+	cols := tidbHandleHint(p, len(page)) + tidbColumns(p, "")
 	iso := tidbISO(p)
 	if iso {
 		cols += ", " + quoted(p.Time.Name)
@@ -424,7 +434,7 @@ func tidbDeleteWithDiag(ctx context.Context, tx *sql.Tx, p Plan, eligible []Curs
 		return 0, BatchDiagnostic{}, 0, err
 	}
 	pred, bound := tidbTimePredicate(p)
-	stmt := "DELETE FROM " + pageTable(p) + " WHERE " + pred + clause + scope.clause + " AND " + in
+	stmt := "DELETE " + tidbHandleHint(p, len(eligible)) + "FROM " + pageTable(p) + " WHERE " + pred + clause + scope.clause + " AND " + in
 	args := append([]any{bound}, filter...)
 	args = append(args, scope.args...)
 	args = append(args, keys...)

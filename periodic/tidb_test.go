@@ -194,6 +194,9 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 		}
 		return mysqlRows("n", []driver.Value{int64(2)}), nil
 	case strings.HasSuffix(q, "FOR UPDATE"):
+		if want := f.hidden && len(a) == 2; strings.Contains(q, "IGNORE_PLAN_CACHE()") != want {
+			f.t.Fatalf("unexpected locking hint: %s", q)
+		}
 		f.events = append(f.events, "lock")
 		if f.hidden || f.single {
 			return mysqlRows("_tidb_rowid,ts", f.locked[f.reads-1]...), nil
@@ -286,6 +289,12 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 func (f *tidbFixture) exec(q string, a []driver.NamedValue) (driver.Result, error) {
 	f.events = append(f.events, "delete")
 	f.writes++
+	if f.hidden && a[len(a)-1].Value == int64(1) {
+		if !strings.HasPrefix(q, "DELETE /*+ IGNORE_PLAN_CACHE() */ FROM ") {
+			f.t.Fatalf("single hidden handle reused a delete plan: %s", q)
+		}
+		q = strings.Replace(q, "/*+ IGNORE_PLAN_CACHE() */ ", "", 1)
+	}
 	if f.timeType == "bigint(20)" {
 		if !f.trx || !strings.HasPrefix(q, "DELETE FROM `app`.`events` WHERE `ts` > 0 AND `ts` < ? AND `tag` = ?") || a[1].Value != int64(42) || !strings.HasSuffix(q, " LIMIT ?") {
 			f.t.Fatal(q, a)
@@ -373,6 +382,21 @@ func TestTiDBCompositeCheckpoint(t *testing.T) {
 	n = 10
 	out, err = f.runner().Run(context.Background())
 	if err != nil || out.Reason != oak.ControlledExhausted || out.ConfirmedRows != 2 || f.high != 1 || f.writes != 2 || f.receipts != 2 {
+		t.Fatal(out, err, f.events)
+	}
+}
+
+func TestTiDBHiddenHandleShrinkingPage(t *testing.T) {
+	f := newTiDBFixture(t)
+	f.iso, f.hidden = true, true
+	f.pages = [][][]driver.Value{{{"-1"}, {"9"}}}
+	f.locked = [][][]driver.Value{{{"-1", "2026-01-02"}, {"9", "2026-01-01"}}}
+	if err := f.setup(); err != nil {
+		t.Fatal(err)
+	}
+	f.req.Remaining.BatchSize = 2
+	out, err := f.runner().Run(context.Background())
+	if err != nil || out.ConfirmedRows != 1 || f.writes != 1 || f.receipts != 1 || f.commits != 1 {
 		t.Fatal(out, err, f.events)
 	}
 }
