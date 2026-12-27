@@ -110,21 +110,41 @@ func (p *obPipeline) groupDeadline(first time.Time, wait time.Duration) time.Tim
 	return until
 }
 
-// One reader just missed its peer. A short wait before BEGIN can avoid
-// serializing the peer behind an entire registration. No open preparation,
-// gap or ready hook can be delayed here. Stop at the very first event.
+// Refill slots from a settled prefix before granting BEGIN to waiting
+// readers. This gives the next candidate a chance to share registration,
+// without opening a transaction or allocating a provisional batch.
+func (p *obPipeline) alignBeforeBegin() bool {
+	return p.width >= 6 && p.allowSparseGrouping() && p.fragmentedWaves(false) &&
+		p.lastPermit.end.Sub(p.lastPermit.start) >= 150*time.Millisecond &&
+		p.lastReceipts[1].end.Sub(p.lastReceipts[1].start) >= 96*time.Millisecond
+}
+
+// No open preparation, gap or ready hook can be delayed here. Stop at
+// the first event. A pair can wait only with measured permit fragmentation.
 func (p *obPipeline) groupBeforeBegin(ctx context.Context) {
-	if len(p.beforeBegin) != 1 || p.preparing != 0 || len(p.ready) != 0 ||
+	if len(p.beforeBegin) == 0 || len(p.beforeBegin) > 2 || p.preparing != 0 || len(p.ready) != 0 ||
 		p.running <= len(p.issued) || p.flushable() || p.receiptGap() ||
 		!p.allowSparseGrouping() || p.preparationStopped(ctx) {
 		return
 	}
-	t := p.beforeBegin[0]
 	cost := min(p.lastPermit.end.Sub(p.lastPermit.start), p.lastReceipts[1].end.Sub(p.lastReceipts[1].start))
-	if cost < 96*time.Millisecond || t.throttle > 0 || t.gapRead || !t.catalog.IsZero() {
+	if cost < 96*time.Millisecond {
 		return
 	}
-	until := p.groupDeadline(t.beginReady, min(cost/12, 10*time.Millisecond))
+	wait := min(cost/12, 10*time.Millisecond)
+	if p.alignBeforeBegin() {
+		wait = min(cost/6, 25*time.Millisecond)
+	} else if len(p.beforeBegin) > 1 {
+		return
+	}
+	first := p.beforeBegin[0].beginReady
+	for _, t := range p.beforeBegin {
+		if t.throttle > 0 || t.gapRead || !t.catalog.IsZero() {
+			return
+		}
+		first = minDeadline(first, t.beginReady)
+	}
+	until := p.groupDeadline(first, wait)
 	if !time.Now().Before(until) {
 		return
 	}

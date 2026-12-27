@@ -350,19 +350,28 @@ and ordering gaps still apply across windows.
   two consecutive degradations, subject to the bounded hold below.
   Keep a stable baseline at the ceiling
   through gradual slowdowns. After either soft reduction, record target
-  hits but suppress changes at the next two window ends.
+  hits during two full cooldown windows. At six or seven, the second
+  window may probe one slot higher (`recover_probe`) if both are
+  below goal but at least 90% of it and the second gains at least 3%
+  without a relative cost rise. Both require mean below 1125 ms, p95
+  below 1650 ms, average active calls at most 75% of width and no
+  throttle wait. Apply the normal probe checks against the second
+  window. Otherwise stay at this width through both windows.
 - At seven or eight slots, a clean window with at least 90% of the
   effective goal, mean DELETE below 1125 ms and p95 below 1800 ms can
-  delay a latency-based reduction by **one** complete window:
+  delay a latency-based reduction for a bounded recheck.
   - On the first costly probe result, require the pre-probe rate to
     have reached 90% too and reject a throughput loss greater than 5%
     immediately. Otherwise hold (`probe_hold_latency`) and recheck against that
     original rate and latency. Require the normal 3% or 5% gain or a
     target hit. Never combine this with small-gain confirmation.
   - At a width that reached the goal, hold on the second consecutive
-    degradation (`hold_latency`). A third consecutive degradation
-    reduces width even if throughput remains near the goal. A width
-    held only because it reached the writer ceiling does not qualify.
+    degradation (`hold_latency`). A third normally reduces width.
+    Allow one last hold (`hold_steady`) only if the second and third
+    windows both reach 95% of goal, have spare capacity as above,
+    and the third loses at most 2% against the second without a
+    relative cost rise. A fourth consecutive degradation backs off.
+    Neither a probe nor a ceiling alone qualifies for this extra hold.
 - At six slots that previously reached the goal, allow the same
   single `hold_latency` on a second degradation only at 90% of goal
   or better with mean below 1125 ms, p95 below 1650 ms, average active
@@ -378,10 +387,26 @@ and ordering gaps still apply across windows.
   1125 ms and p95 below 1800 ms). The same recheck applies whether
   latency rose or the gain was simply too small.
   Keep the original reference and require a normal gain
-  or target hit next. All latency holds share one allowance, use the
+  or target hit next. All probe holds share one allowance, use the
   shorter grouping wait and preserve the approved rate and time budgets.
 - Hard pressure takes priority. Keep V3 halving and discard feedback
   history immediately. Never count drain receipts toward growth.
+- A single slow permit can consume the transaction budget before any
+  DELETE in the released suffix. After durable no-write release and
+  controller confirmation, `permit_budget` reduces width by one above
+  four slots. The latest registration must take at least 500 ms,
+  account for at least half of every affected transaction's age and
+  explain at least one direct shortfall with over 100 ms to spare.
+  All must have positive time left. A sibling with sufficient budget
+  must have rolled back at the same wave guard (peer_budget) or
+  followed the immediately preceding refused dispatch in that wave.
+  Check receipt gaps only between committed writers. An early
+  no-write rollback has no commit receipt. Keep all rollback, guard,
+  cache invalidation, backoff and recovery limits. Use normal hard
+  backoff on another incident before a full window, during pressure
+  or cooldown, on slow DELETE, commit receipt gaps, timeouts,
+  post-write failures or ambiguous timing.
+  A failed confirmation still stops the run.
 
 For a sparse prefix (one or two ready permits or contiguous receipts)
 and estimated callback cost at least 96 ms, V4 allows up to 1/4 of
@@ -400,7 +425,12 @@ Two further optimizations use those same width and pressure gates.
   10 ms from readiness. Both calls must have taken at least 96 ms.
   Skip gap reads, catalog rechecks, active preparations, ready hooks
   and receipt gaps. The first event ends the wait. This delay is
-  included in `begin_wait`.
+  included in `begin_wait`. With fragmented permit groups as defined
+  below, at least six slots and a last permit of at least 150 ms,
+  refill free read slots after settlement before granting BEGIN to
+  one or two waiting readers. Allow up to 1/6 of the cheaper callback,
+  capped at 25 ms from the oldest readiness. Always verify the pinned
+  transaction before registration and recheck binding before DELETE.
 - For a sparse permit or receipt group, allow up to 1/3 of callback
   cost, capped at 50 ms, when that hook averages at most two batches
   per group in the window. Require at least twice the width in
@@ -451,7 +481,8 @@ No SQL, keys, connection details or raw errors are included.
   reductions and a nonempty final partial window use `complete=false`.
   The triggering prefix is excluded from clean samples. `trigger_us`
   records the slow DELETE, receipt gap or recovered statement duration
-  when available. For a drain, this is the longest eligible lock wait.
+  when available. For `permit_budget` it records registration duration.
+  For a lock-wait drain it records the longest eligible lock wait.
   Partial windows shorter than 1 ms report zero rate. Use only complete
   windows to assess sustained throughput. Partial and warm-up samples
   are not run totals.
@@ -544,7 +575,7 @@ A failed wave stops new dispatch and drains existing work. The controller must r
 - After installing Delete Budget V1 and Mixed Recovery V1, an independent proxy runner may opt in with `SetPartitionRollbackProofV1(OBConfirmRecovery) bool`. The caller must use a 5 s statement budget. With verified 8 s transaction and idle limits, the single post-DELETE proof may finish up to 2 s beyond the statement deadline, leaving at least 1 s for rollback. The proof must start before the original deadline. Caller cancellation and any earlier hard deadline still apply. Only this proof gets the extra time. A late result requires a successful rollback before the session limit. Never repeat a failed query, reissue the same batch, or allow a late COMMIT.
 - The new callback attests an ordered group containing a direct DELETE 4012 rollback and a commit-budget rollback or a verified NoWrite suffix. It can include confirmed commits. If the timeout interrupts a concurrent registration, the coordinator must finish that registration and receive an explicit rollback for every permit in the unsent suffix. A peer stop alone is insufficient. Budget-only suffixes on a nonterminal 4012 still use Mixed Recovery V1. Require a distinct partition per batch, all receipts, the same recovery sequence, and exact confirmed and issued watermarks. A restart uses both retry budgets and one backoff. On exhaustion each 4012 must have a terminal receipt, budget rollbacks keep their ordinary receipts, and the callback receives `limit="terminal"`. Stop with `ErrWrite` and the first terminal 4012. Missing evidence, a failed probe, transport loss or an uncertain rollback still fences recovery.
 - Only the dispatch decisions are ordered. Prechecks and writes may overlap. After a refusal, the affected batch and subsequent permits form a no-write suffix. Verify all rollbacks and settle the earlier receipts first. Record each no-write receipt in issue order, without advancing its cursor. A lost acknowledgement freezes the gap and suffix. Without the recovery V1 extension, allow one fresh selection with a new permit and batch number. A second fully acknowledged no-write refusal returns ErrOBTransactionBudget with guard / NoWrite / Durable. Existing earlier commit-budget failures keep their own disposition.
-- Independent writers back off 250 ms before a single refresh or use the bounded V1 backoff. After budget recovery, halve active slots down to two or the original width if smaller. Add one slot after eight acknowledged batches per active slot, up to the approved width. Neither row limits nor rate limits increase.
+- Independent writers back off 250 ms before a single refresh or use the bounded V1 backoff. After budget recovery, halve active slots down to two or the original width if smaller, except for the V4 permit-only case above. Without V4, add one slot after eight acknowledged batches per active slot up to the pacing ceiling. V4 uses feedback windows for growth. Neither row limits nor rate limits increase.
 - Independent controllers can install `SetPartitionDispatchGuardV1() bool` before Run to guard attempts without ReleaseAgedBatch, including takeover. This mode stops on refusal and leaves reservations for reconciliation. It cannot authorize recovery.
 
 - After DELETE, verify the registered backend and any proxy binding before accepting any outcome. The coordinator reports this time as `post_delete_route`. Before COMMIT the writer checks the remaining transaction, idle and statement budgets including BEGIN latency and the operation deadline. It rolls back when no more than 10% of the tightest limit (capped at 100 ms) remains. Lost connection, unverified route, failed rollback and ambiguous commit all keep the reservation frozen.

@@ -24,6 +24,7 @@ type obFeedback struct {
 	held       obPerformance
 	missed     bool
 	pressure   obFeedbackPressure
+	recent     obPerformance // previous eligible hold or cooldown window only
 }
 
 type obFeedbackPressure uint8
@@ -32,6 +33,7 @@ const (
 	obNoPressure obFeedbackPressure = iota
 	obFirstPressure
 	obLatencyHold
+	obSteadyHold
 )
 
 type obPerformance struct {
@@ -250,9 +252,16 @@ func (f *obFeedback) holdTarget(width int, current obPerformance) (int, string) 
 	return width, "target"
 }
 
+// Compare adjacent full windows, independently of the (possibly bursty)
+// target reference. Missing utilization or a rate wait invalidates the pair.
+func (f *obFeedback) spareCapacity(width int, m obPerformance, goal float64) bool {
+	return width >= 6 && f.window.hasHeadroom(width) && m.rate >= goal*obHoldFraction &&
+		m.mean > 0 && m.mean < obSlowDelete/2 && m.p95 > 0 && m.p95 < obProbeTailLimit
+}
+
 func (f *obFeedback) decide(width, limit int, current obPerformance, goal float64) (int, string) {
-	pressure := f.pressure
-	f.pressure = obNoPressure
+	pressure, recent := f.pressure, f.recent
+	f.pressure, f.recent = obNoPressure, obPerformance{}
 	previous, confirming := f.probe, f.confirming
 	f.probe, f.confirming = obPerformance{}, false
 	cooling := f.cooldown > 0
@@ -269,6 +278,17 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		return f.holdTarget(width, current)
 	}
 	if cooling {
+		// Only probe at the end of the second clean cooldown window. The
+		// next slot still has to beat this reference under normal probe rules.
+		if width < limit && f.spareCapacity(width, current, goal) {
+			if f.cooldown == 0 && recent.rate > 0 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent) {
+				*f = obFeedback{probe: current}
+				return width + 1, "recover_probe"
+			}
+			if f.cooldown > 0 {
+				f.recent = current
+			}
+		}
 		return width, "cooldown"
 	}
 
@@ -313,10 +333,20 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	if f.held.rate > 0 && current.rate < f.held.rate*0.95 && current.slowerThan(f.held) {
 		if pressure != obNoPressure && width > 4 {
 			// A single exceptional target hit can overstate the loss.
-			// Keep that baseline, but bound the wait to one extra window.
+			// Keep that baseline and bound both holds.
 			if pressure == obFirstPressure && f.held.rate >= goal && f.holdDegradation(width, current, goal) {
 				f.pressure = obLatencyHold
+				if width >= 7 && current.rate >= goal*0.95 && f.spareCapacity(width, current, goal) {
+					f.recent = current
+				}
 				return width, "hold_latency"
+			}
+			// A short plateau near target can still look slow relative to one
+			// exceptional peak. Allow exactly one extra window, never on a probe.
+			if pressure == obLatencyHold && width >= 7 && recent.rate > 0 &&
+				current.rate >= max(goal*0.95, recent.rate*0.98) && !current.slowerThan(recent) && f.spareCapacity(width, current, goal) {
+				f.pressure = obSteadyHold
+				return width, "hold_steady"
 			}
 			return f.backOff(width), "sustained_pressure"
 		}

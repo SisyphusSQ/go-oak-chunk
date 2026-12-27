@@ -227,3 +227,63 @@ func (l *obSQLLoad) trackDelete(j *obJob) func() {
 		}
 	}
 }
+
+// permitBudgetDelay classifies a confirmed no-write refresh. It never
+// authorizes a retry. A single slow registration must explain the entire
+// suffix, with time still left when the budget guard declined dispatch.
+func (p *obPipeline) permitBudgetDelay(jobs []obJob, aged []*obJob) time.Duration {
+	if p.feedbackTarget == 0 || p.recovery == nil || p.width < 5 || p.groupRecovery || p.recovery.streak != 0 ||
+		p.feedback.pressure != obNoPressure || p.feedback.cooldown != 0 || len(aged) == 0 || len(jobs) > len(p.issued) {
+		return 0
+	}
+	cost := p.lastPermit.end.Sub(p.lastPermit.start)
+	if cost < 500*time.Millisecond {
+		return 0
+	}
+	for i := range jobs {
+		j := &jobs[i]
+		// splitOBDispatch removed the rolled-back suffix from jobs.
+		// Its early exit cannot create a gap between commit receipts.
+		if j.effect != Committed || j.err != nil || j.lockWait || j.deleteDiag.Elapsed >= obSlowDelete ||
+			p.issued[i].receiptOrder >= obReceiptGapLimit {
+			return 0
+		}
+	}
+	direct := false
+	for i, j := range aged {
+		if !j.registeredBudgetJob() || j.effect != NoWrite || j.deleteStarted || j.commitAttempted ||
+			j.lockWait || j.phase != "guard" || j.trace.registered != p.lastPermit.end ||
+			j.beginRequested.IsZero() || j.beginRequested.After(p.lastPermit.start) ||
+			j.remaining <= 0 || j.reserve <= 0 || j.remaining+cost <= j.reserve+100*time.Millisecond {
+			return 0
+		}
+		// A common guard can reject the whole wave, or an ordered
+		// dispatch can follow a rejected gate. Neither is evidence of
+		// permit pressure without a direct shortfall in this same wave.
+		short := j.remaining <= j.reserve
+		at := j.trace.registered
+		switch {
+		case j.err == errOBDispatchBudget && !j.budgetAt.Before(at):
+			at = j.budgetAt
+			if !short && (i == 0 || j.previous == nil || !j.previous.aged || j.previous != aged[i-1].gate) {
+				return 0
+			}
+		case j.err == nil && p.agedByBudget && j.permitRolledBack && j.trace.point == "after_permit":
+			if short && j.trace.reason != "budget" || !short && j.trace.reason != "peer_budget" {
+				return 0
+			}
+		default:
+			return 0
+		}
+		direct = direct || short
+		// Require registration to dominate transaction age, not just overlap
+		// a slow preparation, route check or ordered dispatch wait.
+		if at.Sub(j.beginRequested) > 2*cost {
+			return 0
+		}
+	}
+	if !direct {
+		return 0
+	}
+	return cost
+}
