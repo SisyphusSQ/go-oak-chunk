@@ -93,6 +93,68 @@ func (p *obPipeline) sparseWave(receipt bool) bool {
 	return len(p.ready) < 3
 }
 
+func (p *obPipeline) allowSparseGrouping() bool {
+	return p.feedbackTarget > 0 && !p.groupRecovery &&
+		p.feedback.pressure == obNoPressure && p.feedback.cooldown == 0 &&
+		(p.width > 4 || p.width == p.widthLimit())
+}
+
+func (p *obPipeline) groupDeadline(first time.Time, wait time.Duration) time.Time {
+	until := first.Add(wait)
+	if !p.drainAt.IsZero() {
+		until = minDeadline(until, time.Now().Add(p.drainAt.Sub(p.currentTime())))
+	}
+	if w := p.req.Window; !w.Unlimited {
+		until = minDeadline(until, w.End)
+	}
+	return until
+}
+
+// One reader just missed its peer. A short wait before BEGIN can avoid
+// serializing the peer behind an entire registration. No open preparation,
+// gap or ready hook can be delayed here. Stop at the very first event.
+func (p *obPipeline) groupBeforeBegin(ctx context.Context) {
+	if len(p.beforeBegin) != 1 || p.preparing != 0 || len(p.ready) != 0 ||
+		p.running <= len(p.issued) || p.flushable() || p.receiptGap() ||
+		!p.allowSparseGrouping() || p.preparationStopped(ctx) {
+		return
+	}
+	t := p.beforeBegin[0]
+	cost := min(p.lastPermit.end.Sub(p.lastPermit.start), p.lastReceipts[1].end.Sub(p.lastReceipts[1].start))
+	if cost < 96*time.Millisecond || t.throttle > 0 || t.gapRead || !t.catalog.IsZero() {
+		return
+	}
+	until := p.groupDeadline(t.beginReady, min(cost/12, 10*time.Millisecond))
+	if !time.Now().Before(until) {
+		return
+	}
+	timer := time.NewTimer(time.Until(until))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	case <-p.readCtx.Done():
+	case peer := <-p.events:
+		p.accept(peer)
+		p.receiveReady()
+	}
+}
+
+// Only spend more grace when this hook has averaged at most two
+// batches per call and registration is competing with BEGIN for time.
+func (p *obPipeline) fragmentedWaves(receipt bool) bool {
+	w := p.feedback.window
+	if !w.hasHeadroom(p.width) || w.batches < int64(2*p.width) ||
+		w.stages.beginWait/time.Duration(w.batches) < 80*time.Millisecond {
+		return false
+	}
+	groups := w.permits
+	if receipt {
+		groups = w.receipts
+	}
+	return 2*int64(groups) >= w.batches
+}
+
 func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	if !p.grouping || p.halt.Load() || p.running == 0 || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
 		return
@@ -122,19 +184,17 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	// stretch for peers already in flight. Use the original anchor,
 	// budget the entire grace, and never renew it on another arrival.
 	baseWait := wait
-	if p.feedbackTarget > 0 && cost >= 96*time.Millisecond && !p.groupRecovery &&
-		p.feedback.pressure == obNoPressure && p.feedback.cooldown == 0 &&
-		(p.width > 4 || p.width == p.widthLimit()) && p.sparseWave(receipt) {
-		wait = min(cost/4, 40*time.Millisecond)
-	}
 	now := time.Now()
-	until := first.Add(wait)
-	if !p.drainAt.IsZero() {
-		until = minDeadline(until, now.Add(p.drainAt.Sub(p.currentTime())))
+	if cost >= 96*time.Millisecond && p.allowSparseGrouping() && p.sparseWave(receipt) {
+		wait = min(cost/4, 40*time.Millisecond)
+		if p.fragmentedWaves(receipt) {
+			extra := min(cost/3, 50*time.Millisecond)
+			if receipt || p.groupHasBudget(now, cost, extra) {
+				wait = extra
+			}
+		}
 	}
-	if w := p.req.Window; !w.Unlimited {
-		until = minDeadline(until, w.End)
-	}
+	until := p.groupDeadline(first, wait)
 	if !until.After(now) || p.halt.Load() || (!receipt && !p.groupHasBudget(now, cost, wait)) {
 		return
 	}

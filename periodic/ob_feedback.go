@@ -79,6 +79,24 @@ func (w *obFeedbackWindow) hasHeadroom(width int) bool {
 		4*w.activeSum <= 3*int64(width)*w.batches && w.stages.throttle == 0
 }
 
+// A productive 5 -> 6 step can test seven even just above a soft
+// target. Use the tighter confirmation tail bound in this band.
+// Never chase a token bucket ceiling or extend this to eight.
+func (p *obPipeline) canProbeSeven(w *obFeedbackWindow, m obPerformance) bool {
+	f := &p.feedback
+	goal := float64(p.feedbackTarget)
+	return p.width == 6 && p.widthLimit() >= 7 && !p.groupRecovery &&
+		f.probe.rate > 0 && !f.confirming && f.cooldown == 0 && f.pressure == obNoPressure &&
+		w.hasHeadroom(6) && m.cleanGain(f.probe) && m.p95 < obSlowDelete/2 &&
+		m.rate < 1.10*goal && m.rate < float64(p.req.Remaining.RowsPerSec) &&
+		p.feedbackTarget < p.req.Remaining.RowsPerSec
+}
+
+func (m obPerformance) cleanGain(previous obPerformance) bool {
+	return m.rate >= 1.10*previous.rate && m.mean < obSlowDelete/2 &&
+		m.p95 < obProbeTailLimit && !m.slowerThan(previous)
+}
+
 // Only shorten a clean, clearly productive upward probe, never a baseline,
 // confirmation, hold or cooldown. Check once, not after each lucky burst.
 func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) bool {
@@ -98,8 +116,10 @@ func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) boo
 		return false
 	}
 	m := w.performance(elapsed)
-	return m.rate >= 1.10*f.probe.rate && m.rate < float64(p.feedbackTarget)*obHoldFraction &&
-		m.mean < obSlowDelete/2 && m.p95 < obProbeTailLimit && !m.slowerThan(f.probe)
+	if m.rate >= float64(p.feedbackTarget)*obHoldFraction {
+		return p.canProbeSeven(w, m)
+	}
+	return m.cleanGain(f.probe)
 }
 
 // Only a successful ordered settlement reaches this point. Include all
@@ -124,14 +144,21 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 	if w.start.IsZero() {
 		w.start = now
 	} else if elapsed := now.Sub(w.start); p.feedbackDue(w, elapsed) {
-		p.groupRecovery = false
 		current := w.performance(elapsed)
 		goal := float64(p.feedbackTarget)
 		// Leave room for discrete batches at the token bucket ceiling only.
 		if p.feedbackTarget == p.req.Remaining.RowsPerSec {
 			goal *= 0.97
 		}
-		next, reason := f.decide(p.width, p.widthLimit(), current, goal)
+		var next int
+		var reason string
+		if current.rate >= goal && p.canProbeSeven(w, current) {
+			*f = obFeedback{probe: current}
+			next, reason = 7, "probe_headroom"
+		} else {
+			next, reason = f.decide(p.width, p.widthLimit(), current, goal)
+		}
+		p.groupRecovery = false
 		p.reportFeedback(w, now, obFeedbackEvent{next: next, reason: reason, complete: true})
 		if next != p.width {
 			p.width = next
@@ -184,6 +211,16 @@ func (m obPerformance) canHoldLatency(width int, goal float64) bool {
 		m.mean < obSlowDelete/2 && m.p95 < obSlowDelete*4/5
 }
 
+// Six only gets this grace after a target hit, never on an unproven
+// probe. Require spare DELETE capacity and the tighter probe tail bound.
+func (f *obFeedback) holdDegradation(width int, m obPerformance, goal float64) bool {
+	if width == 6 {
+		return f.window.hasHeadroom(width) && m.rate >= goal*obHoldFraction &&
+			m.mean < obSlowDelete/2 && m.p95 < obProbeTailLimit
+	}
+	return m.canHoldLatency(width, goal)
+}
+
 // Apply the same low-utilization test to both failed probes. Reducing
 // latency at equal throughput must not cost a window of confirmation.
 func (f *obFeedback) recheckReason(width int, previous, current obPerformance, goal float64, slower bool) string {
@@ -207,6 +244,12 @@ func (f *obFeedback) recheckReason(width int, previous, current obPerformance, g
 	return ""
 }
 
+func (f *obFeedback) holdTarget(width int, current obPerformance) (int, string) {
+	f.held = current
+	f.missed = false
+	return width, "target"
+}
+
 func (f *obFeedback) decide(width, limit int, current obPerformance, goal float64) (int, string) {
 	pressure := f.pressure
 	f.pressure = obNoPressure
@@ -216,10 +259,14 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	if cooling {
 		f.cooldown--
 	}
-	if current.rate >= goal {
-		f.held = current
-		f.missed = false
-		return width, "target"
+	// Only probe_headroom starts from a reference already at target.
+	// Keep comparing against six through any confirmation or recheck.
+	headroomProbe := width == 7 && previous.rate >= goal && previous.rate > 0
+	if headroomProbe && (current.mean >= obSlowDelete/2 || current.p95 >= obSlowDelete*4/5) {
+		return f.backOff(width), "probe_latency"
+	}
+	if current.rate >= goal && !headroomProbe {
+		return f.holdTarget(width, current)
 	}
 	if cooling {
 		return width, "cooldown"
@@ -255,6 +302,10 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 			}
 			return f.backOff(width), failure
 		}
+		if headroomProbe {
+			// An accepted gain over six already clears the goal. Stop at seven.
+			return f.holdTarget(width, current)
+		}
 	}
 
 	// After reaching the goal, distinguish a transient miss from a
@@ -263,7 +314,7 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		if pressure != obNoPressure && width > 4 {
 			// A single exceptional target hit can overstate the loss.
 			// Keep that baseline, but bound the wait to one extra window.
-			if pressure == obFirstPressure && f.held.rate >= goal && current.canHoldLatency(width, goal) {
+			if pressure == obFirstPressure && f.held.rate >= goal && f.holdDegradation(width, current, goal) {
 				f.pressure = obLatencyHold
 				return width, "hold_latency"
 			}
