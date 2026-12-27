@@ -18,6 +18,11 @@ type TiDBPreview struct {
 	// 8s, inside CountRequest.Timeout). On a high-end single integer ISO scan
 	// it also validates the sample in that one read when needed.
 	HighReadTimeout time.Duration
+	// GroupDiscoveryTimeout replaces the standard five-second aggregate
+	// probe budget for a fresh preview. Zero preserves TiDBScan.ProbeTimeout.
+	// Use whole milliseconds up to 10s. Individual statement limits, the
+	// enclosing count deadline and the serialized plan stay unchanged.
+	GroupDiscoveryTimeout time.Duration
 	// VerifyISO is called only for ISO columns, after the session, physical
 	// table, key, column and safety checks. True requires a verified successful
 	// sample for this exact target, schema and cleanup rule. The controller
@@ -41,6 +46,10 @@ type TiDBISOCheck struct {
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
 	if d := preview.HighReadTimeout; d < 0 || d > 8*time.Second || d%time.Millisecond != 0 || preview.PrefixRows < 0 || preview.PrefixRows > 5000 {
+		return TiDBPlan{}, ErrBudget
+	}
+	if d := preview.GroupDiscoveryTimeout; d != 0 && (d < 0 || d > 10*time.Second || d%time.Millisecond != 0 ||
+		s.TiDBScan == nil || s.TiDBScan.GroupIndex == "" || s.TiDBScan.ProbeTimeout != 5*time.Second) {
 		return TiDBPlan{}, ErrBudget
 	}
 	return e.plan(ctx, c, s, count, preview)

@@ -143,7 +143,7 @@ var errTiDBGroups = errors.New("periodic: TiDB group limit exceeded")
 // Probe the complete group cardinality before counting, even if the first
 // group alone meets the cap. Only eligibility failures allow a pre-bind
 // fallback. A query failure, identity error or timeout always ends preview.
-func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, prefix int) error {
+func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, preview TiDBPreview) error {
 	cfg := p.Spec.TiDBScan
 	if cfg.GroupIndex != "" {
 		candidate := *p
@@ -154,7 +154,11 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 		if !ok {
 			p.Fallback = "index_ineligible"
 		} else {
-			err = candidate.countGroups(ctx, c, l, capRows)
+			budget := cfg.ProbeTimeout
+			if preview.GroupDiscoveryTimeout != 0 {
+				budget = preview.GroupDiscoveryTimeout
+			}
+			err = candidate.countGroups(ctx, c, l, capRows, budget)
 			switch {
 			case err == nil:
 				*p = candidate
@@ -175,18 +179,19 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 		p.Count.State = "exact"
 		return nil
 	}
+	prefix := preview.PrefixRows
 	if prefix == 0 {
 		prefix = cfg.PageRows
 	}
 	return countISOPrefix(ctx, c, p, min(prefix, cfg.PageRows), capRows, l)
 }
 
-func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64) error {
+func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64, budget time.Duration) error {
 	if p.HighKey == nil {
 		p.Count.State = "exact"
 		return nil
 	}
-	probe, cancel := context.WithTimeout(ctx, p.Spec.TiDBScan.ProbeTimeout)
+	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	var groups []tidbPosition
 	var previous *tidbPosition
@@ -258,7 +263,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	if err := preview.bounds(ctx, c, &p, l, verified); err != nil {
 		return p, err
 	}
-	err := p.chooseScan(ctx, c, l, count.Cap, preview.PrefixRows)
+	err := p.chooseScan(ctx, c, l, count.Cap, preview)
 	if err != nil || ctx.Err() != nil {
 		p.Count.State = "unavailable"
 		if err == nil || errors.Is(err, ErrCandidate) {

@@ -47,6 +47,9 @@ func TestTiDBCompactPreviewLocal(t *testing.T) {
 				}
 				return true, nil
 			}}
+			if mode == "grouped" {
+				options.GroupDiscoveryTimeout = 10 * time.Second
+			}
 			plan := func() (TiDBPlan, error) {
 				return e.PlanWithPreview(ctx, c, s, CountRequest{Cap: 1, Timeout: 5 * time.Second}, options)
 			}

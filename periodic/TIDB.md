@@ -140,6 +140,18 @@ For 16 distinct non-null groups in a nullable column with no eligible rows, the 
 
 The last row exceeds the five-second probe deadline. It shows the modeled cost without cancellation. A real timeout stops preview. The example allows ten seconds for the complete preview, including session, catalog and collation checks. The five-second discovery budget shares that deadline. Each paced preview request defaults to a separate limit of at most three seconds. The optional primary read budget above applies only to nonlocking primary reads. Earlier caller deadlines and connection timeouts still apply. Measure actual request latency before choosing limits.
 
+For a fresh grouped plan with `TiDBScan.ProbeTimeout` set to five seconds,
+`TiDBPreview.GroupDiscoveryTimeout` optionally replaces that aggregate
+discovery limit. Use whole milliseconds up to ten seconds. Zero keeps the
+original setting. A custom shorter probe limit cannot be overridden.
+The total count deadline and any earlier caller deadline still cap all
+work, including paced waits, catalog checks and counting. For example,
+with a ten-second count budget, three seconds spent on earlier checks
+leave at most seven seconds for discovery and counting combined.
+Per-request timeouts, the group limit, ordered range checks and serialized
+plan stay unchanged. A timeout aborts the preview even after some groups
+were found.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
@@ -152,12 +164,14 @@ the following settings on new plans with an approved high-end scan.
 ```go
 engine := periodic.TiDBEngine{CompactChecks: true}
 spec.TiDBScan.SampleFromHigh = true
-spec.TiDBScan.GroupReadTimeout = 5 * time.Second // requires a group index
+spec.TiDBScan.GroupReadTimeout = 5 * time.Second // per seek, requires a group index
+spec.TiDBScan.ProbeTimeout = 5 * time.Second
 plan, err := engine.PlanWithPreview(ctx, conn, spec,
     periodic.CountRequest{Cap: 1, Timeout: 10 * time.Second},
     periodic.TiDBPreview{
         PrefixRows: 256,
         HighReadTimeout: 8 * time.Second,
+        GroupDiscoveryTimeout: 10 * time.Second,
         VerifyISO: verifySample,
     })
 ```
@@ -181,7 +195,7 @@ the top eight handles and their dates in one query, including a NULL date
 on the highest handle. Other misses retain the normal sampling order.
 The preview includes any verifier work in its original deadline. Use
 whole milliseconds up to eight seconds for the ceiling and five seconds
-for group discovery. The enclosing probe, statement and run deadlines
+for each group seek. The enclosing probe, statement and run deadlines
 still apply. The group setting is part of new plan digests. Resume with
 the original plan and upgrade readers first.
 
