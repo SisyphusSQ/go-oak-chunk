@@ -10,10 +10,20 @@ func (s *TiDBScan) valid() bool {
 	if s == nil {
 		return true
 	}
+	if d := s.PrimaryReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 {
+		return false
+	}
 	if s.RowsPerSec < 1 || s.RowsPerSec > 100000 || s.RequestsPerSec < 1 || s.RequestsPerSec > 1000 || s.PageRows < 1 || s.PageRows > 5000 {
 		return false
 	}
 	return s.GroupIndex == "" || sessionIdentifier.MatchString(s.GroupIndex) && s.MaxGroups > 0 && s.MaxGroups <= 256 && s.ProbeTimeout > 0 && s.ProbeTimeout <= 5*time.Second
+}
+
+func (s *TiDBScan) primaryReadBudget() time.Duration {
+	if s != nil && s.PrimaryReadTimeout > 0 {
+		return s.PrimaryReadTimeout
+	}
+	return 3 * time.Second
 }
 
 // One limiter per pinned, serial preview or run. Keep all waits outside
@@ -40,6 +50,19 @@ func (l *tidbLimiter) do(ctx context.Context, explain bool, fn func(context.Cont
 		_, err := fn(ctx)
 		return err
 	}
+	return l.doWithin(ctx, explain, l.statement, fn)
+}
+
+// The parent carries the complete preview deadline. Keep high-key reads,
+// group discovery and EXPLAIN on their own (normally shorter) budgets.
+func (l *tidbLimiter) previewPrimary(ctx context.Context, fn func(context.Context) (int, error)) error {
+	if l == nil || l.config.PrimaryReadTimeout == 0 {
+		return l.do(ctx, false, fn)
+	}
+	return l.doWithin(ctx, false, l.config.PrimaryReadTimeout, fn)
+}
+
+func (l *tidbLimiter) doWithin(ctx context.Context, explain bool, limit time.Duration, fn func(context.Context) (int, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -62,7 +85,7 @@ func (l *tidbLimiter) do(ctx context.Context, explain bool, fn func(context.Cont
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	op, cancel := context.WithTimeout(ctx, l.statement)
+	op, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	start := time.Now()
 	n, err := fn(op)

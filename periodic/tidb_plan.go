@@ -173,10 +173,14 @@ func tidbShape(ctx context.Context, q mysqlQuery, s Spec, grantee string) (Plan,
 	return p, err
 }
 
+func (s *TiDBScan) primaryReadHint() string {
+	return "/*+ MAX_EXECUTION_TIME(" + strconv.FormatInt(s.primaryReadBudget().Milliseconds(), 10) + ") */ "
+}
+
 func tidbSampleISO(ctx context.Context, q mysqlQuery, p Plan) (int, error) {
 	n := 0
 	col := quoted(p.Time.Name)
-	query := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + col + " FROM (SELECT " + col + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, "") + " LIMIT 8) AS sample WHERE " + col + " IS NOT NULL"
+	query := "SELECT " + p.Spec.TiDBScan.primaryReadHint() + col + " FROM (SELECT " + col + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, "") + " LIMIT 8) AS sample WHERE " + col + " IS NOT NULL"
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return n, sessionError(ctx, ErrStructure)
@@ -314,7 +318,7 @@ func countISOPrefix(ctx context.Context, c *sql.Conn, p *TiDBPlan, limit int, ca
 	}); err != nil {
 		return err
 	}
-	return l.do(ctx, false, func(op context.Context) (int, error) {
+	return l.previewPrimary(ctx, func(op context.Context) (int, error) {
 		return scanISOPrefix(op, c, p, limit, capRows, stmt, args)
 	})
 }

@@ -87,6 +87,15 @@ plan, err := (periodic.TiDBEngine{}).Plan(ctx, read, spec,
 
 ### Sizing the preview deadline
 
+An optional `TiDBScan.PrimaryReadTimeout` sets a per-query limit for the
+eight-row ISO sample, primary preview prefix and nonlocking ISO primary
+pages. Use whole milliseconds up to five seconds. Zero preserves the
+existing three-second server hint and legacy plan encoding. A shorter
+preview deadline or execution statement budget still wins. Group queries,
+high-key reads, locking reads and writes keep their existing limits. The
+plan digest binds a nonzero value. Use the original serialized plan when
+resuming. Upgrade readers before enabling the option on new plans.
+
 For 16 distinct non-null groups in a nullable column with no eligible rows, the fixture uses 36 requests for discovery (a NULL miss, 16 hits and a final miss, each with EXPLAIN), 32 for group pages and two for sampling and the high key. At 50 requests per second, the limiter model gives the following elapsed times. Request latency includes preparation and all network round trips for a logical request.
 
 | Per request | Group discovery | All 70 scan requests |
