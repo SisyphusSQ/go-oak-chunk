@@ -164,6 +164,7 @@ func TestOBFeedbackPermitBudget(t *testing.T) {
 		name string
 		soft bool
 	}{
+		{"ledger", true}, {"ledger_floor", false}, {"ledger_invalid", false}, {"ledger_mixed", true}, {"ledger_dispatch", true}, {"ledger_short", false}, {"ledger_age", false}, {"ledger_peer", false},
 		{"permit", true}, {"dispatch", true}, {"repeated", false},
 		{"recovering", false}, {"commit", false}, {"mixed_error", false},
 		{"slow", false}, {"gap", false}, {"expired", false},
@@ -219,6 +220,30 @@ func TestOBFeedbackPermitBudget(t *testing.T) {
 					j.remaining = 0
 				case "queue":
 					j.beginRequested = now.Add(-7 * time.Second)
+				case "ledger", "ledger_short", "ledger_age", "ledger_peer", "ledger_floor", "ledger_invalid", "ledger_mixed", "ledger_dispatch":
+					p.lastPermit.start = now.Add(-480 * time.Millisecond)
+					j.beginRequested = now.Add(-1200 * time.Millisecond)
+					j.remaining, j.reserve = 2688*time.Millisecond, 3267*time.Millisecond
+					j.receiptOverlap, j.permitOverlap = 150*time.Millisecond, 100*time.Millisecond
+					switch tc.name {
+					case "ledger_floor":
+						p.lastPermit.start = now.Add(-140 * time.Millisecond)
+						j.receiptOverlap = 600 * time.Millisecond
+					case "ledger_invalid":
+						j.receiptOverlap = 750 * time.Millisecond
+					case "ledger_mixed":
+						p.lastPermit.start = now.Add(-700 * time.Millisecond)
+					case "ledger_dispatch":
+						p.agedByBudget = false
+						j.permitRolledBack = false
+						j.err = errOBDispatchBudget
+						j.budgetAt = now.Add(40 * time.Millisecond)
+						j.trace.point, j.trace.reason = "before_delete", ""
+					case "ledger_short":
+						j.permitOverlap = 49 * time.Millisecond
+					case "ledger_age":
+						j.beginRequested = now.Add(-1500 * time.Millisecond)
+					}
 				case "short_permit":
 					p.lastPermit.start = now.Add(-100 * time.Millisecond)
 				case "other_wave":
@@ -228,6 +253,21 @@ func TestOBFeedbackPermitBudget(t *testing.T) {
 				}
 				aged := []*obJob{j}
 				switch tc.name {
+				case "ledger_dispatch":
+					jobs, aged, _ = splitOBDispatch(append(jobs, *j))
+					if len(aged) != 1 || len(jobs) != 1 {
+						t.Fatal("dispatch suffix")
+					}
+				case "ledger_mixed":
+					peer := *j
+					peer.batch.Number++
+					peer.remaining -= 100 * time.Millisecond
+					aged = append(aged, &peer)
+				case "ledger_peer":
+					peer := *j
+					peer.batch.Number++
+					peer.receiptOverlap = 0
+					aged = append(aged, &peer)
 				case "dispatch_gap":
 					p.issued = append(p.issued, &obTurn{obJob: *j, receiptOrder: time.Second})
 				case "peer", "peer_first", "peer_old_wave", "peer_only", "peer_stop", "peer_unknown", "dispatch_peer", "dispatch_unlinked":
@@ -263,6 +303,9 @@ func TestOBFeedbackPermitBudget(t *testing.T) {
 					}
 				}
 				got := p.permitBudgetDelay(jobs, aged)
+				if tc.name == "ledger_mixed" && got != 950*time.Millisecond {
+					t.Fatal(got)
+				}
 				if (got > 0) != tc.soft {
 					t.Fatalf("permit delay %s", got)
 				}
@@ -393,4 +436,65 @@ func TestOBPermitBudgetRestart(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Run a real candidate through admission, release, controller confirmation
+// and reporting. Model the preceding serialized receipt interval on the
+// coordinator's clock while the pinned writer waits for registration.
+func TestOBFeedbackLedgerDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ms = time.Millisecond
+		ctx := t.Context()
+		f := independentFixture(t, 8)
+		permit := f.hooks.BeforeStatementWave
+		f.hooks.BeforeStatementWave = func(ctx context.Context, bs []Batch) ([]StatementPermit, error) {
+			time.Sleep(480 * ms)
+			return permit(ctx, bs)
+		}
+		released, confirmed := false, false
+		f.hooks.ReleaseAgedBatch = func(_ context.Context, b Batch, age time.Duration) error {
+			released = b.Number == 1 && age == 1430*ms
+			return nil
+		}
+		r := adaptiveRunner(t, f)
+		if !r.SetPartitionPacingV4(4200) || !r.SetPartitionDeleteBudgetV1() {
+			t.Fatal("V4")
+		}
+		r.recovery.confirm = func(_ context.Context, id int, limit string, bs []Batch, effects []Effect, rows int64, next int) error {
+			confirmed = released && id == 1 && limit == "" && len(bs) == 1 && len(effects) == 1 && effects[0] == NoWrite && rows == 0 && next == 2
+			return nil
+		}
+		logs := make(chan obFeedbackEvent, 1)
+		p := &obPipeline{obRun: r, width: 8, out: &OBResult{NextNumber: 1}, free: []int{0}, parts: r.req.Plan.Partitions[:1:1], lastPreparedBackend: make([]uint64, 8), events: make(chan *obTurn, 8), readCtx: ctx, feedbackLogger: &obFeedbackLogger{sink: func(e obFeedbackEvent) { logs <- e }}}
+		p.rateCtx, p.stopRate = context.WithCancel(ctx)
+		defer p.stopRate()
+		p.rate.init(8, 10000)
+		if err := p.fill(ctx); err != nil {
+			t.Fatal(err)
+		}
+		p.receive()
+		for i := 0; i < 2 && p.canPrepare(); i++ {
+			p.startPreparations(ctx)
+			p.receive()
+		}
+		if len(p.ready) != 1 || !p.ready[0].preparedOK {
+			t.Fatal("missing writer")
+		}
+		start := time.Now()
+		time.Sleep(950 * ms)
+		p.lastReceipts[1] = obIOInterval{start, time.Now()}
+		p.admit(ctx)
+		if len(p.aged) != 1 || p.aged[0].receiptOverlap != 950*ms {
+			t.Fatalf("aged=%d limit=%s", len(p.aged), r.transactionLimit())
+		}
+		if err := p.drain(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !confirmed || p.out.Frozen || p.out.Ack != Durable || p.width != 7 || !p.groupRecovery || f.writes.Load() != 0 || r.recovery.total != 1 {
+			t.Fatal(confirmed, p.width, p.out.Ack)
+		}
+		if e := <-logs; !strings.Contains(e.String(), "width=8 next=7 limit=8 reason=ledger_budget trigger_us=1430000 ") {
+			t.Fatal(e.String())
+		}
+	})
 }

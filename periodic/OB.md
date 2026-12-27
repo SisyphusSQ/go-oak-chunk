@@ -389,6 +389,22 @@ and ordering gaps still apply across windows.
   Keep the original reference and require a normal gain
   or target hit next. All probe holds share one allowance, use the
   shorter grouping wait and preserve the approved rate and time budgets.
+- Before probing eight, seven may spend one extra window grouping
+  permits (`hold_seven`) when the permit groups are fragmented as
+  defined below, throughput reaches 85% of goal, mean DELETE is below
+  1125 ms and p95 below 1650 ms. Only a baseline or accepted initial
+  gain qualifies. This one-shot hold never establishes a target reference
+  or grants an ordinary miss.
+  Failed probes, rechecks, confirmations and target holds keep their
+  existing rules.
+- Two consecutive unthrottled windows at eight with positive throughput
+  below 90% of goal, mean DELETE at least 1125 ms and p95 at least
+  1650 ms step back to seven (`ceiling_latency`) with normal cooldown.
+  This also covers a consistently expensive ceiling without a fast
+  reference. An accepted probe counts as the first window. The same
+  high-cost conditions at seven block an upward probe
+  (`probe_blocked_latency`) until they clear. A failed probe still
+  backs off immediately.
 - Hard pressure takes priority. Keep V3 halving and discard feedback
   history immediately. Never count drain receipts toward growth.
 - A single slow permit can consume the transaction budget before any
@@ -400,6 +416,13 @@ and ordering gaps still apply across windows.
   All must have positive time left. A sibling with sufficient budget
   must have rolled back at the same wave guard (peer_budget) or
   followed the immediately preceding refused dispatch in that wave.
+  If registration alone cannot explain every member, `ledger_budget`
+  allows the same one-slot reduction only for a registration of at
+  least 150 ms. For each member separately, add only measured overlap
+  with prior serial permit and receipt callbacks after preparation.
+  The combined delay must satisfy the same 500 ms minimum, half-age
+  and 100 ms margin tests. Never count an entire queue wait or borrow
+  a peer's timing.
   Check receipt gaps only between committed writers. An early
   no-write rollback has no commit receipt. Keep all rollback, guard,
   cache invalidation, backoff and recovery limits. Use normal hard
@@ -429,7 +452,11 @@ Two further optimizations use those same width and pressure gates.
   below, at least six slots and a last permit of at least 150 ms,
   refill free read slots after settlement before granting BEGIN to
   one or two waiting readers. Allow up to 1/6 of the cheaper callback,
-  capped at 25 ms from the oldest readiness. Always verify the pinned
+  capped at 25 ms from the oldest readiness. If the measured candidate
+  mean exceeds this grace but fits within 1/3 of the cheaper callback
+  and 45 ms, allow the mean plus 5 ms within those same bounds.
+  The oldest readiness still anchors the timer, and any event ends it.
+  Always verify the pinned
   transaction before registration and recheck binding before DELETE.
 - For a sparse permit or receipt group, allow up to 1/3 of callback
   cost, capped at 50 ms, when that hook averages at most two batches
@@ -482,6 +509,7 @@ No SQL, keys, connection details or raw errors are included.
   The triggering prefix is excluded from clean samples. `trigger_us`
   records the slow DELETE, receipt gap or recovered statement duration
   when available. For `permit_budget` it records registration duration.
+  For `ledger_budget` it records the largest credited combined delay.
   For a lock-wait drain it records the longest eligible lock wait.
   Partial windows shorter than 1 ms report zero rate. Use only complete
   windows to assess sustained throughput. Partial and warm-up samples

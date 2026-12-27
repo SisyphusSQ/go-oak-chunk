@@ -17,14 +17,16 @@ func (r *obRun) SetPartitionPacingV4(targetRowsPerSec int64) bool {
 // Coordinator-owned. The window pointer also identifies the admission
 // generation. Keep it on same-width resets so in-flight work still counts.
 type obFeedback struct {
-	window     *obFeedbackWindow
-	probe      obPerformance
-	confirming bool
-	cooldown   int
-	held       obPerformance
-	missed     bool
-	pressure   obFeedbackPressure
-	recent     obPerformance // previous eligible hold or cooldown window only
+	window      *obFeedbackWindow
+	probe       obPerformance
+	confirming  bool
+	cooldown    int
+	held        obPerformance
+	missed      bool
+	costlyEight bool
+	heldSeven   bool
+	pressure    obFeedbackPressure
+	recent      obPerformance // previous eligible hold or cooldown window only
 }
 
 type obFeedbackPressure uint8
@@ -260,6 +262,18 @@ func (f *obFeedback) spareCapacity(width int, m obPerformance, goal float64) boo
 }
 
 func (f *obFeedback) decide(width, limit int, current obPerformance, goal float64) (int, string) {
+	heldSeven := f.heldSeven
+	f.heldSeven = false
+	// At the ceiling, a consistently expensive first sample is a poor
+	// relative baseline. Require two adjacent, unthrottled misses with
+	// both high mean and high tail latency. Never defer a failed probe.
+	costly := current.rate > 0 && current.rate < goal*obHoldFraction &&
+		current.mean >= obSlowDelete/2 && current.p95 >= obProbeTailLimit &&
+		f.window != nil && f.window.stages.throttle == 0
+	if width == 8 && costly && f.costlyEight {
+		return f.backOff(width), "ceiling_latency"
+	}
+	f.costlyEight = width == 8 && costly
 	pressure, recent := f.pressure, f.recent
 	f.pressure, f.recent = obNoPressure, obPerformance{}
 	previous, confirming := f.probe, f.confirming
@@ -369,6 +383,19 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	if f.held.rate > 0 && !f.missed {
 		f.missed = true
 		return width, "first_miss"
+	}
+	// Do not cycle up from seven under the same pressure that would
+	// immediately send an accepted eight-slot probe back down.
+	if width == 7 && costly {
+		return width, "probe_blocked_latency"
+	}
+	// Give seven one full window to group fragmented permits before
+	// trying eight. Never extend a target miss, recheck or confirmation.
+	if width == 7 && !heldSeven && f.held.rate == 0 && !confirming && pressure == obNoPressure &&
+		current.rate >= goal*0.85 && current.mean > 0 && current.mean < obSlowDelete/2 &&
+		current.p95 > 0 && current.p95 < obProbeTailLimit && f.window.fragmented(width, false) {
+		f.heldSeven = true
+		return width, "hold_seven"
 	}
 	*f = obFeedback{probe: current}
 	return width + 1, probeReason
