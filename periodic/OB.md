@@ -310,8 +310,12 @@ The check requires at least 10% gain, throughput below 90% of the
 configured target, mean DELETE below 1125 ms and p95 below 1650 ms.
 Neither latency metric may show the relative cost rise defined below.
 It applies only when average active calls at DELETE start are at most
-75% of width with no throttle wait. Never shorten a baseline, recovery,
-confirmation, pressure or cooldown window. A failed early check keeps
+75% of width with no throttle wait. A 5 to 6 probe can also pass
+the early check from 90% up to (but excluding) 110% of target if
+p95 is below 1125 ms and both the measured rate and target are
+below the approved rate. All other gain, latency and utilization
+checks still apply. Never shorten a baseline, recovery, confirmation,
+pressure or cooldown window. A failed early check keeps
 the original 30-second measurement. Divide actual affected rows by elapsed time
 including scheduling and receipts. Track mean DELETE duration and
 nearest-rank p95 rounded up to 25 ms. Each width starts measuring at
@@ -320,7 +324,16 @@ exclude the closing group. At the same width that group opens the next
 window. A late group from a prior width restarts sampling. Slow writes
 and ordering gaps still apply across windows.
 
-- Hold at target. Only when the approved rate is the goal, allow 3%
+- Hold at target except for one step from six to seven
+  (`probe_headroom`) when the extra early-check conditions above
+  hold at either the early or regular boundary. Compare seven against
+  the measured six-slot performance even if seven meets the target.
+  Back off immediately at mean DELETE of 1125 ms or p95 of 1800 ms
+  or higher. Otherwise require the same gain and bounded confirmation
+  rules as a below-target probe. A target hit alone cannot pass this
+  comparison, including on recheck. A successful probe holds seven
+  without advancing to eight.
+  Only when the approved rate is the goal, allow 3%
   headroom for discrete token bucket refills. This does not change
   reported throughput. After meeting the goal, allow a single ordinary
   miss before probing one additional slot. Never increase with zero
@@ -350,6 +363,11 @@ and ordering gaps still apply across windows.
     degradation (`hold_latency`). A third consecutive degradation
     reduces width even if throughput remains near the goal. A width
     held only because it reached the writer ceiling does not qualify.
+- At six slots that previously reached the goal, allow the same
+  single `hold_latency` on a second degradation only at 90% of goal
+  or better with mean below 1125 ms, p95 below 1650 ms, average active
+  calls at most 75% of width and no throttle wait. A third consecutive
+  degradation still backs off. This does not extend probe confirmation.
 - A failed probe at six or more slots can also get a single recheck
   (`probe_recheck`) under the same low concurrency and zero throttle
   conditions as the early check. Require at least 1.5% gain or, at
@@ -372,7 +390,24 @@ the initial 96 ms estimate. Only extend the wait above four slots
 or at the approved ceiling. Keep the original grace while establishing
 a four-slot baseline with room to grow, during recovery below it,
 during cooldown or degradation, and until the first complete window
-after a hard reduction. When a third peer joins, shorten the deadline
+after a hard reduction.
+
+Two further optimizations use those same width and pressure gates.
+
+- When a single unthrottled candidate is ready and a peer is still
+  reading or reserving rate, wait before BEGIN for at most 1/12 of
+  the cheaper of the last permit and receipt callbacks, capped at
+  10 ms from readiness. Both calls must have taken at least 96 ms.
+  Skip gap reads, catalog rechecks, active preparations, ready hooks
+  and receipt gaps. The first event ends the wait. This delay is
+  included in `begin_wait`.
+- For a sparse permit or receipt group, allow up to 1/3 of callback
+  cost, capped at 50 ms, when that hook averages at most two batches
+  per group in the window. Require at least twice the width in
+  acknowledged batches, average BEGIN wait of at least 80 ms,
+  average active calls at most 75% of width and no throttle wait.
+
+When a third peer joins, shorten the permit or receipt deadline
 to the original grace, never restarting it. Wait only for already
 launched peers. The entire permit wait must fit alongside write reserve,
 callback cost and 100 ms headroom. A stop, drain, unrelated event or tight peer still

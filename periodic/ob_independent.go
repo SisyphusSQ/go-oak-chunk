@@ -160,6 +160,9 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		// already have been collected after the last flush. Process both
 		// before opening more transactions. Never wait for a busy writer
 		// or for a gap in the receipt prefix to close.
+		if p.feedbackTarget > 0 {
+			p.groupBeforeBegin(ctx)
+		}
 		if len(p.beforeBegin) > 0 && !p.halt.Load() && ctx.Err() == nil && readCtx.Err() == nil &&
 			!r.drainDue() && len(p.events) == 0 && len(p.ready) == 0 && !p.flushable() {
 			p.startPreparations(ctx)
