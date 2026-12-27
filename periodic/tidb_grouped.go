@@ -51,7 +51,10 @@ func validGroupValue(c TiDBGroupColumn, v sql.NullString) bool {
 
 func (p TiDBPlan) decodePosition(c Cursor) (tidbPosition, error) {
 	var pos tidbPosition
-	if len(c.Key) != 6 || len(p.GroupColumns) != 4 {
+	if len(c.Key) != 6 || p.Spec.TiDBScan == nil || (!p.datePrefix() && len(p.GroupColumns) != 4) {
+		return pos, ErrCursor
+	}
+	if p.datePrefix() && (string(c.Key[3]) != "\x00" || string(c.Key[4]) != "\x00") {
 		return pos, ErrCursor
 	}
 	phase, num, _ := strings.Cut(string(c.Key[0]), "/")
@@ -133,7 +136,7 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		if null {
 			pred, lower, args = " IS NULL", "[NULL,", nil
 		} else if prev != nil && prev.fields[0].Valid {
-			pred, lower, args = " > ?", "("+tidbRangeValue(prev.fields[0])+",", []any{prev.fields[0].String}
+			pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
 		}
 		query := tidbGroupQuery{"SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + col + " FROM " + p.groupSource() + " WHERE " + col + pred + " ORDER BY " + col + " LIMIT 1", args, lower}
 		if err := query.explain(ctx, q, l, p); err != nil {
@@ -149,7 +152,7 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			if err != nil || value.Valid == null || !validGroupValue(p.GroupColumns[0], value) {
 				return 0, sessionError(op, ErrCandidate)
 			}
-			if prev != nil && prev.fields[0].Valid && tidbOrderKey(value) <= tidbOrderKey(prev.fields[0]) {
+			if prev != nil && prev.fields[0].Valid && p.groupOrder(value) <= p.groupOrder(prev.fields[0]) {
 				return 1, ErrCandidate
 			}
 			pos.fields[0], found = value, true
@@ -189,6 +192,9 @@ func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error
 	high, err := tidbValues(p.Plan, p.HighKey)
 	if err != nil {
 		return tidbGroupQuery{}, err
+	}
+	if p.datePrefix() {
+		return p.datePageQuery(pos, limit, high[0]), nil
 	}
 	id := quoted(p.PK[0].Name)
 	order := quoted(p.Prefix[1]) + ", " + quoted(p.Prefix[2]) + ", " + quoted(p.Prefix[3]) + ", " + id
@@ -309,7 +315,13 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		for rows.Next() {
 			cur := pos
 			cur.id = nil
-			if rows.Scan(&cur.fields[1], &cur.fields[2], &cur.fields[3], &cur.id) != nil || len(page) >= limit || seen[string(cur.id)] {
+			var scanErr error
+			if p.datePrefix() {
+				scanErr = rows.Scan(&cur.fields[1], &cur.id)
+			} else {
+				scanErr = rows.Scan(&cur.fields[1], &cur.fields[2], &cur.fields[3], &cur.id)
+			}
+			if scanErr != nil || len(page) >= limit || seen[string(cur.id)] || p.datePrefix() && string(cur.id) == string(pos.id) {
 				return len(page), ErrCandidate
 			}
 			seen[string(cur.id)] = true
@@ -338,6 +350,9 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 func (p TiDBPlan) advances(prev, cur tidbPosition) bool {
 	if prev.id == nil {
 		return true
+	}
+	if p.datePrefix() {
+		return cur.fields[1].String >= prev.fields[1].String
 	}
 	for i := 1; i < 4; i++ {
 		a, b := prev.fields[i], cur.fields[i]

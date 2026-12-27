@@ -52,6 +52,7 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
 		return false, nil
 	}
+	datePrefix := p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix
 	t := p.Spec.Target
 	rows, err := q.QueryContext(ctx, tidbGroupSQL, t.Schema, t.Table)
 	if err != nil {
@@ -77,8 +78,8 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 		idx := indexes[len(indexes)-1]
 		col := TiDBGroupColumn{Column: Column{Name: field.String, SQLType: typ.String, Collation: collation.String, MaxBytes: int(width.Int64)}, Nullable: nullable.String == "YES"}
 		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != 1 || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
-			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || planBaseType(col.SQLType) != "varchar" ||
-			col.MaxBytes <= 0 || col.MaxBytes > 3072 ||
+			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) ||
+			((!datePrefix || seq <= 2) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
 			(nullable.String != "YES" && nullable.String != "NO") || !extra.Valid || extra.String != "" {
 			idx.invalid = true
 		}
@@ -88,7 +89,14 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 		return false, sessionError(ctx, ErrStructure)
 	}
 	for _, idx := range indexes {
-		if idx.invalid || len(idx.columns) != 4 || idx.columns[1].Column != p.Time {
+		if idx.invalid || len(idx.columns) < 2 || len(idx.columns) > 16 || (!datePrefix && len(idx.columns) != 4) || idx.columns[1].Column != p.Time {
+			continue
+		}
+		if datePrefix {
+			ok, err := p.bindDatePrefix(ctx, q, idx)
+			if ok || err != nil {
+				return ok, err
+			}
 			continue
 		}
 		names := make([]string, 0, 4)
@@ -215,7 +223,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 			}
 			// A cap of one can otherwise bind a first-page-only plan.
 			// Test a real successor before allowing the first write.
-			if !checkedSuccessor && (p.Count.Rows == capRows || len(page) < limit) {
+			if !checkedSuccessor && (p.datePrefix() || p.Count.Rows == capRows || len(page) < limit) {
 				continuation, err := p.groupQuery(pos, l.config.PageRows)
 				if err != nil {
 					return err
@@ -225,7 +233,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 				}
 			}
 			checkedSuccessor = true
-			if p.Count.Rows == capRows {
+			// A preview cannot delete a page to consume a same-date tie.
+			// A full page therefore proves only a lower bound.
+			if p.Count.Rows == capRows || p.datePrefix() && len(page) == limit {
 				p.Count.State = "at_least"
 				return nil
 			}
