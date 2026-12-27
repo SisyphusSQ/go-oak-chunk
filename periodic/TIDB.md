@@ -210,6 +210,30 @@ lookup. A cold preview still reads the full high-end sample once.
 The hint is absent from plans and receipts and never sets a lower bound
 on candidate rows. A resumed run retains its original signed ceiling.
 
+## Partitioning the first seek on a fresh multi-group scan
+
+The default is off. With `ProbeHighGroup` and a verified ISO sample, a caller
+that already validated a completed run and its confirmed first-group cursor
+can set `preview.FirstGroup = oldPlan.FirstGroupHint(cursor)`. The old group
+is only a split point. The method returns nil for a single group, a later
+group, a group-end cursor, a mismatched digest or unsuitable text. A changed
+target, schema fingerprint, index or column discards the hint. Never use it
+as a substitute for current metadata, ownership or sample evidence.
+
+The reader checks NULL independently. It probes the whole interval from
+the empty string up to, but excluding, the split point. The ordered range
+must match EXPLAIN exactly. A newly inserted earlier group wins. If the
+interval is empty, the reader probes the hinted group as a candidate and
+continues with strict successors. A vanished group may consume an empty
+probe and one group slot. It cannot hide a later group or increase the
+group limit. The ordinary plan fallback still applies if eligibility fails.
+An explanation error, read error or cancellation aborts the probe.
+
+The hint is in memory only. It does not change the plan digest, persisted
+cursor, recovery path, timeouts or locked row checks. A new execution on
+the original plan repeats discovery. Serialized plans and resumed scans
+do not recover this hint.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.

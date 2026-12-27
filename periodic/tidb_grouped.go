@@ -138,7 +138,10 @@ func tidbRangeValue(v sql.NullString) string {
 // A short simple value keeps the two EXPLAIN bounds unambiguous.
 // Parameters always carry the actual value. No group need be trusted.
 func (p TiDBPlan) groupHint() sql.NullString {
-	v := p.highGroup
+	return p.simpleGroup(p.highGroup)
+}
+
+func (p TiDBPlan) simpleGroup(v sql.NullString) sql.NullString {
 	if !p.datePrefix() || len(p.GroupColumns) != 2 || !v.Valid || len(v.String) == 0 || len(v.String) > 128 || !validGroupValue(p.GroupColumns[0], v) {
 		return sql.NullString{}
 	}
@@ -150,9 +153,14 @@ func (p TiDBPlan) groupHint() sql.NullString {
 	return v
 }
 
+type tidbProbeSeed struct {
+	sql.NullString
+	prefixOnly bool
+}
+
 // The seed only changes the first non-NULL seek. Query NULL and all
 // strict successors in the usual order, including after a group ends.
-func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string) (tidbGroupQuery, sql.NullString, error) {
+func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string) (tidbGroupQuery, tidbProbeSeed, error) {
 	col := quoted(p.Prefix[0])
 	start := "SELECT /*+ MAX_EXECUTION_TIME(" + timeout + ") */ " + col + " FROM " + p.groupSource() + " WHERE " + col
 	order := " ORDER BY " + col + " LIMIT 1"
@@ -161,7 +169,19 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		pred, lower, args = " IS NULL", "[NULL,", nil
 	} else if prev != nil && prev.fields[0].Valid {
 		pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
-	} else if seed := p.groupHint(); seed.Valid {
+	} else if first := p.simpleGroup(p.firstGroup); first.Valid {
+		// A previous first group is never a lower bound. Look for every
+		// earlier value, then probe this group and all of its successors.
+		head := tidbGroupQuery{
+			stmt:  start + " >= ? AND " + col + " < ?" + order,
+			args:  []any{"", first.String},
+			lower: `["",` + p.groupLiteral(first) + ")",
+		}
+		if err := head.explainRange(ctx, q, l, p, true); !errors.Is(err, errTiDBIndexPlan) {
+			return head, tidbProbeSeed{NullString: first, prefixOnly: true}, err
+		}
+	}
+	if seed := p.groupHint(); seed.Valid && !null && (prev == nil || !prev.fields[0].Valid) {
 		// Only a verified pair of ranges can replace the ordinary first
 		// seek. A failed read is never retried here.
 		literal := p.groupLiteral(seed)
@@ -171,11 +191,11 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			lower: `["",` + literal + "), (" + literal + ",+inf]",
 		}
 		if err := rest.explainRange(ctx, q, l, p, true); !errors.Is(err, errTiDBIndexPlan) {
-			return rest, seed, err
+			return rest, tidbProbeSeed{NullString: seed}, err
 		}
 	}
 	query := tidbGroupQuery{start + pred + order, args, lower}
-	return query, sql.NullString{}, query.explain(ctx, q, l, p)
+	return query, tidbProbeSeed{}, query.explain(ctx, q, l, p)
 }
 
 func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview bool) (*tidbPosition, error) {
@@ -211,7 +231,7 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			err := q.QueryRowContext(op, query.stmt, query.args...).Scan(&value)
 			if err == sql.ErrNoRows {
 				if seed.Valid {
-					pos.fields[0], found, pos.lastPreview = seed, true, preview
+					pos.fields[0], found, pos.lastPreview = seed.NullString, true, preview && !seed.prefixOnly
 					l.stats.Groups++
 				}
 				return 0, nil
@@ -225,11 +245,14 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			if seed.Valid {
 				// An earlier value wins. A vanished seed yields at most
 				// an empty range before the normal strict successor.
-				switch strings.Compare(p.groupOrder(value), p.groupOrder(seed)) {
+				switch strings.Compare(p.groupOrder(value), p.groupOrder(seed.NullString)) {
 				case 0:
 					return 1, ErrCandidate
 				case 1:
-					value = seed
+					if seed.prefixOnly {
+						return 1, ErrCandidate
+					}
+					value = seed.NullString
 				}
 			}
 			pos.fields[0], found = value, true

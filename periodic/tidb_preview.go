@@ -37,6 +37,9 @@ type TiDBPreview struct {
 	// by itself. An empty suffix requires a fresh unrestricted read;
 	// errors abort and cold samples retain their original scope.
 	HighKeyHint string `json:"-"`
+	// FirstGroup optionally partitions a fresh, verified grouped scan.
+	// It is not a resume position. The entire prefix must still be read.
+	FirstGroup *TiDBFirstGroup `json:"-"`
 	// VerifyISO is called only for ISO columns, after the session, physical
 	// table, key, column and safety checks. True requires a verified successful
 	// sample for this exact target, schema and cleanup rule. The controller
