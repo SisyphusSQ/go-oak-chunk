@@ -239,7 +239,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	for _, pos := range groups {
 		for {
 			limit := int(min(int64(l.config.PageRows), capRows-p.Count.Rows))
-			page, err := p.groupPage(ctx, q, l, pos, limit)
+			page, err := p.groupPage(ctx, q, l, pos, limit, true)
 			if err != nil {
 				return err
 			}

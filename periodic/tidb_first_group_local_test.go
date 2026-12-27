@@ -27,6 +27,7 @@ func TestTiDBFirstGroupLocal(t *testing.T) {
 	engine := TiDBEngine{CompactChecks: true}
 	spec := groupSpec()
 	spec.TiDBScan.GroupDatePrefix = true
+	spec.TiDBScan.FirstPageReadTimeout = 5 * time.Second
 	spec.TiDBScan.SampleFromHigh = true
 	spec.TiDBScan.RequestsPerSec = 1000
 	v := TiDBPreview{HighReadTimeout: 3 * time.Second, ProbeHighGroup: true, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}

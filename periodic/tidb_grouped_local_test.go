@@ -349,7 +349,7 @@ func TestTiDBGroupedLocalSparse(t *testing.T) {
 		t.Fatal("late page scanned", scanned)
 	}
 	t.Logf("EXPLAIN ANALYZE dense page after 50000, limit 500, IndexRangeScan actRows=%d", scanned)
-	page, err := dense.groupPage(ctx, c, newTiDBLimiter(spec.TiDBScan, 3*time.Second, nil), pos, 500)
+	page, err := dense.groupPage(ctx, c, newTiDBLimiter(spec.TiDBScan, 3*time.Second, nil), pos, 500, false)
 	if err != nil || len(page) != 500 || string(page[0].Key[5]) != "50001" || string(page[499].Key[5]) != "50500" {
 		t.Fatal("wrong dense page", err)
 	}

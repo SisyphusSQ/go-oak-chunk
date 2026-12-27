@@ -1,7 +1,9 @@
 package periodic
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -87,5 +89,122 @@ func TestTiDBDatePrefixCursor(t *testing.T) {
 	prev.id = []byte("8")
 	if !p.advances(prev, pos) {
 		t.Fatal("an equal date need not be ordered by the handle")
+	}
+}
+
+func TestTiDBFirstPageBudget(t *testing.T) {
+	f := newGroupedFixture(t)
+	if err := f.preview(); err != nil {
+		t.Fatal(err)
+	}
+	p := f.req.Plan
+	p.Spec.TiDBScan.GroupDatePrefix = true
+	p.GroupColumns = p.GroupColumns[:2]
+	pos := tidbPosition{ordinal: 1}
+	pos.fields[0] = sql.NullString{String: "a", Valid: true}
+	check := func(want string) {
+		t.Helper()
+		q, err := p.groupQuery(pos, 8)
+		if err != nil || !strings.Contains(q.stmt, "MAX_EXECUTION_TIME("+want+")") {
+			t.Fatal(q.stmt, err)
+		}
+	}
+	check("3000")
+	if err := json.Unmarshal([]byte(`{"FirstPageReadTimeout":5000000000}`), p.Spec.TiDBScan); err != nil {
+		t.Fatal(err)
+	}
+	check("5000")
+	pos.ordinal = 2
+	check("5000")
+	pos.id = []byte("7")
+	pos.fields[1] = sql.NullString{String: "2025-12-31", Valid: true}
+	check("3000")
+}
+
+func TestTiDBFirstPageLimits(t *testing.T) {
+	s := groupSpec()
+	cfg := s.TiDBScan
+	raw, err := json.Marshal(cfg)
+	if err != nil || strings.Contains(string(raw), "FirstPageReadTimeout") {
+		t.Fatal("legacy encoding changed", err)
+	}
+	cfg.FirstPageReadTimeout = time.Second
+	if tidbValidSpec(s) {
+		t.Fatal("first page without date prefix")
+	}
+	cfg.GroupDatePrefix = true
+	for _, d := range []time.Duration{-time.Second, time.Microsecond, 5*time.Second + time.Millisecond} {
+		cfg.FirstPageReadTimeout = d
+		if tidbValidSpec(s) {
+			t.Fatal("invalid first page budget", d)
+		}
+	}
+	cfg.FirstPageReadTimeout = 0
+	old, err := planHash(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FirstPageReadTimeout = 5 * time.Second
+	if hash, err := planHash(s); err != nil || hash == old || !tidbValidSpec(s) {
+		t.Fatal("unbound first page", err)
+	}
+	for _, mode := range []string{"preview", "run", "parent", "failed", "short"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGroupedFixture(t)
+			if err := f.preview(); err != nil {
+				t.Fatal(err)
+			}
+			p := f.req.Plan
+			p.Spec.TiDBScan.GroupDatePrefix = true
+			p.Spec.TiDBScan.FirstPageReadTimeout = 5 * time.Second
+			p.GroupColumns = p.GroupColumns[:2]
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			want := 5 * time.Second
+			if mode == "run" {
+				want = 3 * time.Second
+			}
+			if mode == "parent" {
+				short, done := context.WithTimeout(ctx, time.Second)
+				defer done()
+				ctx, want = short, time.Second
+			}
+			if mode == "short" {
+				p.Spec.TiDBScan.FirstPageReadTimeout = time.Second
+				want = time.Second
+			}
+			var reads, explains int
+			conn := newScriptConn(t, &mysqlScript{
+				observeSQL: func(op context.Context, q string) {
+					end, ok := op.Deadline()
+					left := time.Until(end)
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						explains++
+						if !ok || left > 3*time.Second {
+							t.Fatal("changed explain budget", left)
+						}
+						return
+					}
+					reads++
+					if !ok || left > want || left < want-500*time.Millisecond {
+						t.Fatal("unexpected deadline", left, want)
+					}
+				},
+				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						return f.query(q, a)
+					}
+					if mode == "failed" {
+						return nil, errors.New("query failed")
+					}
+					return mysqlRows("ts,id"), nil
+				},
+			})
+			l := newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
+			_, err := p.groupPage(ctx, conn, l, tidbPosition{ordinal: 1}, 8, mode != "run")
+			if (err != nil) != (mode == "failed") || explains != 1 || reads != 1 || l.stats.Requests != 2 {
+				t.Fatal(err, explains, reads, l.stats)
+			}
+		})
 	}
 }

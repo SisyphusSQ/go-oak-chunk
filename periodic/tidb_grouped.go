@@ -405,7 +405,7 @@ func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbL
 	})
 }
 
-func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int) ([]Cursor, error) {
+func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
 	query, err := p.groupQuery(pos, limit)
 	if err != nil {
 		return nil, err
@@ -414,7 +414,14 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		return nil, err
 	}
 	var page []Cursor
-	err = l.do(ctx, false, func(op context.Context) (int, error) {
+	budget := l.statement
+	if d := p.firstPageReadTimeout(pos); d > 0 {
+		budget = min(budget, d)
+		if preview {
+			budget = d
+		}
+	}
+	err = l.doWithin(ctx, false, budget, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, query.stmt, query.args...)
 		if err != nil {
 			return 0, sessionError(op, ErrCandidate)
@@ -501,7 +508,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		}
 		pos = next
 	}
-	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows))
+	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false)
 	if err != nil || len(page) > 0 {
 		return page, err
 	}
