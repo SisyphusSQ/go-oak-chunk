@@ -123,7 +123,7 @@ func tidbRangeValue(v sql.NullString) string {
 	return strconv.Quote(tidbOrderKey(v))
 }
 
-func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition) (*tidbPosition, error) {
+func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview bool) (*tidbPosition, error) {
 	col := quoted(p.Prefix[0])
 	pos := tidbPosition{ordinal: 1}
 	if prev != nil {
@@ -138,12 +138,21 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		} else if prev != nil && prev.fields[0].Valid {
 			pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
 		}
-		query := tidbGroupQuery{"SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + col + " FROM " + p.groupSource() + " WHERE " + col + pred + " ORDER BY " + col + " LIMIT 1", args, lower}
+		hint := "3000"
+		limit := l.statement
+		if d := l.config.GroupReadTimeout; d > 0 {
+			hint = strconv.FormatInt(d.Milliseconds(), 10)
+			limit = min(limit, d)
+			if preview {
+				limit = d
+			}
+		}
+		query := tidbGroupQuery{"SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ " + col + " FROM " + p.groupSource() + " WHERE " + col + pred + " ORDER BY " + col + " LIMIT 1", args, lower}
 		if err := query.explain(ctx, q, l, p); err != nil {
 			return nil, err
 		}
 		found := false
-		err := l.do(ctx, false, func(op context.Context) (int, error) {
+		err := l.doWithin(ctx, false, limit, func(op context.Context) (int, error) {
 			var value sql.NullString
 			err := q.QueryRowContext(op, query.stmt, query.args...).Scan(&value)
 			if err == sql.ErrNoRows {
@@ -379,14 +388,14 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		pos = &current
 	}
 	if pos == nil || pos.id == nil {
-		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos)
+		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos, false)
 		if err != nil {
 			return nil, err
 		}
 		if next == nil {
 			op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 			defer cancel()
-			_, err = tidbRecheck(op, r.conn, r.req.Writer, p)
+			_, err = r.engine.recheck(op, r.conn, r.req.Writer, p)
 			return nil, err
 		}
 		pos = next

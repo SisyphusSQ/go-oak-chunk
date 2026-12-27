@@ -141,3 +141,50 @@ The last row exceeds the five-second probe deadline. It shows the modeled cost w
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
+
+### Reusing an ISO sample across fresh plans
+
+`PlanWithPreview` accepts an optional controller verifier. For example, use
+the following settings on new plans with an approved high-end scan.
+
+```go
+engine := periodic.TiDBEngine{CompactChecks: true}
+spec.TiDBScan.SampleFromHigh = true
+spec.TiDBScan.GroupReadTimeout = 5 * time.Second // requires a group index
+plan, err := engine.PlanWithPreview(ctx, conn, spec,
+    periodic.CountRequest{Cap: 1, Timeout: 10 * time.Second},
+    periodic.TiDBPreview{
+        PrefixRows: 256,
+        HighReadTimeout: 8 * time.Second,
+        VerifyISO: verifySample,
+    })
+```
+
+The controller supplies `verifySample(context.Context, periodic.TiDBISOCheck)
+(bool, error)`. Bind a successful inspection to the task, approved route,
+physical table ID, schema and table, complete schema fingerprint, retention
+column and rule, and filters. Compare the freshly observed fields against
+that binding. The shape hash covers plan columns only. Connection ID
+identifies the current observation. The controller must enforce its own
+approval, schema and task boundaries. A moving daily cutoff, schedule or
+throughput change alone does not invalidate the sample. Return false on a
+miss and an error on an unreadable or conflicting proof. Only store new
+evidence after successful validation. Keep it separate from writer and
+receipt state. Never derive a hit from a user flag or from an empty count.
+
+A verified hit skips only the eight-row format sample. The high key,
+bounded count and group discovery are rebuilt for each fresh plan. A miss
+with a positive high-read budget and a high-end single integer scan reads
+the top eight handles and their dates in one query, including a NULL date
+on the highest handle. Other misses retain the normal sampling order.
+The preview includes any verifier work in its original deadline. Use
+whole milliseconds up to eight seconds for the ceiling and five seconds
+for group discovery. The enclosing probe, statement and run deadlines
+still apply. The group setting is part of new plan digests. Resume with
+the original plan and upgrade readers first.
+
+`CompactChecks` combines session and memory-policy checks and shares the
+physical ID and handle kind within one validation on one connection.
+No observation carries over to another validation. Each write still
+requires the locked date checks, metadata checks and controller fences.
+The zero values preserve the existing query paths and encoding.

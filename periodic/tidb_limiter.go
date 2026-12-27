@@ -16,6 +16,9 @@ func (s *TiDBScan) valid() bool {
 	if d := s.PrimaryReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 {
 		return false
 	}
+	if d := s.GroupReadTimeout; d < 0 || d > 5*time.Second || d%time.Millisecond != 0 || d > 0 && s.GroupIndex == "" {
+		return false
+	}
 	if s.RowsPerSec < 1 || s.RowsPerSec > 100000 || s.RequestsPerSec < 1 || s.RequestsPerSec > 1000 || s.PageRows < 1 || s.PageRows > 5000 {
 		return false
 	}

@@ -191,7 +191,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	var groups []tidbPosition
 	var previous *tidbPosition
 	for {
-		pos, err := p.nextGroup(probe, q, l, previous)
+		pos, err := p.nextGroup(probe, q, l, previous, true)
 		if err != nil {
 			return err
 		}
@@ -248,33 +248,17 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	return nil
 }
 
-func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountRequest, prefix int) (TiDBPlan, error) {
+func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountRequest, preview TiDBPreview, verified bool) (TiDBPlan, error) {
 	if !singleISOHandle(base) {
 		return TiDBPlan{}, ErrPlan
 	}
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	err := l.previewPrimary(ctx, func(op context.Context) (int, error) {
-		return tidbSampleISO(op, c, base)
-	})
-	if err != nil {
+	if err := preview.bounds(ctx, c, &p, l, verified); err != nil {
 		return p, err
 	}
-	err = l.do(ctx, false, func(op context.Context) (int, error) {
-		high, err := tidbHigh(op, c, base)
-		if err != nil {
-			return 0, err
-		}
-		p.HighKey = high
-		if high == nil {
-			return 0, nil
-		}
-		return 1, nil
-	})
-	if err == nil {
-		err = p.chooseScan(ctx, c, l, count.Cap, prefix)
-	}
+	err := p.chooseScan(ctx, c, l, count.Cap, preview.PrefixRows)
 	if err != nil || ctx.Err() != nil {
 		p.Count.State = "unavailable"
 		if err == nil || errors.Is(err, ErrCandidate) {

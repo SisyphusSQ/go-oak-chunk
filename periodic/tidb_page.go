@@ -189,7 +189,7 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 		// Revalidate identity and shape before relying on a preview alone.
 		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 		defer cancel()
-		_, err := tidbRecheck(op, r.conn, r.req.Writer, p)
+		_, err := r.engine.recheck(op, r.conn, r.req.Writer, p)
 		return nil, err
 	}
 	if p.HighKey == nil || after != nil && slices.EqualFunc(after.Key, p.HighKey, bytes.Equal) {

@@ -9,7 +9,12 @@ import (
 
 // TiDBEngine uses physical row handles and a controller-owned platform lease.
 // It never acquires MySQL advisory locks or dials a replacement connection.
-type TiDBEngine struct{}
+type TiDBEngine struct {
+	// CompactChecks reads physical table identity once per validation and
+	// checks the memory policy in the same query as the session variables.
+	// Each planning, lock, write and stop observation still starts afresh.
+	CompactChecks bool
+}
 
 // TiDBPlan must be persisted intact. HighKey is an inclusive, immutable
 // handle ceiling, not the last receipt. A nil ceiling means an empty table.
@@ -41,6 +46,9 @@ type TiDBScan struct {
 	// SampleFromHigh reads the eight highest handles instead of the eight
 	// lowest when checking ISO values. Candidate validation is unchanged.
 	SampleFromHigh bool `json:",omitempty"`
+	// GroupReadTimeout applies to nonlocking group discovery only, inside
+	// the existing probe or run budget. Zero keeps the 3s query hint.
+	GroupReadTimeout time.Duration `json:",omitempty"`
 }
 
 type TiDBGroupColumn struct {
