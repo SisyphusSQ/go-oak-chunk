@@ -146,7 +146,9 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 			// Reuse free slots only after settling the prefix. Overlap the
 			// next speculative read with registration, never BEGIN or a
 			// provisional hold. fill still charges the full row/rate budget.
-			if p.eventReception && len(p.ready) > 0 && !p.preparationStopped(ctx) {
+			align := len(p.beforeBegin) > 0 && len(p.beforeBegin) <= 2 && p.preparing == 0 &&
+				!p.flushable() && !p.receiptGap() && p.alignBeforeBegin()
+			if p.eventReception && (len(p.ready) > 0 || align) && !p.preparationStopped(ctx) {
 				if err := p.fill(ctx); err != nil {
 					return p.drain(ctx, err)
 				}
@@ -686,7 +688,10 @@ func (p *obPipeline) reduceWidth() {
 }
 
 func (p *obPipeline) reduceFor(reason string, trigger time.Duration) {
-	next := min(len(p.conns), max(2, p.width/2))
+	p.resetWidth(min(len(p.conns), max(2, p.width/2)), reason, trigger)
+}
+
+func (p *obPipeline) resetWidth(next int, reason string, trigger time.Duration) {
 	if p.feedbackTarget > 0 {
 		p.groupRecovery = true
 		p.reportFeedback(p.feedback.window, time.Now(), obFeedbackEvent{next: next, reason: reason, trigger: trigger})
@@ -892,6 +897,14 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 	if prior != nil {
 		return prior
 	}
+	// Classify only after durable release and controller confirmation,
+	// while the coordinator still owns the joined turns and their timings.
+	var permitDelay time.Duration
+	if round.refresh && pure {
+		permitDelay = p.permitBudgetDelay(jobs, aged)
+	}
+	// A later dispatch drain must report only its own transaction age.
+	p.age, p.agedByBudget = 0, false
 	for _, t := range p.issued {
 		p.retire(t, true)
 	}
@@ -908,7 +921,11 @@ func (p *obPipeline) drain(ctx context.Context, prior error) error {
 			// Charge both policies, invalidate caches and back off only once.
 			return p.resumeBudget(ctx, p.recordLockWait(jobs))
 		}
-		p.reduceWidth()
+		if permitDelay > 0 {
+			p.resetWidth(p.width-1, "permit_budget", permitDelay)
+		} else {
+			p.reduceWidth()
+		}
 		if pure {
 			p.recordLockWaitCommits(jobs)
 			return p.resumeBudget(ctx, 0)
