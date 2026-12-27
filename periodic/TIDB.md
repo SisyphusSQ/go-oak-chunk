@@ -110,6 +110,25 @@ A full preview page can return a lower bound below the requested count
 cap because preview never consumes the rows. A fresh run is still
 required to cover backfills behind the cursor.
 
+For a **new** preview, optionally set `TiDBPreview.AllowDateIndex` with
+`TiDBScan.GroupDatePrefix`. When no eligible group/date index is found,
+the same catalog read can instead select a visible ascending BTREE on
+the date alone or the date followed by up to fifteen complete columns.
+This option accepts unique and nonunique indexes. The first column must
+be the ISO `VARCHAR` with `utf8mb4_bin` collation. The same restrictions
+on filters, the handle and the connection apply. Use
+`plan.UsesDateIndex()` to identify this path. Its single ordered range
+requires no distinct group seeks and never emits a group-end receipt.
+The six-part checkpoint has phase `row/1` and the zero tag for group
+and both suffixes. It binds the last date and handle. Every page uses
+the fixed ceiling and exclusive cutoff. Ties resume inclusively after
+a durable receipt. Primary-key locks and date checks remain mandatory.
+Only an empty range proves exhaustion. The index identity, uniqueness
+and full column definition are part of the plan digest. A changed
+index or unsafe execution plan stops a bound run. Versions without
+this option cannot resume a date-leading plan. Leave the option off
+until all workers can read it.
+
 `TiDBScan.SampleFromHigh` independently selects the eight highest
 handles for the ISO sample. This can avoid old deleted ranges at the low
 end of the primary key. The physical row limit is applied before removing

@@ -87,7 +87,7 @@ func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expect
 		if cfg == nil || cfg.GroupIndex == "" || cfg.GroupIndex != "auto" && cfg.GroupIndex != expected.Index || expected.Fallback != "" {
 			return TiDBPlan{}, ErrPlan
 		}
-		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index)
+		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index, expected.UsesDateIndex())
 		if err != nil {
 			return TiDBPlan{}, err
 		}

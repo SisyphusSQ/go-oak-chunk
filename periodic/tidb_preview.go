@@ -23,6 +23,10 @@ type TiDBPreview struct {
 	// Use whole milliseconds up to 10s. Individual statement limits, the
 	// enclosing count deadline and the serialized plan stay unchanged.
 	GroupDiscoveryTimeout time.Duration
+	// AllowDateIndex can bind an ordered date-leading index when no
+	// eligible group/date index is available. Requires GroupDatePrefix.
+	// The selected index and cursor shape are part of the plan digest.
+	AllowDateIndex bool
 	// VerifyISO is called only for ISO columns, after the session, physical
 	// table, key, column and safety checks. True requires a verified successful
 	// sample for this exact target, schema and cleanup rule. The controller
@@ -50,6 +54,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.AllowDateIndex && (s.TiDBScan == nil || !s.TiDBScan.GroupDatePrefix) {
+		return TiDBPlan{}, ErrPlan
+	}
 	if preview.AfterISOSample != nil && preview.VerifyISO == nil {
 		return TiDBPlan{}, ErrPlan
 	}

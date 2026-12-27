@@ -25,10 +25,12 @@ const tidbGroupSQL = `SELECT s.INDEX_NAME,i.INDEX_ID,s.SEQ_IN_INDEX,s.NON_UNIQUE
  ORDER BY s.INDEX_NAME,s.SEQ_IN_INDEX`
 
 type tidbGroupIndex struct {
-	name    string
-	id      int64
-	columns []TiDBGroupColumn
-	invalid bool
+	name      string
+	id        int64
+	columns   []TiDBGroupColumn
+	invalid   bool
+	leading   bool
+	nonunique int
 }
 
 // Check the actual comparison semantics on the pinned session. A collation
@@ -48,7 +50,7 @@ func tidbGroupOrderCheck(collation string) string {
  AND _%[1]s 0x6109 COLLATE %[2]s < _%[1]s'a!')`, strings.TrimSuffix(collation, "_bin"), collation)
 }
 
-func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string) (bool, error) {
+func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool) (bool, error) {
 	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
 		return false, nil
 	}
@@ -73,13 +75,13 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 			continue
 		}
 		if len(indexes) == 0 || indexes[len(indexes)-1].name != name {
-			indexes = append(indexes, &tidbGroupIndex{name: name, id: id})
+			indexes = append(indexes, &tidbGroupIndex{name: name, id: id, nonunique: nonunique, leading: allowDateIndex && datePrefix && field.String == p.Time.Name})
 		}
 		idx := indexes[len(indexes)-1]
 		col := TiDBGroupColumn{Column: Column{Name: field.String, SQLType: typ.String, Collation: collation.String, MaxBytes: int(width.Int64)}, Nullable: nullable.String == "YES"}
-		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != 1 || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
-			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) ||
-			((!datePrefix || seq <= 2) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
+		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != idx.nonunique || (nonunique != 1 && (!idx.leading || nonunique != 0)) || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
+			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || !typ.Valid || typ.String == "" ||
+			((!datePrefix || seq == 1 || seq == 2 && !idx.leading) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
 			(nullable.String != "YES" && nullable.String != "NO") || !extra.Valid || extra.String != "" {
 			idx.invalid = true
 		}
@@ -88,7 +90,16 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 	if rows.Err() != nil || rows.Close() != nil {
 		return false, sessionError(ctx, ErrStructure)
 	}
+	// Keep the original preference for an eligible group/date index.
+	// Both paths consume the same catalog read.
+	var leading *tidbGroupIndex
 	for _, idx := range indexes {
+		if idx.leading {
+			if leading == nil && !idx.invalid && len(idx.columns) <= 16 && idx.columns[0].Column == p.Time {
+				leading = idx
+			}
+			continue
+		}
 		if idx.invalid || len(idx.columns) < 2 || len(idx.columns) > 16 || (!datePrefix && len(idx.columns) != 4) || idx.columns[1].Column != p.Time {
 			continue
 		}
@@ -127,6 +138,9 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 		p.Shape, err = planHash(p.Shape, "tidb.grouped.v1", idx.name, idx.id, idx.columns)
 		return true, err
 	}
+	if leading != nil {
+		return p.bindDatePrefix(ctx, q, leading)
+	}
 	return false, nil
 }
 
@@ -147,7 +161,7 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 	cfg := p.Spec.TiDBScan
 	if cfg.GroupIndex != "" {
 		candidate := *p
-		ok, err := tidbGroupMetadata(ctx, c, &candidate, cfg.GroupIndex)
+		ok, err := tidbGroupMetadata(ctx, c, &candidate, cfg.GroupIndex, preview.AllowDateIndex)
 		if err != nil {
 			return err
 		}

@@ -331,6 +331,11 @@ func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
 		group = pos.fields[0]
 		keys[i].Key = [][]byte{pos.id}
 	}
+	if p.UsesDateIndex() {
+		// The date is re-evaluated on the locked PRIMARY row. There is
+		// no independently mutable grouping column in this plan.
+		return keys, tidbScope{}, nil
+	}
 	pred, args := groupComparison(p.Prefix[0], group, false)
 	return keys, tidbScope{" AND " + pred, args}, nil
 }

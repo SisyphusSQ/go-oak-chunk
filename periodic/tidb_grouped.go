@@ -63,7 +63,17 @@ func (p TiDBPlan) decodePosition(c Cursor) (tidbPosition, error) {
 		return pos, ErrCursor
 	}
 	pos.ordinal = n
-	for i, col := range p.GroupColumns {
+	offset := 0
+	if p.UsesDateIndex() {
+		// Reuse the signed date/handle encoding with a fixed absent group.
+		// This single range has no per-group end checkpoints.
+		if n != 1 || phase != "row" || string(c.Key[1]) != "\x00" {
+			return pos, ErrCursor
+		}
+		offset = 1
+	}
+	for j, col := range p.GroupColumns {
+		i := j + offset
 		part := c.Key[i+1]
 		if len(part) == 0 || part[0] > 1 || part[0] == 0 && len(part) != 1 {
 			return pos, ErrCursor
@@ -124,6 +134,12 @@ func tidbRangeValue(v sql.NullString) string {
 }
 
 func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview bool) (*tidbPosition, error) {
+	if p.UsesDateIndex() {
+		if prev != nil {
+			return nil, nil
+		}
+		return &tidbPosition{ordinal: 1}, nil
+	}
 	col := quoted(p.Prefix[0])
 	pos := tidbPosition{ordinal: 1}
 	if prev != nil {
@@ -201,6 +217,9 @@ func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error
 	high, err := tidbValues(p.Plan, p.HighKey)
 	if err != nil {
 		return tidbGroupQuery{}, err
+	}
+	if p.UsesDateIndex() {
+		return p.dateIndexQuery(pos, limit, high[0]), nil
 	}
 	if p.datePrefix() {
 		return p.datePageQuery(pos, limit, high[0]), nil
@@ -287,6 +306,9 @@ func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimite
 				scans++
 				desc := v[info].String
 				order := strings.LastIndex(desc, ", keep order:")
+				if p.UsesDateIndex() && (order < 0 || desc[:order] != "range:"+s.lower || strings.SplitN(desc[order+2:], ",", 2)[0] != "keep order:true") {
+					valid = false
+				}
 				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") || strings.Contains(desc[order:], ", desc") {
 					valid = false
 				}
@@ -403,6 +425,12 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows))
 	if err != nil || len(page) > 0 {
 		return page, err
+	}
+	if p.UsesDateIndex() {
+		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+		defer cancel()
+		_, err = r.engine.recheck(op, r.conn, r.req.Writer, p)
+		return nil, err
 	}
 	// Group exhaustion advances only via an authorized zero-row receipt.
 	r.scanOnly = true
