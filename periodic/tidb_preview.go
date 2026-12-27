@@ -27,6 +27,11 @@ type TiDBPreview struct {
 	// eligible group/date index is available. Requires GroupDatePrefix.
 	// The selected index and cursor shape are part of the plan digest.
 	AllowDateIndex bool
+	// ProbeHighGroup reads a candidate group with the fresh high handle
+	// and checks the rest of the ordered domain before using it. Requires
+	// GroupDatePrefix, SampleFromHigh and a positive HighReadTimeout.
+	// The hint is in memory only and has no authority on resume.
+	ProbeHighGroup bool
 	// VerifyISO is called only for ISO columns, after the session, physical
 	// table, key, column and safety checks. True requires a verified successful
 	// sample for this exact target, schema and cleanup rule. The controller
@@ -55,6 +60,9 @@ type TiDBISOCheck struct {
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
 	if preview.AllowDateIndex && (s.TiDBScan == nil || !s.TiDBScan.GroupDatePrefix) {
+		return TiDBPlan{}, ErrPlan
+	}
+	if preview.ProbeHighGroup && (s.TiDBScan == nil || s.TiDBScan.GroupIndex == "" || !s.TiDBScan.GroupDatePrefix || !s.TiDBScan.SampleFromHigh || preview.HighReadTimeout <= 0) {
 		return TiDBPlan{}, ErrPlan
 	}
 	if preview.AfterISOSample != nil && preview.VerifyISO == nil {
@@ -100,7 +108,7 @@ func (v TiDBPreview) sampled(ctx context.Context) error {
 
 // Always obtain a fresh ceiling, including on a verified hit and when the
 // date on the highest handle is NULL. Only publish it after EOF and Close.
-func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *tidbLimiter, verified bool) error {
+func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *tidbLimiter, verified bool, group string) error {
 	base := p.Plan
 	high := v.HighReadTimeout
 	combined := !verified && high > 0 && singleISOHandle(base) && base.Spec.TiDBScan != nil && base.Spec.TiDBScan.SampleFromHigh
@@ -113,12 +121,12 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 		}
 	}
 	read := func(op context.Context) (int, error) {
-		if combined {
-			key, n, err := tidbSampleAndHigh(op, c, base, high)
+		if combined || group != "" {
+			ceiling, err := tidbPreviewHigh(op, c, base, high, combined, group)
 			if err == nil {
-				p.HighKey = key
+				p.HighKey, p.highGroup = ceiling.key, ceiling.group
 			}
-			return n, err
+			return ceiling.rows, err
 		}
 		key, err := tidbHigh(op, c, base, high)
 		if err != nil {
@@ -147,33 +155,51 @@ func (v TiDBPreview) bounds(ctx context.Context, c *sql.Conn, p *TiDBPlan, l *ti
 	return op.Err()
 }
 
-func tidbSampleAndHigh(ctx context.Context, q mysqlQuery, p Plan, budget time.Duration) ([][]byte, int, error) {
-	stmt := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ ", budget.Milliseconds()) + tidbColumns(p, "") + ", " + quoted(p.Time.Name) + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, " DESC") + " LIMIT 8"
+type tidbCeiling struct {
+	key   [][]byte
+	group sql.NullString
+	rows  int
+}
+
+func tidbPreviewHigh(ctx context.Context, q mysqlQuery, p Plan, budget time.Duration, sample bool, group string) (tidbCeiling, error) {
+	var result tidbCeiling
+	columns, limit := tidbColumns(p, ""), 1
+	var value, hint sql.NullString
+	var extra []any
+	if sample {
+		columns += ", " + quoted(p.Time.Name)
+		extra = append(extra, &value)
+		limit = 8
+	}
+	if group != "" {
+		columns += ", " + quoted(group)
+		extra = append(extra, &hint)
+	}
+	stmt := fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ ", budget.Milliseconds()) + columns + " FROM " + tidbSource(p) + " ORDER BY " + tidbColumns(p, " DESC") + fmt.Sprintf(" LIMIT %d", limit)
 	rows, err := q.QueryContext(ctx, stmt)
 	if err != nil {
-		return nil, 0, sessionError(ctx, ErrCandidate)
+		return result, sessionError(ctx, ErrCandidate)
 	}
 	defer rows.Close()
-	var high [][]byte
-	n := 0
 	for rows.Next() {
-		n++
-		var value sql.NullString
-		key, err := tidbScan(rows, p, &value)
-		if err != nil || n > 8 {
-			return nil, n, ErrStructure
+		result.rows++
+		key, err := tidbScan(rows, p, extra...)
+		if err != nil || result.rows > limit {
+			return result, ErrStructure
 		}
 		if value.Valid {
 			if _, err := tidbParseISO(value.String); err != nil {
-				return nil, n, err
+				return result, err
 			}
 		}
-		if n == 1 {
-			high = key.Key
+		if result.rows == 1 {
+			result.key, result.group = key.Key, hint
+		} else if hint != result.group {
+			result.group = sql.NullString{}
 		}
 	}
 	if rows.Err() != nil || rows.Close() != nil || ctx.Err() != nil {
-		return nil, n, sessionError(ctx, ErrCandidate)
+		return result, sessionError(ctx, ErrCandidate)
 	}
-	return high, n, nil
+	return result, nil
 }

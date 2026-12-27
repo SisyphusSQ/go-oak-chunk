@@ -3,6 +3,7 @@ package periodic
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,9 +13,10 @@ import (
 // exhausted group. Its ordinal also fences newly appearing groups on resume.
 // Component tags distinguish SQL NULL from an empty string in every encoding.
 type tidbPosition struct {
-	ordinal int
-	fields  [4]sql.NullString // group, date, first suffix, second suffix
-	id      []byte
+	ordinal     int
+	lastPreview bool              // only for this discovery, never encoded in a checkpoint
+	fields      [4]sql.NullString // group, date, first suffix, second suffix
+	id          []byte
 }
 
 func (pos tidbPosition) cursor() Cursor {
@@ -133,6 +135,49 @@ func tidbRangeValue(v sql.NullString) string {
 	return strconv.Quote(tidbOrderKey(v))
 }
 
+// A short simple value keeps the two EXPLAIN bounds unambiguous.
+// Parameters always carry the actual value. No group need be trusted.
+func (p TiDBPlan) groupHint() sql.NullString {
+	v := p.highGroup
+	if !p.datePrefix() || len(p.GroupColumns) != 2 || !v.Valid || len(v.String) == 0 || len(v.String) > 128 || !validGroupValue(p.GroupColumns[0], v) {
+		return sql.NullString{}
+	}
+	for _, r := range v.String {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return sql.NullString{}
+		}
+	}
+	return v
+}
+
+// The seed only changes the first non-NULL seek. Query NULL and all
+// strict successors in the usual order, including after a group ends.
+func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string) (tidbGroupQuery, sql.NullString, error) {
+	col := quoted(p.Prefix[0])
+	start := "SELECT /*+ MAX_EXECUTION_TIME(" + timeout + ") */ " + col + " FROM " + p.groupSource() + " WHERE " + col
+	order := " ORDER BY " + col + " LIMIT 1"
+	pred, lower, args := " >= ?", `["",`, []any{""}
+	if null {
+		pred, lower, args = " IS NULL", "[NULL,", nil
+	} else if prev != nil && prev.fields[0].Valid {
+		pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
+	} else if seed := p.groupHint(); seed.Valid {
+		// Only a verified pair of ranges can replace the ordinary first
+		// seek. A failed read is never retried here.
+		literal := p.groupLiteral(seed)
+		rest := tidbGroupQuery{
+			stmt:  start + " >= ? AND " + col + " <> ?" + order,
+			args:  []any{"", seed.String},
+			lower: `["",` + literal + "), (" + literal + ",+inf]",
+		}
+		if err := rest.explainRange(ctx, q, l, p, true); !errors.Is(err, errTiDBIndexPlan) {
+			return rest, seed, err
+		}
+	}
+	query := tidbGroupQuery{start + pred + order, args, lower}
+	return query, sql.NullString{}, query.explain(ctx, q, l, p)
+}
+
 func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview bool) (*tidbPosition, error) {
 	if p.UsesDateIndex() {
 		if prev != nil {
@@ -140,7 +185,6 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		}
 		return &tidbPosition{ordinal: 1}, nil
 	}
-	col := quoted(p.Prefix[0])
 	pos := tidbPosition{ordinal: 1}
 	if prev != nil {
 		pos.ordinal = prev.ordinal + 1
@@ -148,12 +192,6 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 	// IS NOT NULL alone can become IndexFullScan in TiDB. Empty string is
 	// the least non-null value for the admitted varchar collations.
 	for null := prev == nil && p.GroupColumns[0].Nullable; ; null = false {
-		pred, lower, args := " >= ?", `["",`, []any{""}
-		if null {
-			pred, lower, args = " IS NULL", "[NULL,", nil
-		} else if prev != nil && prev.fields[0].Valid {
-			pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
-		}
 		hint := "3000"
 		limit := l.statement
 		if d := l.config.GroupReadTimeout; d > 0 {
@@ -163,15 +201,19 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 				limit = d
 			}
 		}
-		query := tidbGroupQuery{"SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ " + col + " FROM " + p.groupSource() + " WHERE " + col + pred + " ORDER BY " + col + " LIMIT 1", args, lower}
-		if err := query.explain(ctx, q, l, p); err != nil {
+		query, seed, err := p.groupSeek(ctx, q, l, prev, null, hint)
+		if err != nil {
 			return nil, err
 		}
 		found := false
-		err := l.doWithin(ctx, false, limit, func(op context.Context) (int, error) {
+		err = l.doWithin(ctx, false, limit, func(op context.Context) (int, error) {
 			var value sql.NullString
 			err := q.QueryRowContext(op, query.stmt, query.args...).Scan(&value)
 			if err == sql.ErrNoRows {
+				if seed.Valid {
+					pos.fields[0], found, pos.lastPreview = seed, true, preview
+					l.stats.Groups++
+				}
 				return 0, nil
 			}
 			if err != nil || value.Valid == null || !validGroupValue(p.GroupColumns[0], value) {
@@ -179,6 +221,16 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			}
 			if prev != nil && prev.fields[0].Valid && p.groupOrder(value) <= p.groupOrder(prev.fields[0]) {
 				return 1, ErrCandidate
+			}
+			if seed.Valid {
+				// An earlier value wins. A vanished seed yields at most
+				// an empty range before the normal strict successor.
+				switch strings.Compare(p.groupOrder(value), p.groupOrder(seed)) {
+				case 0:
+					return 1, ErrCandidate
+				case 1:
+					value = seed
+				}
 			}
 			pos.fields[0], found = value, true
 			l.stats.Groups++
@@ -273,6 +325,10 @@ func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error
 }
 
 func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan) error {
+	return s.explainRange(ctx, q, l, p, p.UsesDateIndex())
+}
+
+func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact bool) error {
 	return l.do(ctx, true, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, "EXPLAIN "+s.stmt, s.args...)
 		if err != nil {
@@ -306,7 +362,7 @@ func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimite
 				scans++
 				desc := v[info].String
 				order := strings.LastIndex(desc, ", keep order:")
-				if p.UsesDateIndex() && (order < 0 || desc[:order] != "range:"+s.lower || strings.SplitN(desc[order+2:], ",", 2)[0] != "keep order:true") {
+				if exact && (order < 0 || desc[:order] != "range:"+s.lower || strings.SplitN(desc[order+2:], ",", 2)[0] != "keep order:true") {
 					valid = false
 				}
 				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") || strings.Contains(desc[order:], ", desc") {

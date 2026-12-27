@@ -271,7 +271,7 @@ func (e TiDBEngine) plan(ctx context.Context, c *sql.Conn, s Spec, count CountRe
 	}
 	p := TiDBPlan{Plan: base}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	if err := preview.bounds(op, c, &p, nil, verified); err != nil {
+	if err := preview.bounds(op, c, &p, nil, verified, ""); err != nil {
 		return p, err
 	}
 	if p.HighKey != nil {

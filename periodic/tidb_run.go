@@ -131,6 +131,9 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 	if err != nil {
 		return nil, err
 	}
+	if req.Resume == nil && p.datePrefix() && !p.UsesDateIndex() {
+		p.highGroup = req.Plan.highGroup
+	}
 	if len(p.PK)*req.Remaining.BatchSize+1100 > 65535 {
 		return nil, ErrBudget
 	}

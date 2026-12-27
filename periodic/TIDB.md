@@ -171,6 +171,27 @@ Per-request timeouts, the group limit, ordered range checks and serialized
 plan stay unchanged. A timeout aborts the preview even after some groups
 were found.
 
+### Optional probe for a common group
+
+Set `TiDBPreview.ProbeHighGroup` only for fresh high-end ISO previews with
+`GroupDatePrefix`, `SampleFromHigh`, a group index and a positive
+`HighReadTimeout`. The default is off. On an eligible group/date
+index the ceiling read also returns a possible grouping value. Only
+a single simple nonempty value across the returned rows is eligible.
+The verified-sample path still reads just one handle and does not
+inspect the date again. This adds no catalog query.
+
+The first non-NULL seek can exclude the observed value while checking
+both remaining ranges in ascending order. An unsuitable EXPLAIN
+uses the ordinary seek. A read error stops the scan. A smaller group
+takes precedence. An empty complement saves one EXPLAIN and one seek
+during preview. NULL still has its own probe. The chosen range still
+requires its normal date and handle checks, even if the group vanished.
+The same in-memory plan can repeat the probe at execution and always
+checks successors after a group ends. The hint is absent from JSON,
+the plan digest and checkpoints. A resumed scan uses ordinary seeks.
+Neither the statement budgets nor the locked row checks change.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.

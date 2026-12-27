@@ -888,6 +888,10 @@ func TestOBLockWaitUnboundedWithProgressAndBreakers(t *testing.T) {
 			}
 			f.deleteResult = func(id int64) (driver.Result, error) {
 				if p := slotPart[id].Load(); p != nil && *p == "p1" {
+					// Advance virtual time only after ready permits finish.
+					// This case isolates the per-partition breaker. The
+					// permit race belongs to TestOBMixedRecovery.
+					time.Sleep(time.Millisecond)
 					return nil, &mysql.MySQLError{Number: 4012}
 				}
 				return driver.RowsAffected(1), nil
