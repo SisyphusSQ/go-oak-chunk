@@ -157,3 +157,72 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		t.Fatal("cutoff, NULL or high key changed", err, left)
 	}
 }
+
+// Cover a fast preview followed by multiple real receipts in the same group.
+// Adding a row before the hinted date must not narrow the next execution.
+func TestTiDBFirstDateProgressLocal(t *testing.T) {
+	c, _ := isolatedTiDB(t)
+	ctx := context.Background()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED, g VARCHAR(32) NOT NULL, dt VARCHAR(32), x INT, KEY by_time(g,dt,x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	defer exec("DROP TABLE events")
+	exec("INSERT INTO events VALUES(1,'first','2025-01-01',1),(2,'first','2025-02-01',2),(3,'first','2025-03-01',3),(4,'first','2025-04-01',4),(5,'next','2026-02-01',5)")
+	s := groupSpec()
+	s.TiDBScan.GroupDatePrefix, s.TiDBScan.SampleFromHigh = true, true
+	s.TiDBScan.PageRows, s.TiDBScan.RequestsPerSec = 2, 1000
+	s.TiDBScan.FirstPageReadTimeout = 5 * time.Second
+	e := TiDBEngine{CompactChecks: true}
+	opts := TiDBPreview{ProbeHighGroup: true, HighReadTimeout: 3 * time.Second, ProbeGroupDate: true, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}
+	preview := func(o TiDBPreview) TiDBPlan {
+		t.Helper()
+		p, err := e.PlanWithPreview(ctx, c, s, CountRequest{Cap: 1, Timeout: 10 * time.Second}, o)
+		if err != nil || p.Index != "by_time" || p.Count.State != "at_least" || p.Count.Rows != 1 {
+			t.Fatal("unexpected preview", err, p.Count, p.Fallback)
+		}
+		return p
+	}
+	run := func(p TiDBPlan, name string, rows int64) Result {
+		t.Helper()
+		w, err := e.Acquire(ctx, c, p.Spec.Target, "lease")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: name, UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest}, Window: Window{Unlimited: true}, Plan: p, Writer: w, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second, Rows: &rows}, NextNumber: 1}
+		r, err := e.NewRun(ctx, c, req, newTiDBFixture(t).hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := r.Run(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	prev := preview(opts)
+	old := run(prev, "previous", 3)
+	if old.ConfirmedRows != 3 || old.DurableCursor == nil || old.Batches != 2 {
+		t.Fatal("no multi-page receipt", old.ConfirmedRows, old.Batches)
+	}
+	prev.ScanStats.MaxLatency = tidbSlowScan - 1
+	opts.FirstGroup = prev.FirstGroupHint(*old.DurableCursor)
+	if opts.FirstGroup == nil {
+		t.Fatal("missing group")
+	}
+	exec("INSERT INTO events VALUES(0,'first','2024-12-01',0)")
+	full := preview(opts)
+	opts.ProbeFirstDate = true
+	hit := preview(opts)
+	if hit.Digest != full.Digest || hit.ScanStats.Requests != full.ScanStats.Requests+1 || hit.ScanStats.Rows != full.ScanStats.Rows {
+		t.Fatal("probe not retained", hit.ScanStats, full.ScanStats)
+	}
+	out := run(hit, "fresh", 10)
+	var left int
+	if err := c.QueryRowContext(ctx, "SELECT COUNT(*) FROM events WHERE g='first'").Scan(&left); err != nil || left != 0 || out.ConfirmedRows != 2 || out.Reason != oak.ControlledExhausted {
+		t.Fatal("execution skipped earlier rows", err, left, out.ConfirmedRows, out.Reason)
+	}
+}

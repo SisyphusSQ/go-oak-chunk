@@ -29,9 +29,10 @@ func (p TiDBPlan) FirstGroupHint(c Cursor) *TiDBFirstGroup {
 		return nil
 	}
 	h := &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: pos.fields[0]}
-	// An extra explained range costs a paced request even on a hit.
-	// Timing is only a cost hint. It cannot establish eligibility.
-	if p.ScanStats.MaxLatency >= tidbSlowScan {
+	// A fast subset probe says nothing about the cost of scanning the
+	// deleted prefix again. Keep the probe after more than a page of
+	// confirmed work in this first group. Neither signal grants a skip.
+	if p.ScanStats.MaxLatency >= tidbSlowScan || c.Confirmed > int64(p.Spec.TiDBScan.PageRows) {
 		h.date = pos.fields[1]
 	}
 	return h
