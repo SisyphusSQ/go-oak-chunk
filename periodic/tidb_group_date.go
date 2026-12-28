@@ -110,6 +110,9 @@ func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGrou
 
 func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
 	if pos.id == nil && len(p.GroupColumns) == 2 && p.datePrefix() {
+		if pos.ordinal == 1 && p.firstRead > 0 {
+			return p.firstRead
+		}
 		return p.Spec.TiDBScan.FirstPageReadTimeout
 	}
 	return 0
@@ -123,10 +126,14 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any) tidbGroup
 	pred, args := groupComparison(p.Prefix[0], p.groupBound(pos.fields[0]), false)
 	g := p.groupLiteral(pos.fields[0])
 	floor := "-inf"
+	start := pos.probeDate
 	if pos.id != nil {
+		start = pos.fields[1]
+	}
+	if start.Valid {
 		pred += " AND " + date + " >= ?"
-		args = append(args, pos.fields[1].String)
-		floor = strconv.Quote(pos.fields[1].String)
+		args = append(args, start.String)
+		floor = strconv.Quote(start.String)
 	}
 	cutoff := tidbCutoff(p.Plan)
 	pred += " AND " + date + " < ? AND " + id + " <= ?"

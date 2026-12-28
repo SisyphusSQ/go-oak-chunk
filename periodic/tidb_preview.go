@@ -36,6 +36,14 @@ type TiDBPreview struct {
 	// the group. Only a fresh group/date preview may use it to prove
 	// that a group has no eligible dates. It never changes execution.
 	ProbeGroupDate bool
+	// ProbeFirstDate permits a positive-only probe near a verified
+	// FirstGroup date when the count cap is one. A miss needs the full
+	// group. No historical date restricts a run.
+	ProbeFirstDate bool
+	// FirstGroupReadTimeout allows up to 8s on the first nonlocking
+	// page of the first group, inside the count deadline. Requires
+	// FirstPageReadTimeout of 5s. Execution must opt in separately.
+	FirstGroupReadTimeout time.Duration
 	// HighKeyHint is an optional canonical decimal lower bound for a
 	// verified, single-integer ISO high seek. It never becomes a ceiling
 	// by itself. An empty suffix requires a fresh unrestricted read;
@@ -71,6 +79,13 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.ProbeFirstDate && !preview.ProbeHighGroup {
+		return TiDBPlan{}, ErrPlan
+	}
+	if d := preview.FirstGroupReadTimeout; d != 0 && (d <= 5*time.Second || d > 8*time.Second || d%time.Millisecond != 0 ||
+		s.TiDBScan == nil || !s.TiDBScan.GroupDatePrefix || s.TiDBScan.FirstPageReadTimeout != 5*time.Second) {
+		return TiDBPlan{}, ErrBudget
+	}
 	if (preview.AllowDateIndex || preview.ProbeGroupDate) && (s.TiDBScan == nil || !s.TiDBScan.GroupDatePrefix) {
 		return TiDBPlan{}, ErrPlan
 	}

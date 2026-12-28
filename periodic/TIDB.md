@@ -257,6 +257,23 @@ cursor, recovery path, timeouts or locked row checks. A new execution on
 the original plan repeats discovery. Serialized plans and resumed scans
 do not recover this hint.
 
+### Checking for one match near a confirmed date
+
+With `ProbeHighGroup` and the verified `FirstGroup` above, a fresh preview
+can opt into `ProbeFirstDate` with a count cap of one. The hint carries
+a date only if the previous preview had a scan taking at least 250 ms.
+Fast previews incur no extra requests. After full group discovery,
+the first group must match the hint. The reader checks the
+ordinary entry plan and an ordered subset starting inclusively at the
+confirmed date. Both use the new high key and exclusive cutoff. One
+validated match proves `at_least 1`. The continuation plan still needs
+its own check. A clean miss or an unsuitable subset plan requires the
+ordinary page. Read errors, deadlines and cancellation stop the preview.
+The optional check costs one additional EXPLAIN on a hit and one extra
+page read on a miss. It can avoid scanning a long deleted prefix twice.
+Execution always searches the full group again, including earlier dates.
+No row or date from the probe becomes a checkpoint or a write permit.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
@@ -330,6 +347,18 @@ The preview deadline still bounds the entire plan. During execution the
 shorter statement limit wins. Continuations, date-leading scans, EXPLAIN
 budgets, row locks and DELETE keep their previous limits. Keep a serialized
 plan unchanged when resuming it.
+
+For an expensive first group, a caller that configured a five-second
+`FirstPageReadTimeout` can explicitly set
+`TiDBPreview.FirstGroupReadTimeout` to a whole number of milliseconds
+above five seconds and up to eight seconds. The total preview deadline
+still applies. This option covers only the first nonlocking page of
+group one. To give the initial full read the same allowance during
+execution, supply the original in-memory plan, a five-second statement
+limit and `TiDBRequest.UseFreshGroupReadTimeout`. Execution with a shorter
+limit, a serialized plan or a checkpoint keeps the ordinary limits.
+The run deadline, window, cancellation, row locks, write and receipt
+budgets remain in force. All new options default to off.
 
 A controller supplying `ReadSelectContext() context.Context` can also
 implement `TiDBReadDrainCause() error`. Return a stable, distinct comparable

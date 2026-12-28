@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A grouped checkpoint is either the final admitted row of a page or an
@@ -16,6 +17,7 @@ type tidbPosition struct {
 	ordinal      int
 	lastPreview  bool              // only for this discovery, never encoded in a checkpoint
 	emptyPreview bool              // the first date ruled out the entire group in this seek
+	probeDate    sql.NullString    // positive-only preview probe, never encoded
 	fields       [4]sql.NullString // group, date, first suffix, second suffix
 	id           []byte
 }
@@ -430,6 +432,8 @@ func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbL
 }
 
 func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
+	probe := pos.probeDate
+	pos.probeDate = sql.NullString{}
 	query, err := p.groupQuery(pos, limit)
 	if err != nil {
 		return nil, err
@@ -440,15 +444,37 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 	if preview && pos.emptyPreview && pos.id == nil {
 		return nil, nil
 	}
+	if preview && probe.Valid && pos.id == nil && pos.ordinal == 1 && limit == 1 && len(p.GroupColumns) == 2 && p.datePrefix() {
+		// Check the ordinary first-page plan above even on a hit. Only
+		// an ineligible probe plan or a clean miss can use the full page.
+		tail := pos
+		tail.probeDate = probe
+		subset, err := p.groupQuery(tail, 1)
+		if err != nil {
+			return nil, err
+		}
+		if err = subset.explainRange(ctx, q, l, p, true); err == nil {
+			page, err := p.readGroupPage(ctx, q, l, tail, 1, true, subset)
+			if err != nil || len(page) != 0 {
+				return page, err
+			}
+		} else if !errors.Is(err, errTiDBIndexPlan) {
+			return nil, err
+		}
+	}
+	return p.readGroupPage(ctx, q, l, pos, limit, preview, query)
+}
+
+func (p TiDBPlan) readGroupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool, query tidbGroupQuery) ([]Cursor, error) {
 	var page []Cursor
 	budget := l.statement
 	if d := p.firstPageReadTimeout(pos); d > 0 {
 		budget = min(budget, d)
-		if preview {
+		if preview || d > 5*time.Second && l.statement == 5*time.Second {
 			budget = d
 		}
 	}
-	err = l.doWithin(ctx, false, budget, func(op context.Context) (int, error) {
+	err := l.doWithin(ctx, false, budget, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, query.stmt, query.args...)
 		if err != nil {
 			return 0, sessionError(op, ErrCandidate)
@@ -471,7 +497,7 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			seen[string(cur.id)] = true
 			if ok, err := tidbEligibleDate(cur.fields[1], p.Plan); err != nil {
 				return len(page), err
-			} else if !ok {
+			} else if !ok || pos.probeDate.Valid && cur.fields[1].String < pos.probeDate.String {
 				return len(page), ErrCandidate
 			}
 			key := cur.cursor()
