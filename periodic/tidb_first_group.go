@@ -30,17 +30,54 @@ func (p TiDBPlan) DateIndexHint(c Cursor) *TiDBFirstGroup {
 	return p.confirmedFirstRow(c, true)
 }
 
-func (p TiDBPlan) confirmedFirstRow(c Cursor, single bool) *TiDBFirstGroup {
+// ProgressGroupHint extracts only a split, never a date or continuation
+// bound. The caller must verify the completed run and receipt as for
+// FirstGroupHint. A later group also needs a verified earlier split for
+// this same table shape. Never substitute the later group for the first.
+func (p TiDBPlan) ProgressGroupHint(c Cursor, earlier *TiDBFirstGroup) *TiDBFirstGroup {
+	if !p.datePrefix() || len(p.GroupColumns) != 2 || p.ScanStats == nil ||
+		p.ScanStats.Groups < 2 || p.ScanStats.Groups > int64(p.Spec.TiDBScan.MaxGroups) ||
+		c.Confirmed <= int64(p.Spec.TiDBScan.PageRows) {
+		return nil
+	}
+	pos, ok := p.confirmedHintPosition(c)
+	if !ok || int64(pos.ordinal) > p.ScanStats.Groups {
+		return nil
+	}
+	split := p.simpleGroup(pos.fields[0])
+	if !split.Valid {
+		return nil
+	}
+	if pos.ordinal == 1 {
+		if pos.id != nil {
+			return nil
+		}
+	} else {
+		prev := earlier.forPlan(p)
+		if !prev.Valid || p.groupOrder(prev) >= p.groupOrder(split) {
+			return nil
+		}
+		split = prev
+	}
+	return &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: split}
+}
+
+func (p TiDBPlan) confirmedHintPosition(c Cursor) (tidbPosition, bool) {
 	if len(p.PK) != 1 || len(p.HighKey) != 1 || !tidbValidSpec(p.Spec) || p.Version != string(TiDBTuple) || p.Spec.Target.TableID == "" ||
 		p.Index == "" || p.Shape == "" || p.Digest == "" || p.Digest != c.Digest || c.Version != p.Version ||
 		c.Number <= 0 || c.Confirmed <= 0 || c.RunID == "" {
-		return nil
+		return tidbPosition{}, false
 	}
 	if digest, err := p.digest(); err != nil || digest != p.Digest {
-		return nil
+		return tidbPosition{}, false
 	}
 	pos, err := p.decodePosition(c)
-	if err != nil || pos.ordinal != 1 || pos.id == nil || !single && !p.simpleGroup(pos.fields[0]).Valid {
+	return pos, err == nil
+}
+
+func (p TiDBPlan) confirmedFirstRow(c Cursor, single bool) *TiDBFirstGroup {
+	pos, ok := p.confirmedHintPosition(c)
+	if !ok || pos.ordinal != 1 || pos.id == nil || !single && !p.simpleGroup(pos.fields[0]).Valid {
 		return nil
 	}
 	h := &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: pos.fields[0], dateIndex: single}

@@ -126,7 +126,9 @@ func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
 
 func (p TiDBPlan) datePageSelect(pos tidbPosition) string {
 	hint := "3000"
-	if d := p.firstPageReadTimeout(pos); d > 0 {
+	if pos.id != nil && p.continued {
+		hint = "5000"
+	} else if d := p.firstPageReadTimeout(pos); d > 0 {
 		hint = strconv.FormatInt(d.Milliseconds(), 10)
 	}
 	return "SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ "

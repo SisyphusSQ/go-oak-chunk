@@ -26,6 +26,7 @@ type TiDBPlan struct {
 	ScanStats    *TiDBScanStats    `json:",omitempty"`
 	highGroup    sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
 	firstGroup   sql.NullString    // transient split point, never a lower bound on the new scan
+	continued    bool              // fresh grouped continuation only, never serialized
 	firstRead    time.Duration     // initial fresh page only, never restored from a checkpoint
 	probeHit     bool              // a positive subset read left the full group prefix untested
 	noPad        bool              // derived on every metadata check, bound into Shape
@@ -80,6 +81,10 @@ type TiDBRequest struct {
 	// a fresh 8s preview found a candidate using a first-group date probe.
 	// Requires UseFreshGroupReadTimeout. Never changes the scan bounds.
 	UseProbedGroupReadTimeout bool
+	// UseContinuedGroupReadTimeout lets nonlocking group/date continuation
+	// pages use the existing five-second statement limit on a fresh run.
+	// Requires UseFreshGroupReadTimeout. It never retries an interruption.
+	UseContinuedGroupReadTimeout bool
 	// ISOScanRows opts single integer clustered keys into bounded date prefiltering.
 	// Zero preserves locked-page scanning. Empty pages require the same durable
 	// zero-row acknowledgement but have NoWrite effect and no target transaction.
