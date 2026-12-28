@@ -147,7 +147,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 			// provisional hold. fill still charges the full row/rate budget.
 			align := len(p.beforeBegin) > 0 && len(p.beforeBegin) <= 2 && p.preparing == 0 &&
 				!p.flushable() && !p.receiptGap() && p.alignBeforeBegin()
-			if p.eventReception && (len(p.ready) > 0 || align) && !p.preparationStopped(ctx) {
+			if p.eventReception && (p.overlapPermitRead() || align) && !p.preparationStopped(ctx) {
 				if err := p.fill(ctx); err != nil {
 					return p.drain(ctx, err)
 				}

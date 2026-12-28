@@ -90,6 +90,11 @@ func (p *obPipeline) sparseWave(receipt bool) bool {
 	if receipt {
 		return len(p.issued) < 3 || p.issued[2].finished.IsZero()
 	}
+	// Once two permits can share registration, don't spend the extended
+	// grace on a third while a five-slot candidate is parked before BEGIN.
+	if p.width == 5 && len(p.beforeBegin) > 0 {
+		return len(p.ready) < 2
+	}
 	return len(p.ready) < 3
 }
 
@@ -110,13 +115,57 @@ func (p *obPipeline) groupDeadline(first time.Time, wait time.Duration) time.Tim
 	return until
 }
 
+// A short speculative read racing a long registration usually spends
+// the rest of the call parked before BEGIN. Let the next fill start it
+// alongside the authorized writers. Explicit reader alignment can still
+// reuse a slot now, and slow reads retain their full overlap.
+func (p *obPipeline) overlapPermitRead() bool {
+	if len(p.ready) == 0 {
+		return false
+	}
+	w := p.feedback.window
+	cost := p.lastPermit.end.Sub(p.lastPermit.start)
+	if (p.width != 5 && p.width != 6) || !p.allowSparseGrouping() ||
+		!w.hasHeadroom(p.width) || cost < 150*time.Millisecond {
+		return true
+	}
+	read := w.stages.candidate / time.Duration(w.batches)
+	return read <= 0 || read > cost/4
+}
+
 // Refill slots from a settled prefix before granting BEGIN to waiting
 // readers. This gives the next candidate a chance to share registration,
 // without opening a transaction or allocating a provisional batch.
 func (p *obPipeline) alignBeforeBegin() bool {
+	if p.width == 5 {
+		return p.fiveReadGrace() > 0
+	}
 	return p.width >= 6 && p.allowSparseGrouping() && p.fragmentedWaves(false) &&
 		p.lastPermit.end.Sub(p.lastPermit.start) >= 150*time.Millisecond &&
 		p.lastReceipts[1].end.Sub(p.lastReceipts[1].start) >= 96*time.Millisecond
+}
+
+// At five, a single reader can align both permit and receipt waves.
+// Do not wait for a third reader. Require a measured peer that can fit
+// inside the grace, even when the callback itself was unusually slow.
+func (p *obPipeline) fiveReadGrace() time.Duration {
+	if len(p.beforeBegin) != 1 || !p.allowSparseGrouping() ||
+		(!p.fragmentedWaves(false) && !p.fragmentedWaves(true)) {
+		return 0
+	}
+	t := p.beforeBegin[0]
+	permit, receipt := p.lastPermit, p.lastReceipts[1]
+	cost := receipt.end.Sub(receipt.start)
+	if t.throttle > 0 || t.gapRead || !t.catalog.IsZero() || permit.end.Sub(permit.start) < 150*time.Millisecond || cost < 96*time.Millisecond {
+		return 0
+	}
+	w := p.feedback.window
+	candidate := w.stages.candidate / time.Duration(w.batches)
+	bound := min(cost/5, 25*time.Millisecond)
+	if candidate <= 0 || candidate > bound {
+		return 0
+	}
+	return min(candidate+3*time.Millisecond, bound)
 }
 
 // No open preparation, gap or ready hook can be delayed here. Stop at
@@ -132,7 +181,12 @@ func (p *obPipeline) groupBeforeBegin(ctx context.Context) {
 		return
 	}
 	wait := min(cost/12, 10*time.Millisecond)
-	if p.alignBeforeBegin() {
+	if w := p.feedback.window; p.width == 5 && w != nil && w.batches >= 2*int64(p.width) {
+		wait = p.fiveReadGrace()
+		if wait == 0 {
+			return
+		}
+	} else if p.alignBeforeBegin() {
 		wait = min(cost/6, 25*time.Millisecond)
 		// A measured candidate read can outlast the fixed grace. Only
 		// wait for a peer that can plausibly join inside one third of the
@@ -221,6 +275,11 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 		wait = min(cost/4, 40*time.Millisecond)
 		if p.fragmentedWaves(receipt) {
 			extra := min(cost/3, 50*time.Millisecond)
+			// A lone receipt has no pending BEGIN or permit (groupStart).
+			// Give an adjacent writer a little more skew within the same cap.
+			if receipt && p.width == 5 && p.issued[1].finished.IsZero() && !last.end.IsZero() {
+				extra = min(cost/5*2, 50*time.Millisecond)
+			}
 			if receipt || p.groupHasBudget(now, cost, extra) {
 				wait = extra
 			}
@@ -251,17 +310,27 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 				return
 			}
 			oldest := p.groupStart(receipt)
-			if wait > baseWait && !p.sparseWave(receipt) {
-				// A third peer ends the extension, even mid-collection.
-				wait = baseWait
-				until = minDeadline(until, first.Add(baseWait))
+			if oldest.IsZero() || oldest.Before(first) {
+				return
+			}
+			// A second receipt ends the lone-receipt grace. A full
+			// group ends all extensions. Never move the anchor.
+			bound := wait
+			if !p.sparseWave(receipt) {
+				bound = baseWait
+			} else if receipt && p.width == 5 && !p.issued[1].finished.IsZero() {
+				bound = cost / 3
+			}
+			if bound < wait {
+				wait = bound
+				until = minDeadline(until, first.Add(wait))
 				if !time.Now().Before(until) {
 					return
 				}
 				timer.Reset(time.Until(until))
 			}
 			now = time.Now()
-			if oldest.IsZero() || oldest.Before(first) || !now.Before(until) || (!receipt && !p.groupHasBudget(now, cost, until.Sub(now))) {
+			if !now.Before(until) || (!receipt && !p.groupHasBudget(now, cost, until.Sub(now))) {
 				return
 			}
 		}
