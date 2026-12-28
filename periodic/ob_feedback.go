@@ -28,6 +28,8 @@ type obFeedback struct {
 	pressure    obFeedbackPressure
 	recent      obPerformance // previous eligible window at the same width
 	fromFour    bool          // allow a single above-goal probe on this visit to five
+	failedProbe obPerformance // soft miss preserved for at most two windows
+	retrying    bool          // a recovery probe cannot earn another early retry
 	recoverFive bool          // only after sustained pressure at a proven five
 }
 
@@ -132,7 +134,7 @@ func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) boo
 	}
 	f := &p.feedback
 	if elapsed < 15*time.Second || w.earlyChecked || p.width >= 7 || p.width >= p.widthLimit() ||
-		p.groupRecovery || f.probe.rate <= 0 || f.confirming || f.cooldown > 0 || f.pressure != obNoPressure {
+		p.groupRecovery || f.probe.rate <= 0 || f.retrying || f.confirming || f.cooldown > 0 || f.pressure != obNoPressure {
 		return false
 	}
 	w.earlyChecked = true
@@ -141,6 +143,11 @@ func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) boo
 	}
 	m := w.performance(elapsed)
 	if m.rate >= float64(p.feedbackTarget)*obHoldFraction {
+		// A clean climb from four can also try six near (but below)
+		// the goal. Exclude targets at the token bucket ceiling.
+		if p.width == 5 && f.fromFour && p.feedbackTarget < p.req.Remaining.RowsPerSec {
+			return m.rate < float64(p.feedbackTarget) && w.lowLoad(5, m) && m.cleanGain(f.probe)
+		}
 		return p.canProbeSeven(w, m)
 	}
 	return m.cleanGain(f.probe)
@@ -287,14 +294,32 @@ func (f *obFeedback) recheckReason(width int, previous, current obPerformance, g
 	}
 	// Preserve probe_recheck for existing gains. A near-target five
 	// can also tolerate one costly six-slot sample with little gain.
-	if width == 6 && slower && previous.rate >= goal*0.95 && previous.rate < goal &&
-		f.window.moderateSix(current) {
+	// Further from target require no throughput loss at all.
+	if width == 6 && slower && previous.rate < goal && f.window.moderateSix(current) &&
+		(previous.rate >= goal*0.95 || (previous.rate >= goal*0.85 && current.rate >= previous.rate)) {
 		return "probe_hold_latency"
 	}
 	return ""
 }
 
+func (m obPerformance) retrySample() bool {
+	return m.rate > 0 && m.mean > 0 && m.mean < obSlowDelete/2 && m.p95 > 0 && m.p95 < obProbeTailLimit
+}
+
+// Remember a single, unthrottled soft miss. Confirmation failures,
+// expensive tails and repeated retries take the full cooldown.
+func (f *obFeedback) failedStep(width int, current obPerformance, goal float64, eligible bool) int {
+	retry := eligible && !f.retrying && (width == 5 || width == 6) &&
+		f.window.hasHeadroom(width) && current.rate >= goal*0.80 && current.retrySample()
+	next := f.backOff(width)
+	if retry {
+		f.failedProbe = current
+	}
+	return next
+}
+
 func (f *obFeedback) holdTarget(width int, current obPerformance) (int, string) {
+	f.retrying = false
 	f.held = current
 	f.missed = false
 	return width, "target"
@@ -324,6 +349,8 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	f.pressure, f.recent = obNoPressure, obPerformance{}
 	previous, confirming := f.probe, f.confirming
 	f.probe, f.confirming = obPerformance{}, false
+	failed := f.failedProbe
+	f.failedProbe = obPerformance{}
 	cooling := f.cooldown > 0
 	if cooling {
 		f.cooldown--
@@ -338,6 +365,21 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		return f.holdTarget(width, current)
 	}
 	if cooling {
+		// Require a real cost improvement over the failed step, with idle
+		// slots at dispatch. The new lower-width sample becomes the baseline.
+		if failed.rate > 0 && width < limit && f.window.hasHeadroom(width) {
+			// A second-window retry also needs a clear rebound from the first.
+			if current.rate >= max(goal*0.85, failed.rate*obHoldFraction) && f.window.lowLoad(width, current) &&
+				5*f.window.activeSum <= 3*int64(width)*f.window.batches &&
+				failed.slowerThan(current) && !current.slowerThan(failed) &&
+				(f.cooldown == 1 || (recent.rate > 0 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent))) {
+				*f = obFeedback{probe: current, retrying: true}
+				return width + 1, "retry_probe"
+			}
+			if f.cooldown == 1 && current.retrySample() {
+				f.failedProbe, f.recent = failed, current
+			}
+		}
 		// A healthy first window can recover immediately. A weaker first
 		// sample must be followed by a clear gain without a cost increase.
 		if width == 4 && limit > 4 && f.recoverFive && f.window.lowLoad(4, current) {
@@ -347,7 +389,7 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 				current.mean < obSlowDelete/5 && current.p95 < obProbeTailLimit/2
 			if (f.cooldown == 1 && (current.rate >= goal*obHoldFraction || spare)) ||
 				(f.cooldown == 0 && recent.rate > 0 && current.rate >= goal*0.85 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent)) {
-				*f = obFeedback{probe: current}
+				*f = obFeedback{probe: current, retrying: true}
 				return 5, "recover_probe"
 			}
 			if f.cooldown == 1 {
@@ -396,7 +438,8 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 					return width, reason
 				}
 			}
-			return f.backOff(width), failure
+			eligible := previous.rate < goal && !confirming && pressure == obNoPressure
+			return f.failedStep(width, current, goal, eligible), failure
 		}
 		if headroomProbe {
 			// A gain over an above-goal reference already clears the goal.

@@ -123,25 +123,36 @@ func (p *obPipeline) overlapPermitRead() bool {
 	if len(p.ready) == 0 {
 		return false
 	}
-	return !p.shortRead(p.lastPermit, 150*time.Millisecond)
+	return !p.shortRead(false)
 }
 
-func (p *obPipeline) shortRead(last obIOInterval, threshold time.Duration) bool {
+func (p *obPipeline) shortRead(receipt bool) bool {
 	w := p.feedback.window
-	cost := last.end.Sub(last.start)
-	if (p.width != 5 && p.width != 6) || !p.allowSparseGrouping() ||
-		!w.hasHeadroom(p.width) || cost < threshold {
+	if p.feedbackTarget == 0 || p.groupRecovery || p.feedback.pressure != obNoPressure ||
+		p.width < 4 || p.width > 6 || !w.hasHeadroom(p.width) {
 		return false
 	}
+	cost, threshold := p.lastPermit.end.Sub(p.lastPermit.start), 150*time.Millisecond
+	if receipt {
+		cost, threshold = p.lastReceipts[1].end.Sub(p.lastReceipts[1].start), 96*time.Millisecond
+	}
 	read := w.stages.candidate / time.Duration(w.batches)
-	return read > 0 && read <= cost/4
+	if cost < threshold || read <= 0 || read > cost/4 {
+		return false
+	}
+	if p.feedback.cooldown == 0 && (p.width == 6 || (p.width == 5 && !receipt)) {
+		return true
+	}
+	// Else require measured fragmentation in this specific hook.
+	// In cooldown this only changes read timing, never the grace.
+	return p.width <= 5 && p.fragmentedWaves(receipt)
 }
 
 // If a contiguous prefix is already due, settle it before refilling.
 // Readers freed together can share the next registration without
 // spending a receipt round trip waiting for BEGIN.
 func (p *obPipeline) deferRefill() bool {
-	return p.width == 6 && p.eventReception && p.flushable() && p.shortRead(p.lastReceipts[1], 96*time.Millisecond)
+	return p.eventReception && p.flushable() && p.shortRead(true)
 }
 
 // Refill slots from a settled prefix before granting BEGIN to waiting
@@ -173,6 +184,10 @@ func (p *obPipeline) fiveReadGrace() time.Duration {
 	w := p.feedback.window
 	candidate := w.stages.candidate / time.Duration(w.batches)
 	bound := min(cost/5, 25*time.Millisecond)
+	// Include read jitter even when the mean fits the shorter grace.
+	if p.fragmentedWaves(false) && p.fragmentedWaves(true) {
+		bound = min(cost/4, 35*time.Millisecond)
+	}
 	if candidate <= 0 || candidate > bound {
 		return 0
 	}
