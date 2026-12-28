@@ -118,6 +118,14 @@ func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expect
 	return fresh, nil
 }
 
+func (req *TiDBRequest) allowContinuedRead(p TiDBPlan) bool {
+	return req.UseContinuedGroupReadTimeout && req.UseFreshGroupReadTimeout &&
+		req.Resume == nil && req.NextNumber == 1 && req.Confirmed == 0 &&
+		req.Remaining.Statement == 5*time.Second && req.Plan.firstRead == 8*time.Second &&
+		len(p.GroupColumns) == 2 && p.datePrefix() && p.Count.State == "at_least" && p.Count.Rows == 1 &&
+		p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second && p.Spec.TiDBScan.GroupReadTimeout == 5*time.Second
+}
+
 func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
 	if ctx == nil || c == nil {
 		return nil, ErrIdentity
@@ -138,6 +146,7 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		}
 		if req.UseFreshGroupReadTimeout && req.Remaining.Statement == 5*time.Second && p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second {
 			p.firstRead = req.Plan.firstRead
+			p.continued = req.allowContinuedRead(p)
 			p.probeHit = req.UseProbedGroupReadTimeout && req.NextNumber == 1 && req.Confirmed == 0 &&
 				req.Plan.probeHit && p.firstGroup.Valid && p.firstRead == 8*time.Second &&
 				p.Count.State == "at_least" && p.Count.Rows == 1

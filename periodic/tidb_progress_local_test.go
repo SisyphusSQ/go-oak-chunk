@@ -1,0 +1,141 @@
+package periodic
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	oak "github.com/SisyphusSQ/go-oak-chunk/v3"
+)
+
+func TestTiDBProgressLocal(t *testing.T) {
+	c, _ := isolatedTiDB(t)
+	ctx := context.Background()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ddl := "CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED,g VARCHAR(32), dt VARCHAR(32), x INT, KEY by_time(g,dt,x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+	exec(ddl)
+	defer exec("DROP TABLE events")
+	exec("INSERT INTO events VALUES(10,'middle','2025-12-01',1),(11,'middle','2025-12-01',1),(12,'middle','2025-12-01',1),(14,'next','2025-12-01',1),(15,'next','2025-12-02',1),(17,'tail','2026-02-01',1),(20,'z',NULL,1)")
+	e := TiDBEngine{CompactChecks: true}
+	s := groupSpec()
+	cfg := s.TiDBScan
+	cfg.GroupDatePrefix = true
+	cfg.SampleFromHigh = true
+	cfg.FirstPageReadTimeout, cfg.GroupReadTimeout = 5*time.Second, 5*time.Second
+	cfg.RequestsPerSec, cfg.PageRows = 1000, 2
+	opts := TiDBPreview{HighReadTimeout: 8 * time.Second, GroupDiscoveryTimeout: 10 * time.Second, FirstGroupReadTimeout: 8 * time.Second, ExtendFirstGroupSeek: true, ProbeHighGroup: true, ProbeGroupDate: true, ProbeFirstDate: true, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}
+	preview := func(v TiDBPreview) TiDBPlan {
+		t.Helper()
+		p, err := e.PlanWithPreview(ctx, c, s, CountRequest{Cap: 1, Timeout: 10 * time.Second}, v)
+		if err != nil || p.Index != "by_time" || len(p.GroupColumns) != 2 {
+			t.Fatal("preview", err, p.Fallback)
+		}
+		return p
+	}
+	old := preview(opts)
+	writer, err := e.Acquire(ctx, c, old.Spec.Target, "lease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := TiDBRequest{Writer: writer, Binding: Binding{TaskID: "task", RunID: "earlier", UnitID: "unit", Epoch: 1, ApprovedDigest: old.Digest}, Plan: old, Window: Window{Unlimited: true}, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: true, UseContinuedGroupReadTimeout: true}
+	history := map[string]Cursor{}
+	f := newTiDBFixture(t)
+	save := f.hooks.AfterCommit
+	f.hooks.AfterCommit = func(op context.Context, r Receipt) error {
+		key := copyCursor(r.Batch.Next)
+		if err := save(op, r); err != nil {
+			return err
+		}
+		history[string(key.Key[0])] = key
+		return nil
+	}
+	run, err := e.NewRun(ctx, c, req, f.hooks)
+	if err != nil || !run.(*tidbRun).plan.continued {
+		t.Fatal("fresh allowance", err)
+	}
+	out, err := run.Run(ctx)
+	if err != nil || out.ConfirmedRows != 5 || out.Reason != oak.ControlledExhausted {
+		t.Fatal("original run", err, out.ConfirmedRows)
+	}
+	first := old.FirstGroupHint(history["row/1"])
+	for _, phase := range []string{"end/1", "row/2", "end/2"} {
+		opts.FirstGroup = old.ProgressGroupHint(history[phase], first)
+		if opts.FirstGroup == nil || opts.FirstGroup.date.Valid || opts.FirstGroup.split.String != "middle" {
+			t.Fatal("lost split", phase, history[phase].Confirmed)
+		}
+		// All the eligible rows disappeared, but the split is not proof of zero.
+		p := preview(opts)
+		if !p.firstGroup.Valid || p.Count.Rows != 0 || p.Count.State != "exact" {
+			t.Fatal("empty range", phase)
+		}
+	}
+	exec("INSERT INTO events VALUES (16,'next','2025-10-02',0)")
+	p := preview(opts)
+	if p.Count.Rows != 1 || !p.firstGroup.Valid {
+		t.Fatal("missing later candidate")
+	}
+	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), nil, false, "8000", true)
+	if err != nil || !seed.prefixOnly || query.lower != "[\"\",\"middle\")" {
+		t.Fatal("unbounded initial seek", err)
+	}
+	// A row in a vanished group, a smaller group, NULL and a later handle
+	// arrive after preview. Retain the frozen high key and validate each date.
+	exec("INSERT INTO events VALUES(1,NULL,'2025-02-29',0),(2,'alpha','2025-09-01',0),(3,'middle','2025-11-01',0),(21,'middle','2025-11-01',0)")
+	req.Plan = p
+	req.Binding.RunID = "fresh"
+	req.Binding.ApprovedDigest = p.Digest
+	for _, mode := range []string{"dirty", "before_commit", ""} {
+		if mode == "before_commit" {
+			exec("UPDATE events SET dt='2025-02-28' WHERE id=1")
+		}
+		f = newTiDBFixture(t)
+		f.fault = mode
+		run, err = e.NewRun(ctx, c, req, f.hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := run.Run(ctx)
+		if mode != "" {
+			if err == nil || result.DurableCursor != nil || result.ConfirmedRows != 0 || mode == "dirty" && !errors.Is(err, ErrTiDBISODate) {
+				t.Fatal("advanced on fault", mode, err)
+			}
+		} else if err != nil || result.ConfirmedRows != 4 || result.Reason != oak.ControlledExhausted {
+			t.Fatal("incomplete scan", err, result.ConfirmedRows)
+		}
+	}
+	var left string
+	if err = c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&left); err != nil || left != "17,20,21" {
+		t.Fatal("retained set", err, left)
+	}
+	// A failed acknowledgement after a real commit is never retried.
+	exec("INSERT INTO events VALUES (6,'alpha','2025-09-02',0),(7,'alpha','2025-09-02',0),(8,'alpha','2025-09-02',0)")
+	req.Plan = preview(opts)
+	req.Binding.RunID = "receipt"
+	req.Binding.ApprovedDigest = req.Plan.Digest
+	f = newTiDBFixture(t)
+	f.fault = "receipt"
+	run, err = e.NewRun(ctx, c, req, f.hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = run.Run(ctx)
+	var remain int
+	if qerr := c.QueryRowContext(ctx, "SELECT COUNT(*) FROM events WHERE g='alpha'").Scan(&remain); qerr != nil {
+		t.Fatal(qerr)
+	}
+	if !errors.Is(err, ErrReceipt) || out.Ack != Unconfirmed || out.Effect != Committed || out.DurableCursor != nil || out.ConfirmedRows != 0 || f.receipts != 1 || remain != 1 {
+		t.Fatal("unsafe receipt advance", err, remain)
+	}
+	exec("DROP TABLE events")
+	exec(ddl)
+	exec("INSERT INTO events VALUES(1,'middle','2025-12-01',0)")
+	if preview(opts).firstGroup.Valid {
+		t.Fatal("same-name replacement retained split")
+	}
+}

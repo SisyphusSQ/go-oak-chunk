@@ -429,6 +429,26 @@ The option adds no queries or retries. It does not extend the preview,
 EXPLAIN, lock, write, acknowledgement or run deadlines. Cancellation and
 the normal guard checks still apply. A timed-out read ends the attempt.
 
+For a grouped date prefix, `TiDBPlan.ProgressGroupHint` can retain a split
+after more than one page of confirmed work. Supply a verified plan and
+cursor from a completed run. The end of group one supplies its own split.
+For a later group, also pass the first-group hint from the preceding
+verified run on the same target, shape and index. Verify both bindings
+and receipts before use. A mismatch yields no hint. Pass the result as
+`TiDBPreview.FirstGroup`. It carries no date or continuation position.
+Discovery checks NULL, every earlier value, the split and its successors,
+including when the old group disappeared.
+
+`TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
+pages of a fresh grouped date scan use a five-second SQL hint within
+the existing five-second statement limit. It requires
+`UseFreshGroupReadTimeout`, an in-memory eight-second first-group preview,
+five-second `GroupReadTimeout` and `FirstPageReadTimeout`, a positive
+count capped at one, and a fresh first batch without a checkpoint or
+confirmed rows. The default SQL hint remains three seconds. A shorter
+parent deadline wins. Interrupted reads stop without retry. The option
+changes no predicates, pacing, exclusions, row locks or write budgets.
+
 A controller supplying `ReadSelectContext() context.Context` can also
 implement `TiDBReadDrainCause() error`. Return a stable, distinct comparable
 shutdown sentinel and use it as the exact cancellation cause of the read
