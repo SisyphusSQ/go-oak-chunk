@@ -75,7 +75,11 @@ func TestTiDBHighGroupSeek(t *testing.T) {
 				return mysqlRows("g", []driver.Value{tc.first}), nil
 			}})
 			l := newTiDBLimiter(p.Spec.TiDBScan, time.Second, nil)
-			pos, err := p.nextGroup(ctx, c, l, nil, tc.name != "runtime")
+			var preview *TiDBPreview
+			if tc.name != "runtime" {
+				preview = &TiDBPreview{}
+			}
+			pos, err := p.nextGroup(ctx, c, l, nil, preview)
 			if (err != nil) != tc.bad || l.stats.Requests != tc.requests || tc.bad && pos != nil {
 				t.Fatal(pos, l.stats, err)
 			}

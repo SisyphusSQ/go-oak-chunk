@@ -176,11 +176,7 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 		if candidate == nil {
 			p.Fallback = "index_ineligible"
 		} else {
-			budget := cfg.ProbeTimeout
-			if preview.GroupDiscoveryTimeout != 0 {
-				budget = preview.GroupDiscoveryTimeout
-			}
-			err := candidate.countGroups(ctx, c, l, capRows, budget)
+			err := candidate.countGroups(ctx, c, l, capRows, preview)
 			switch {
 			case err == nil:
 				*p = *candidate
@@ -208,17 +204,21 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 	return countISOPrefix(ctx, c, p, min(prefix, cfg.PageRows), capRows, l)
 }
 
-func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64, budget time.Duration) error {
+func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64, preview TiDBPreview) error {
 	if p.HighKey == nil {
 		p.Count.State = "exact"
 		return nil
+	}
+	budget := p.Spec.TiDBScan.ProbeTimeout
+	if preview.GroupDiscoveryTimeout != 0 {
+		budget = preview.GroupDiscoveryTimeout
 	}
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	var groups []tidbPosition
 	var previous *tidbPosition
 	for {
-		pos, err := p.nextGroup(probe, q, l, previous, true)
+		pos, err := p.nextGroup(probe, q, l, previous, &preview)
 		if err != nil {
 			return err
 		}

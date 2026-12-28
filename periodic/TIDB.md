@@ -171,6 +171,29 @@ Per-request timeouts, the group limit, ordered range checks and serialized
 plan stay unchanged. A timeout aborts the preview even after some groups
 were found.
 
+### Checking the earliest date during group discovery
+
+For a fresh preview with `GroupDatePrefix`, opt in with
+`TiDBPreview.ProbeGroupDate`. The default is off. On an eligible
+group/date index, an ordered seek reads the group and its earliest date
+together. When that date is valid and on or after the cutoff, even the
+unrestricted group has no matching date at that read. The high-key
+subset must also be empty. Preview still checks the page plan with
+`EXPLAIN` and can omit that group's first page read. It still enumerates
+the entire domain and enforces the group limit before counting.
+
+An unsuitable ordered plan permits a return to the ordinary seek.
+A read error stops preview. A NULL or malformed first date, a group
+selected from a hint instead of the returned row, or an earlier date
+keeps the regular bounded page read. A date-leading index has no group
+probe. Individual reads share the original preview deadline.
+
+This observation is local to a single seek. Concurrent inserts can
+change the result after a read. An executing scan reads the groups and
+pages again, including those that had no matching dates during preview.
+The observation never enters the plan digest, receipts or checkpoints.
+Row locks and validation before deletion are unchanged.
+
 ### Optional probe for a common group
 
 Set `TiDBPreview.ProbeHighGroup` only for fresh high-end ISO previews with
