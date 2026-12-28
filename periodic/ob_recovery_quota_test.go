@@ -8,7 +8,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -800,34 +799,20 @@ func TestOBLockWaitUnboundedWithProgressAndBreakers(t *testing.T) {
 			f := independentFixture(t, 4)
 			f.hooks.RecoverDeleteTimeout = true
 
-			// Let exactly one previously-unseen partition proceed immediately per
-			// wave while peers sleep 50ms. Every partition hits 4012 at most once
-			// (attempts < 2), proving the runner-wide consecutive no-progress
-			// streak (3) halts wave 4.
-			var claimMu sync.Mutex
-			waveClaimed := false
-			seenPart := map[string]bool{}
-			f.probe = func(_ int64, q string, inTx bool) error {
-				if !inTx && strings.HasPrefix(q, "SELECT /*+ PARALLEL(1)") {
-					part := ""
-					for _, p := range f.req.Plan.Partitions {
-						if strings.Contains(q, "PARTITION (`"+p+"`)") {
-							part = p
-							break
-						}
-					}
-					claimMu.Lock()
-					mine := part != "" && !waveClaimed && !seenPart[part]
-					if mine {
-						waveClaimed = true
-						seenPart[part] = true
-					}
-					claimMu.Unlock()
-					if !mine {
-						time.Sleep(50 * time.Millisecond)
-					}
+			// Reserve only one row across the four partitions. Each confirmed
+			// rollback returns that slot to the next partition. No peer can
+			// acquire a permit and turn this into a mixed rollback test.
+			rows := int64(1)
+			f.req.Remaining.Rows = &rows
+			seen := make(map[string]bool)
+			permit := f.hooks.BeforeStatementWave
+			f.hooks.BeforeStatementWave = func(ctx context.Context, bs []Batch) ([]StatementPermit, error) {
+				if len(bs) != 1 || bs[0].Next.Partition == "" || seen[bs[0].Next.Partition] {
+					t.Error("expected one previously unseen partition per wave")
+					return nil, ErrBeforeStatement
 				}
-				return nil
+				seen[bs[0].Next.Partition] = true
+				return permit(ctx, bs)
 			}
 			f.deleteResult = func(int64) (driver.Result, error) {
 				return nil, &mysql.MySQLError{Number: 4012}
@@ -835,9 +820,6 @@ func TestOBLockWaitUnboundedWithProgressAndBreakers(t *testing.T) {
 			var released, terminal []int
 			f.hooks.ReleaseLockWait = func(_ context.Context, b Batch, _ OBDeleteDiagnostic) error {
 				released = append(released, b.Number)
-				claimMu.Lock()
-				waveClaimed = false
-				claimMu.Unlock()
 				return nil
 			}
 			f.hooks.ReleaseTerminalLockWait = func(_ context.Context, b Batch, _ OBDeleteDiagnostic) error {
@@ -863,7 +845,7 @@ func TestOBLockWaitUnboundedWithProgressAndBreakers(t *testing.T) {
 			}
 			if err != ErrWrite || out.Frozen || out.Effect != RolledBack || out.Ack != Durable ||
 				len(out.Pending) != 0 || !slices.Equal(released, []int{1, 2, 3}) ||
-				len(terminal) == 0 || terminal[0] != 4 || out.NextNumber != 4+len(terminal) ||
+				!slices.Equal(terminal, []int{4}) || out.NextNumber != 5 || len(seen) != 4 ||
 				r.lockWait.total != 3 || r.lockWait.streak != 3 {
 				t.Fatalf("err=%v frozen=%t effect=%s ack=%s released=%v terminal=%v next=%d total=%d streak=%d",
 					err, out.Frozen, out.Effect, out.Ack, released, terminal, out.NextNumber, r.lockWait.total, r.lockWait.streak)

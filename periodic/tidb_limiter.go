@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const tidbSlowScan = 250 * time.Millisecond
+
 func (s *TiDBScan) valid() bool {
 	if s == nil {
 		return true
@@ -140,7 +142,7 @@ func (l *tidbLimiter) account(start time.Time, elapsed time.Duration, rows int, 
 		l.stats.EmptyPages++
 	}
 	l.stats.MaxLatency = max(l.stats.MaxLatency, elapsed)
-	slow := min(l.statement/2, 250*time.Millisecond)
+	slow := min(l.statement/2, tidbSlowScan)
 	timeout := errors.Is(err, context.DeadlineExceeded)
 	if timeout {
 		l.stats.Timeouts++

@@ -22,7 +22,7 @@ func TestOBMixedRecovery(t *testing.T) {
 	for _, mode := range []string{
 		"recover", "dispatch", "legacy", "1205", "wrapped", "wait_rollback", "aged_rollback",
 		"lost_wait", "lost_aged", "lost_confirmation", "cancel", "attempts", "streak", "budget",
-		"permit_race", "permit_legacy", "permit_rollback", "permit_lost", "permit_1205",
+		"permit_race", "permit_legacy", "permit_rollback", "permit_lost", "permit_1205", "permit_terminal",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -104,7 +104,11 @@ func TestOBMixedRecovery(t *testing.T) {
 					}
 					return nil
 				}
-				f.hooks.ReleaseTerminalLockWait = func(context.Context, Batch, OBDeleteDiagnostic) error {
+				f.hooks.ReleaseTerminalLockWait = func(_ context.Context, b Batch, d OBDeleteDiagnostic) error {
+					if mode == "permit_terminal" && d.ErrorNumber == 4012 && b.Number == 1 && rolled.Load() == 2 {
+						releases = append(releases, b.Number)
+						return nil
+					}
 					t.Error("unexpected terminal release")
 					return ErrReceipt
 				}
@@ -145,7 +149,11 @@ func TestOBMixedRecovery(t *testing.T) {
 				confirmed := 0
 				confirm := func(_ context.Context, id int, limit string, bs []Batch, es []Effect, n int64, next int) error {
 					confirmed++
-					if id != 1 || limit != "" || len(bs) != 2 || bs[0].Number != 1 || bs[1].Number != 2 || !slices.Equal(es, []Effect{RolledBack, NoWrite}) || n != 0 || next != 3 || !slices.Equal(releases, []int{1, 2}) {
+					wantLimit := ""
+					if mode == "permit_terminal" {
+						wantLimit = "terminal"
+					}
+					if id != 1 || limit != wantLimit || len(bs) != 2 || bs[0].Number != 1 || bs[1].Number != 2 || !slices.Equal(es, []Effect{RolledBack, NoWrite}) || n != 0 || next != 3 || !slices.Equal(releases, []int{1, 2}) {
 						t.Error("bad mixed evidence")
 					}
 					if mode == "lost_confirmation" {
@@ -172,7 +180,7 @@ func TestOBMixedRecovery(t *testing.T) {
 				switch mode {
 				case "attempts":
 					r.lockWait.partitions = map[string]*obLockWaitPartition{"p0": {attempts: 2, size: 1}, "p1": {attempts: 2, size: 1}}
-				case "streak":
+				case "streak", "permit_terminal":
 					r.lockWait.streak = 3
 				case "budget":
 					r.recovery.streak = 3
@@ -194,6 +202,10 @@ func TestOBMixedRecovery(t *testing.T) {
 					t.Fatalf("unsafe restart err=%v calls=%v releases=%v", err, f.calls, releases)
 				}
 				switch mode {
+				case "permit_terminal":
+					if !errors.Is(err, ErrWrite) || out.Frozen || out.Ack != Durable || confirmed != 1 || len(out.Pending) != 0 || !slices.Equal(releases, []int{1, 2}) {
+						t.Fatalf("mixed terminal settlement err=%v frozen=%v ack=%v confirmed=%d released=%v", err, out.Frozen, out.Ack, confirmed, releases)
+					}
 				case "lost_wait", "lost_aged", "lost_confirmation", "permit_lost":
 					want := 2
 					if mode == "lost_wait" {

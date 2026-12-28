@@ -237,6 +237,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	cancel()
 	checkedSuccessor := false
 	for _, pos := range groups {
+		if preview.ProbeFirstDate {
+			pos.probeDate = preview.FirstGroup.probeDate(*p, pos, capRows)
+		}
 		for {
 			limit := int(min(int64(l.config.PageRows), capRows-p.Count.Rows))
 			page, err := p.groupPage(ctx, q, l, pos, limit, true)
@@ -308,6 +311,9 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 			candidate.firstGroup = preview.FirstGroup.forPlan(*candidate)
 		}
 		p.highGroup = sql.NullString{}
+	}
+	if candidate != nil && len(candidate.GroupColumns) == 2 {
+		candidate.firstRead = preview.FirstGroupReadTimeout
 	}
 	if err == nil {
 		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)

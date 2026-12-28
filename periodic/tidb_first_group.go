@@ -7,7 +7,7 @@ import "database/sql"
 type TiDBFirstGroup struct {
 	target               Target
 	shape, index, column string
-	split                sql.NullString
+	split, date          sql.NullString
 }
 
 // FirstGroupHint extracts a probe hint from a confirmed first-group row of
@@ -28,7 +28,13 @@ func (p TiDBPlan) FirstGroupHint(c Cursor) *TiDBFirstGroup {
 	if err != nil || pos.ordinal != 1 || pos.id == nil || !p.simpleGroup(pos.fields[0]).Valid {
 		return nil
 	}
-	return &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: pos.fields[0]}
+	h := &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: pos.fields[0]}
+	// An extra explained range costs a paced request even on a hit.
+	// Timing is only a cost hint. It cannot establish eligibility.
+	if p.ScanStats.MaxLatency >= tidbSlowScan {
+		h.date = pos.fields[1]
+	}
+	return h
 }
 
 func (h *TiDBFirstGroup) forPlan(p TiDBPlan) sql.NullString {
@@ -37,4 +43,17 @@ func (h *TiDBFirstGroup) forPlan(p TiDBPlan) sql.NullString {
 		return sql.NullString{}
 	}
 	return p.simpleGroup(h.split)
+}
+
+// A fresh hit in a subset proves existence, never absence. No historical
+// value can become a lower bound on a run or an exact count.
+func (h *TiDBFirstGroup) probeDate(p TiDBPlan, pos tidbPosition, capRows int64) sql.NullString {
+	if h == nil || !h.date.Valid || capRows != 1 || pos.ordinal != 1 || pos.id != nil || pos.emptyPreview ||
+		!p.firstGroup.Valid || pos.fields[0] != p.firstGroup || h.forPlan(p) != p.firstGroup {
+		return sql.NullString{}
+	}
+	if ok, err := tidbEligibleDate(h.date, p.Plan); err != nil || !ok {
+		return sql.NullString{}
+	}
+	return h.date
 }
