@@ -26,11 +26,21 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 	s.TiDBScan.SampleFromHigh = true
 	s.TiDBScan.GroupDatePrefix = true
 	s.TiDBScan.RequestsPerSec = 1000
+	s.TiDBScan.GroupReadTimeout = 5 * time.Second
+	s.TiDBScan.FirstPageReadTimeout = 5 * time.Second
 	count := CountRequest{Cap: 1, Timeout: 5 * time.Second}
 	preview := TiDBPreview{HighReadTimeout: 3 * time.Second, ProbeHighGroup: true, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}
 	run := func(on bool) (TiDBPlan, error) {
 		v := preview
 		v.ProbeGroupDate = on
+		return e.PlanWithPreview(ctx, c, s, count, v)
+	}
+	extended := func() (TiDBPlan, error) {
+		v := preview
+		v.ProbeGroupDate = true
+		v.FirstGroupReadTimeout = 8 * time.Second
+		v.GroupDiscoveryTimeout = 10 * time.Second
+		v.ExtendFirstGroupSeek = true
 		return e.PlanWithPreview(ctx, c, s, count, v)
 	}
 	check := func(want int64, saved int64) TiDBPlan {
@@ -42,6 +52,10 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 		after, err := run(true)
 		if err != nil || after.Digest != before.Digest || after.Count.State != before.Count.State || after.Count.Rows != want || after.ScanStats.Groups != before.ScanStats.Groups || before.ScanStats.Requests-after.ScanStats.Requests != saved {
 			t.Fatal("mismatch", err, before.ScanStats, after.ScanStats)
+		}
+		longer, err := extended()
+		if err != nil || longer.Digest != after.Digest || longer.ScanStats.Requests != after.ScanStats.Requests || longer.ScanStats.Groups != after.ScanStats.Groups {
+			t.Fatal("first seek changed the preview", err, after.ScanStats, longer.ScanStats)
 		}
 		return after
 	}
@@ -70,6 +84,9 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 	exec("UPDATE events SET dt='2025-02-30' WHERE id=15")
 	if _, err := run(true); !errors.Is(err, ErrTiDBISODate) {
 		t.Fatal("invalid candidate", err)
+	}
+	if _, err := extended(); !errors.Is(err, ErrTiDBISODate) {
+		t.Fatal("invalid candidate with extended seek", err)
 	}
 	exec("DELETE FROM events WHERE id=15")
 	s.TiDBScan.MaxGroups = 5

@@ -229,17 +229,25 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			}
 		}
 		withDate := preview != nil && preview.ProbeGroupDate && p.datePrefix()
-		query, seed, err := p.groupSeek(ctx, q, l, prev, null, hint, withDate)
+		// Once a non-NULL group is found, all remaining seeks are strict
+		// successors. Neither those nor the NULL probe get extra time.
+		seekHint, seekLimit := hint, limit
+		if withDate && preview.ExtendFirstGroupSeek && !null && (prev == nil || !prev.fields[0].Valid) {
+			seekLimit = preview.FirstGroupReadTimeout
+			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
+		}
+		query, seed, err := p.groupSeek(ctx, q, l, prev, null, seekHint, withDate)
 		if withDate && errors.Is(err, errTiDBIndexPlan) {
 			// Only an unsuitable EXPLAIN can fall back. Never mask a read error.
 			withDate = false
+			seekLimit = limit
 			query, seed, err = p.groupSeek(ctx, q, l, prev, null, hint, false)
 		}
 		if err != nil {
 			return nil, err
 		}
 		found := false
-		err = l.doWithin(ctx, false, limit, func(op context.Context) (int, error) {
+		err = l.doWithin(ctx, false, seekLimit, func(op context.Context) (int, error) {
 			var value, first sql.NullString
 			dest := []any{&value}
 			if withDate {

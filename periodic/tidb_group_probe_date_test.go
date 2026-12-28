@@ -92,3 +92,115 @@ func TestTiDBGroupDateProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestTiDBFirstGroupSeekBudget(t *testing.T) {
+	for _, mode := range []string{"enabled", "disabled", "null", "successor", "short", "runtime", "fallback", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			p := dateFixture(t)
+			p.Index, p.Prefix = "by_time", []string{"g", "ts"}
+			p.GroupColumns = []TiDBGroupColumn{{Column: Column{Name: "g", SQLType: "varchar(32)", Collation: "utf8mb4_bin", MaxBytes: 128}, Nullable: mode == "null"}, {Column: p.Time}}
+			p.Spec.TiDBScan.GroupReadTimeout = 5 * time.Second
+			l := newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
+			v := &TiDBPreview{ProbeHighGroup: true, ProbeGroupDate: true, GroupDiscoveryTimeout: 10 * time.Second, FirstGroupReadTimeout: 8 * time.Second, ExtendFirstGroupSeek: mode != "disabled"}
+			ctx := context.Background()
+			if mode == "short" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, time.Second)
+				defer stop()
+			}
+			var prev *tidbPosition
+			if mode == "runtime" {
+				v = nil
+			}
+			if mode == "successor" {
+				prev = &tidbPosition{ordinal: 1}
+				prev.fields[0] = sql.NullString{String: "a", Valid: true}
+			}
+			var reads, explains int
+			c := newScriptConn(t, &mysqlScript{
+				observeSQL: func(op context.Context, q string) {
+					until, ok := op.Deadline()
+					limit, hint := 5*time.Second, "5000"
+					if mode == "enabled" || mode == "short" || mode == "failed" || mode == "fallback" && strings.Contains(q, "ORDER BY `g`, `ts`") {
+						limit, hint = 8*time.Second, "8000"
+					}
+					if mode == "runtime" || strings.HasPrefix(q, "EXPLAIN ") {
+						limit = 3 * time.Second
+					}
+					if mode == "short" {
+						limit = time.Second
+					}
+					if !ok || !strings.Contains(q, "MAX_EXECUTION_TIME("+hint+")") || time.Until(until) > limit || limit == 8*time.Second && time.Until(until) <= 5*time.Second {
+						t.Fatalf("unexpected deadline %v on %s", time.Until(until), q)
+					}
+				},
+				query: func(q string, args []driver.NamedValue) (driver.Rows, error) {
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						explains++
+						order, r := "true", `["",+inf]`
+						switch mode {
+						case "null":
+							r = "[NULL,NULL]"
+						case "successor":
+							r = `("a",+inf]`
+						case "fallback":
+							if explains == 1 {
+								order = "false"
+							}
+						}
+						access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
+						return mysqlRows("id,access object,operator info", []driver.Value{"Limit_1", "", "count:1"}, []driver.Value{"IndexRangeScan_2", access, "range:" + r + ", keep order:" + order}), nil
+					}
+					reads++
+					switch mode {
+					case "failed":
+						return nil, context.DeadlineExceeded
+					case "null":
+						return mysqlRows("g,ts", []driver.Value{nil, "2025-01-01"}), nil
+					case "runtime", "fallback":
+						return mysqlRows("g", []driver.Value{"b"}), nil
+					}
+					return mysqlRows("g,ts", []driver.Value{"b", "2025-01-01"}), nil
+				},
+			})
+			pos, err := p.nextGroup(ctx, c, l, prev, v)
+			wantExplains := 1
+			if mode == "fallback" {
+				wantExplains++
+			}
+			if (err != nil) != (mode == "failed") || (pos == nil) != (mode == "failed") || reads != 1 || explains != wantExplains {
+				t.Fatal("wrong seek or retry", err, reads, explains)
+			}
+		})
+	}
+}
+
+func TestTiDBFirstGroupSeekRequiresExistingBudgets(t *testing.T) {
+	for _, mode := range []string{"no scan", "no high group", "no date", "short discovery", "short read", "no page budget", "too long"} {
+		s := groupSpec()
+		s.TiDBScan.GroupReadTimeout = 5 * time.Second
+		s.TiDBScan.FirstPageReadTimeout = 5 * time.Second
+		s.TiDBScan.GroupDatePrefix = true
+		s.TiDBScan.SampleFromHigh = true
+		v := TiDBPreview{ProbeHighGroup: true, HighReadTimeout: 8 * time.Second, ProbeGroupDate: true, GroupDiscoveryTimeout: 10 * time.Second, FirstGroupReadTimeout: 8 * time.Second, ExtendFirstGroupSeek: true}
+		switch mode {
+		case "no scan":
+			s.TiDBScan = nil
+		case "no high group":
+			v.ProbeHighGroup = false
+		case "no date":
+			v.ProbeGroupDate = false
+		case "short discovery":
+			v.GroupDiscoveryTimeout = 7 * time.Second
+		case "short read":
+			s.TiDBScan.GroupReadTimeout = time.Second
+		case "no page budget":
+			v.FirstGroupReadTimeout = 0
+		case "too long":
+			v.FirstGroupReadTimeout = 9 * time.Second
+		}
+		if _, err := (TiDBEngine{}).PlanWithPreview(context.Background(), nil, s, CountRequest{Cap: 1, Timeout: 10 * time.Second}, v); !errors.Is(err, ErrBudget) {
+			t.Fatal(mode, err)
+		}
+	}
+}
