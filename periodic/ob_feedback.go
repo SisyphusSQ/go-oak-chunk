@@ -245,12 +245,22 @@ func (m obPerformance) canHoldLatency(width int, goal float64) bool {
 		m.mean < obSlowDelete/2 && m.p95 < obSlowDelete*4/5
 }
 
+// Tighter latency limits for a six-slot probe or near miss.
+func (w *obFeedbackWindow) moderateSix(m obPerformance) bool {
+	return w.hasHeadroom(6) && m.mean > 0 && m.mean < obSlowDelete/3 &&
+		m.p95 > 0 && m.p95 < obSlowDelete/2
+}
+
 // Six only gets this grace after a target hit, never on an unproven
 // probe. Require spare DELETE capacity and the tighter probe tail bound.
-func (f *obFeedback) holdDegradation(width int, m obPerformance, goal float64) bool {
+func (f *obFeedback) holdDegradation(width int, recent, m obPerformance, goal float64) bool {
 	if width == 6 {
-		return f.window.hasHeadroom(width) && m.rate >= goal*obHoldFraction &&
-			m.mean < obSlowDelete/2 && m.p95 < obProbeTailLimit
+		if m.rate >= goal*obHoldFraction {
+			return f.spareCapacity(width, m, goal)
+		}
+		// Only a first dip at or above 95% qualified for recent.
+		return recent.rate > 0 && m.rate >= max(goal*0.88, recent.rate*obHoldFraction) &&
+			f.window.moderateSix(m)
 	}
 	return m.canHoldLatency(width, goal)
 }
@@ -274,6 +284,12 @@ func (f *obFeedback) recheckReason(width int, previous, current obPerformance, g
 	if (current.rate >= previous.rate*1.015 || (width >= 7 && nearGoal)) &&
 		current.mean < 1200*time.Millisecond && current.p95 < obProbeTailLimit {
 		return "probe_recheck"
+	}
+	// Preserve probe_recheck for existing gains. A near-target five
+	// can also tolerate one costly six-slot sample with little gain.
+	if width == 6 && slower && previous.rate >= goal*0.95 && previous.rate < goal &&
+		f.window.moderateSix(current) {
+		return "probe_hold_latency"
 	}
 	return ""
 }
@@ -325,7 +341,11 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		// A healthy first window can recover immediately. A weaker first
 		// sample must be followed by a clear gain without a cost increase.
 		if width == 4 && limit > 4 && f.recoverFive && f.window.lowLoad(4, current) {
-			if (f.cooldown == 1 && current.rate >= goal*obHoldFraction) ||
+			// Below 90%, retry only when at most half the slots are
+			// active at dispatch and both latency measures are low.
+			spare := current.rate >= goal*0.85 && f.window.activeSum <= 2*f.window.batches &&
+				current.mean < obSlowDelete/5 && current.p95 < obProbeTailLimit/2
+			if (f.cooldown == 1 && (current.rate >= goal*obHoldFraction || spare)) ||
 				(f.cooldown == 0 && recent.rate > 0 && current.rate >= goal*0.85 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent)) {
 				*f = obFeedback{probe: current}
 				return 5, "recover_probe"
@@ -398,7 +418,7 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 				f.pressure = obLatencyHold
 				return width, "hold_latency"
 			}
-			if pressure == obFirstPressure && f.held.rate >= goal && f.holdDegradation(width, current, goal) {
+			if pressure == obFirstPressure && f.held.rate >= goal && f.holdDegradation(width, recent, current, goal) {
 				f.pressure = obLatencyHold
 				if width >= 7 && current.rate >= goal*0.95 && f.spareCapacity(width, current, goal) {
 					f.recent = current
@@ -417,7 +437,8 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 			f.recoverFive = recoverFive
 			return next, "sustained_pressure"
 		}
-		if width == 5 && current.rate >= goal*0.85 && f.window.lowLoad(width, current) {
+		if (width == 5 && current.rate >= goal*0.85 && f.window.lowLoad(width, current)) ||
+			(width == 6 && current.rate >= goal*0.95 && f.window.moderateSix(current)) {
 			f.recent = current
 		}
 		f.missed, f.pressure = false, obFirstPressure

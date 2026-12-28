@@ -333,7 +333,10 @@ and ordering gaps still apply across windows.
     a relative cost rise. A third degradation drops to four.
   - Only after sustained pressure at a proven five, retry five with
     `recover_probe` if the first four-slot cooldown window misses
-    the goal but reaches 90%. Otherwise two qualifying misses can
+    the goal but reaches 90%. Also allow 85% to below 90% in that
+    first window when active calls at dispatch average at most two,
+    mean DELETE is below 450 ms and p95 is below 825 ms. Keep the
+    low-load and no-throttle checks. Otherwise two qualifying misses can
     recover on a 3% gain to at least 85% without a relative cost rise.
     Measure the new probe against the last four-slot window. A failed
     probe gets the ordinary cooldown. A target hit stays at four.
@@ -391,10 +394,20 @@ and ordering gaps still apply across windows.
     relative cost rise. A fourth consecutive degradation backs off.
     Neither a probe nor a ceiling alone qualifies for this extra hold.
 - At six slots that previously reached the goal, allow the same
-  single `hold_latency` on a second degradation only at 90% of goal
+  single `hold_latency` on a second degradation at 90% of goal
   or better with mean below 1125 ms, p95 below 1650 ms, average active
-  calls at most 75% of width and no throttle wait. A third consecutive
-  degradation still backs off. This does not extend probe confirmation.
+  calls at most 75% of width and no throttle wait. A narrower exception
+  covers a second dip at 88% to below 90% of goal. The first must have
+  reached 95% of goal and the second must retain 90% of the first.
+  Require both windows to have the same spare capacity and no throttle
+  wait, with measured mean below 750 ms and p95 below 1125 ms.
+  A third consecutive degradation still backs off.
+- On a below-goal probe from five to six with rising DELETE cost, allow
+  one `probe_hold_latency` recheck if five reached 95% of goal, the loss
+  is at most 5% and the six-slot window passes the tighter latency and
+  spare capacity checks above. Compare against the original five-slot
+  sample. Existing gains eligible for `probe_recheck` keep that reason.
+  Never extend a confirmation, a recheck or an above-goal probe.
 - A failed probe at six or more slots can also get a single recheck
   (`probe_recheck`) under the same low concurrency and zero throttle
   conditions as the early check. Require at least 1.5% gain or, at
@@ -484,7 +497,12 @@ Two further optimizations use those same width and pressure gates.
   if the last registration took at least 150 ms and measured reads
   average at most 1/4 of that cost, leave ordinary speculative reads
   to the next fill after registration. Explicit reader alignment
-  above still takes priority. Always verify the pinned transaction
+  above still takes priority. At six, when a contiguous committed prefix
+  is ready for settlement, defer filling free slots until it
+  settles if the last receipt cost at least 96 ms and measured reads
+  average at most 1/4 of that cost. Use the same spare capacity and
+  no-throttle checks. This never waits for a missing receipt. Recompute
+  credit and width at refill. Always verify the pinned transaction
   before registration and recheck binding before DELETE.
 - For a sparse permit or receipt group, allow up to 1/3 of callback
   cost, capped at 50 ms, when that hook averages at most two batches
@@ -492,10 +510,11 @@ Two further optimizations use those same width and pressure gates.
   acknowledged batches, average BEGIN wait of at least 80 ms,
   average active calls at most 75% of width and no throttle wait.
   At five, a lone receipt can use 2/5 of the last measured callback
-  cost within the same cap if no BEGIN or permit is waiting. The
-  second receipt restores the 1/3 cap from the original anchor. Revert
-  to the original permit grace as soon as two permits can share a
-  call while a reader is waiting for BEGIN.
+  cost within the same cap if no BEGIN or permit is waiting. At six,
+  allow this only if the last permit also cost at least 150 ms.
+  The second receipt restores the 1/3 cap from the original anchor.
+  At five, revert to the original permit grace as soon as two permits
+  can share a call while a reader is waiting for BEGIN.
 
 When a third peer joins, shorten the permit or receipt deadline
 to the original grace, never restarting it. Wait only for already

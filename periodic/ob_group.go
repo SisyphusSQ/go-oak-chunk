@@ -123,14 +123,25 @@ func (p *obPipeline) overlapPermitRead() bool {
 	if len(p.ready) == 0 {
 		return false
 	}
+	return !p.shortRead(p.lastPermit, 150*time.Millisecond)
+}
+
+func (p *obPipeline) shortRead(last obIOInterval, threshold time.Duration) bool {
 	w := p.feedback.window
-	cost := p.lastPermit.end.Sub(p.lastPermit.start)
+	cost := last.end.Sub(last.start)
 	if (p.width != 5 && p.width != 6) || !p.allowSparseGrouping() ||
-		!w.hasHeadroom(p.width) || cost < 150*time.Millisecond {
-		return true
+		!w.hasHeadroom(p.width) || cost < threshold {
+		return false
 	}
 	read := w.stages.candidate / time.Duration(w.batches)
-	return read <= 0 || read > cost/4
+	return read > 0 && read <= cost/4
+}
+
+// If a contiguous prefix is already due, settle it before refilling.
+// Readers freed together can share the next registration without
+// spending a receipt round trip waiting for BEGIN.
+func (p *obPipeline) deferRefill() bool {
+	return p.width == 6 && p.eventReception && p.flushable() && p.shortRead(p.lastReceipts[1], 96*time.Millisecond)
 }
 
 // Refill slots from a settled prefix before granting BEGIN to waiting
@@ -241,6 +252,11 @@ func (w *obFeedbackWindow) fragmented(width int, receipt bool) bool {
 	return 2*int64(groups) >= w.batches
 }
 
+func (p *obPipeline) extendLoneReceipt() bool {
+	return p.issued[1].finished.IsZero() && (p.width == 5 ||
+		(p.width == 6 && p.lastPermit.end.Sub(p.lastPermit.start) >= 150*time.Millisecond))
+}
+
 func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 	if !p.grouping || p.halt.Load() || p.running == 0 || ctx.Err() != nil || p.readCtx.Err() != nil || p.drainDue() {
 		return
@@ -277,7 +293,7 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 			extra := min(cost/3, 50*time.Millisecond)
 			// A lone receipt has no pending BEGIN or permit (groupStart).
 			// Give an adjacent writer a little more skew within the same cap.
-			if receipt && p.width == 5 && p.issued[1].finished.IsZero() && !last.end.IsZero() {
+			if receipt && !last.end.IsZero() && p.extendLoneReceipt() {
 				extra = min(cost/5*2, 50*time.Millisecond)
 			}
 			if receipt || p.groupHasBudget(now, cost, extra) {
@@ -318,7 +334,7 @@ func (p *obPipeline) groupPeers(ctx context.Context, receipt bool) {
 			bound := wait
 			if !p.sparseWave(receipt) {
 				bound = baseWait
-			} else if receipt && p.width == 5 && !p.issued[1].finished.IsZero() {
+			} else if receipt && (p.width == 5 || p.width == 6) && !p.issued[1].finished.IsZero() {
 				bound = cost / 3
 			}
 			if bound < wait {
