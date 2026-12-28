@@ -310,7 +310,7 @@ The check requires at least 10% gain, throughput below 90% of the
 configured target, mean DELETE below 1125 ms and p95 below 1650 ms.
 Neither latency metric may show the relative cost rise defined below.
 It applies only when average active calls at DELETE start are at most
-75% of width with no throttle wait. A 5 to 6 probe can also pass
+75% of width with no throttle wait. A below-target 5 to 6 probe can also pass
 the early check from 90% up to (but excluding) 110% of target if
 p95 is below 1125 ms and both the measured rate and target are
 below the approved rate. All other gain, latency and utilization
@@ -324,15 +324,33 @@ exclude the closing group. At the same width that group opens the next
 window. A late group from a prior width restarts sampling. Slow writes
 and ordering gaps still apply across windows.
 
-- Hold at target except for one step from six to seven
+- At four and five, the following exceptions require measured mean
+  DELETE below 562.5 ms, p95 below 1125 ms, average active calls at
+  most 75% of width and no throttle wait in each qualifying window.
+  - After meeting the goal at five, allow one `hold_latency` on two
+    consecutive degradations if the first reaches 85% of goal and the
+    second rebounds by at least 3% to at least 90% of goal without
+    a relative cost rise. A third degradation drops to four.
+  - Only after sustained pressure at a proven five, retry five with
+    `recover_probe` if the first four-slot cooldown window misses
+    the goal but reaches 90%. Otherwise two qualifying misses can
+    recover on a 3% gain to at least 85% without a relative cost rise.
+    Measure the new probe against the last four-slot window. A failed
+    probe gets the ordinary cooldown. A target hit stays at four.
+  - After climbing from four to five, allow one `probe_headroom` to
+    six on two consecutive regular target hits below both 110% of
+    target and the approved rate. Exclude probe evaluation, pressure,
+    cooldown and recovery. Require no relative cost rise. Returning
+    from six does not rearm this exception.
+- Otherwise hold at target except for one step from six to seven
   (`probe_headroom`) when the extra early-check conditions above
-  hold at either the early or regular boundary. Compare seven against
-  the measured six-slot performance even if seven meets the target.
+  hold at either the early or regular boundary. Compare either headroom
+  probe against its original reference even if it meets the target.
   Back off immediately at mean DELETE of 1125 ms or p95 of 1800 ms
   or higher. Otherwise require the same gain and bounded confirmation
   rules as a below-target probe. A target hit alone cannot pass this
-  comparison, including on recheck. A successful probe holds seven
-  without advancing to eight.
+  comparison, including on recheck. A successful headroom probe holds
+  its new width without immediately probing another slot.
   Only when the approved rate is the goal, allow 3%
   headroom for discrete token bucket refills. This does not change
   reported throughput. After meeting the goal, allow a single ordinary
@@ -349,14 +367,14 @@ and ordering gaps still apply across windows.
   with loss over 5% and a cost rise). Above four, remove one slot on
   two consecutive degradations, subject to the bounded hold below.
   Keep a stable baseline at the ceiling
-  through gradual slowdowns. After either soft reduction, record target
+  through gradual slowdowns. After a soft reduction, record target
   hits during two full cooldown windows. At six or seven, the second
   window may probe one slot higher (`recover_probe`) if both are
   below goal but at least 90% of it and the second gains at least 3%
   without a relative cost rise. Both require mean below 1125 ms, p95
   below 1650 ms, average active calls at most 75% of width and no
   throttle wait. Apply the normal probe checks against the second
-  window. Otherwise stay at this width through both windows.
+  window. The four-slot exception is described above.
 - At seven or eight slots, a clean window with at least 90% of the
   effective goal, mean DELETE below 1125 ms and p95 below 1800 ms can
   delay a latency-based reduction for a bounded recheck.
@@ -456,13 +474,28 @@ Two further optimizations use those same width and pressure gates.
   mean exceeds this grace but fits within 1/3 of the cheaper callback
   and 45 ms, allow the mean plus 5 ms within those same bounds.
   The oldest readiness still anchors the timer, and any event ends it.
-  Always verify the pinned
-  transaction before registration and recheck binding before DELETE.
+  At five slots, after ten batches, skip the wait unless a lone
+  reader has fragmented permits or receipts, the last permit cost
+  at least 150 ms and the last receipt cost at least 96 ms. Allow
+  refill before BEGIN only if the measured candidate mean fits
+  within 1/5 of receipt cost and 25 ms. Wait for at most the mean
+  plus 3 ms within both bounds. A pair proceeds immediately.
+  At five or six slots with spare capacity and no throttle wait,
+  if the last registration took at least 150 ms and measured reads
+  average at most 1/4 of that cost, leave ordinary speculative reads
+  to the next fill after registration. Explicit reader alignment
+  above still takes priority. Always verify the pinned transaction
+  before registration and recheck binding before DELETE.
 - For a sparse permit or receipt group, allow up to 1/3 of callback
   cost, capped at 50 ms, when that hook averages at most two batches
   per group in the window. Require at least twice the width in
   acknowledged batches, average BEGIN wait of at least 80 ms,
   average active calls at most 75% of width and no throttle wait.
+  At five, a lone receipt can use 2/5 of the last measured callback
+  cost within the same cap if no BEGIN or permit is waiting. The
+  second receipt restores the 1/3 cap from the original anchor. Revert
+  to the original permit grace as soon as two permits can share a
+  call while a reader is waiting for BEGIN.
 
 When a third peer joins, shorten the permit or receipt deadline
 to the original grace, never restarting it. Wait only for already

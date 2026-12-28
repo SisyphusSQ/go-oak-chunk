@@ -26,7 +26,9 @@ type obFeedback struct {
 	costlyEight bool
 	heldSeven   bool
 	pressure    obFeedbackPressure
-	recent      obPerformance // previous eligible hold or cooldown window only
+	recent      obPerformance // previous eligible window at the same width
+	fromFour    bool          // allow a single above-goal probe on this visit to five
+	recoverFive bool          // only after sustained pressure at a proven five
 }
 
 type obFeedbackPressure uint8
@@ -90,10 +92,28 @@ func (p *obPipeline) canProbeSeven(w *obFeedbackWindow, m obPerformance) bool {
 	f := &p.feedback
 	goal := float64(p.feedbackTarget)
 	return p.width == 6 && p.widthLimit() >= 7 && !p.groupRecovery &&
-		f.probe.rate > 0 && !f.confirming && f.cooldown == 0 && f.pressure == obNoPressure &&
+		f.probe.rate > 0 && f.probe.rate < goal && !f.confirming && f.cooldown == 0 && f.pressure == obNoPressure &&
 		w.hasHeadroom(6) && m.cleanGain(f.probe) && m.p95 < obSlowDelete/2 &&
 		m.rate < 1.10*goal && m.rate < float64(p.req.Remaining.RowsPerSec) &&
 		p.feedbackTarget < p.req.Remaining.RowsPerSec
+}
+
+// A full, unthrottled window with low DELETE occupancy and latency.
+// Keep the low-width thresholds stricter than those used at six and above.
+func (w *obFeedbackWindow) lowLoad(width int, m obPerformance) bool {
+	return w.hasHeadroom(width) && m.mean > 0 && m.mean < obSlowDelete/4 &&
+		m.p95 > 0 && m.p95 < obSlowDelete/2
+}
+
+// Only consecutive target hits on the way up from four can spend a
+// headroom probe. A failed six returns to five without rearming it.
+func (p *obPipeline) nearFive(m obPerformance) bool {
+	f := &p.feedback
+	goal := float64(p.feedbackTarget)
+	return p.width == 5 && f.fromFour && p.widthLimit() >= 6 && !p.groupRecovery &&
+		f.pressure == obNoPressure && f.cooldown == 0 && !f.confirming && f.probe.rate == 0 &&
+		m.rate >= goal && m.rate < goal*1.10 && m.rate < float64(p.req.Remaining.RowsPerSec) &&
+		f.window.lowLoad(5, m)
 }
 
 func (m obPerformance) cleanGain(previous obPerformance) bool {
@@ -156,11 +176,21 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 		}
 		var next int
 		var reason string
-		if current.rate >= goal && p.canProbeSeven(w, current) {
+		near := p.nearFive(current)
+		if near && f.recent.rate >= goal && !current.slowerThan(f.recent) {
+			*f = obFeedback{probe: current}
+			next, reason = 6, "probe_headroom"
+		} else if current.rate >= goal && p.canProbeSeven(w, current) {
 			*f = obFeedback{probe: current}
 			next, reason = 7, "probe_headroom"
 		} else {
 			next, reason = f.decide(p.width, p.widthLimit(), current, goal)
+			if near && reason == "target" {
+				f.recent = current
+			}
+			if p.width == 4 && next == 5 {
+				f.fromFour = true
+			}
 		}
 		p.groupRecovery = false
 		p.reportFeedback(w, now, obFeedbackEvent{next: next, reason: reason, complete: true})
@@ -282,9 +312,9 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 	if cooling {
 		f.cooldown--
 	}
-	// Only probe_headroom starts from a reference already at target.
-	// Keep comparing against six through any confirmation or recheck.
-	headroomProbe := width == 7 && previous.rate >= goal && previous.rate > 0
+	// Both headroom probes must beat their original target hit, even
+	// through a recheck. Never chain one above-goal probe into another.
+	headroomProbe := (width == 6 || width == 7) && previous.rate >= goal && previous.rate > 0
 	if headroomProbe && (current.mean >= obSlowDelete/2 || current.p95 >= obSlowDelete*4/5) {
 		return f.backOff(width), "probe_latency"
 	}
@@ -292,7 +322,19 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		return f.holdTarget(width, current)
 	}
 	if cooling {
-		// Only probe at the end of the second clean cooldown window. The
+		// A healthy first window can recover immediately. A weaker first
+		// sample must be followed by a clear gain without a cost increase.
+		if width == 4 && limit > 4 && f.recoverFive && f.window.lowLoad(4, current) {
+			if (f.cooldown == 1 && current.rate >= goal*obHoldFraction) ||
+				(f.cooldown == 0 && recent.rate > 0 && current.rate >= goal*0.85 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent)) {
+				*f = obFeedback{probe: current}
+				return 5, "recover_probe"
+			}
+			if f.cooldown == 1 {
+				f.recent = current
+			}
+		}
+		// At six or seven, require two clean cooldown windows. The
 		// next slot still has to beat this reference under normal probe rules.
 		if width < limit && f.spareCapacity(width, current, goal) {
 			if f.cooldown == 0 && recent.rate > 0 && current.rate >= 1.03*recent.rate && !current.slowerThan(recent) {
@@ -337,7 +379,7 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 			return f.backOff(width), failure
 		}
 		if headroomProbe {
-			// An accepted gain over six already clears the goal. Stop at seven.
+			// A gain over an above-goal reference already clears the goal.
 			return f.holdTarget(width, current)
 		}
 	}
@@ -348,6 +390,14 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 		if pressure != obNoPressure && width > 4 {
 			// A single exceptional target hit can overstate the loss.
 			// Keep that baseline and bound both holds.
+			// At five, only a rebound from a measured dip merits one
+			// extra window. A flat or worsening pair still steps down.
+			if width == 5 && pressure == obFirstPressure && f.held.rate >= goal &&
+				recent.rate > 0 && current.rate >= max(goal*obHoldFraction, 1.03*recent.rate) &&
+				!current.slowerThan(recent) && f.window.lowLoad(5, current) {
+				f.pressure = obLatencyHold
+				return width, "hold_latency"
+			}
 			if pressure == obFirstPressure && f.held.rate >= goal && f.holdDegradation(width, current, goal) {
 				f.pressure = obLatencyHold
 				if width >= 7 && current.rate >= goal*0.95 && f.spareCapacity(width, current, goal) {
@@ -362,7 +412,13 @@ func (f *obFeedback) decide(width, limit int, current obPerformance, goal float6
 				f.pressure = obSteadyHold
 				return width, "hold_steady"
 			}
-			return f.backOff(width), "sustained_pressure"
+			recoverFive := width == 5 && f.held.rate >= goal
+			next := f.backOff(width)
+			f.recoverFive = recoverFive
+			return next, "sustained_pressure"
+		}
+		if width == 5 && current.rate >= goal*0.85 && f.window.lowLoad(width, current) {
+			f.recent = current
 		}
 		f.missed, f.pressure = false, obFirstPressure
 		return width, "pressure"
