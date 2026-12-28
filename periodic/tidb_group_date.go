@@ -96,26 +96,40 @@ func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGrou
 	date, id := quoted(p.Time.Name), quoted(p.PK[0].Name)
 	floor, pred := "-inf", ""
 	var args []any
+	start := pos.probeDate
 	if pos.id != nil {
+		start = pos.fields[1]
+	}
+	if start.Valid {
 		pred = date + " >= ? AND "
-		args = append(args, pos.fields[1].String)
-		floor = strconv.Quote(pos.fields[1].String)
+		args = append(args, start.String)
+		floor = strconv.Quote(start.String)
 	}
 	cutoff := tidbCutoff(p.Plan)
 	pred += date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
-	stmt := "SELECT /*+ MAX_EXECUTION_TIME(3000) */ " + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + date + " LIMIT ?"
+	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + date + " LIMIT ?"
 	return tidbGroupQuery{stmt, args, "[" + floor + "," + strconv.Quote(cutoff) + ")"}
 }
 
 func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
-	if pos.id == nil && len(p.GroupColumns) == 2 && p.datePrefix() {
+	if pos.id == nil && p.datePrefix() {
 		if pos.ordinal == 1 && p.firstRead > 0 {
 			return p.firstRead
 		}
-		return p.Spec.TiDBScan.FirstPageReadTimeout
+		if !p.UsesDateIndex() {
+			return p.Spec.TiDBScan.FirstPageReadTimeout
+		}
 	}
 	return 0
+}
+
+func (p TiDBPlan) datePageSelect(pos tidbPosition) string {
+	hint := "3000"
+	if d := p.firstPageReadTimeout(pos); d > 0 {
+		hint = strconv.FormatInt(d.Milliseconds(), 10)
+	}
+	return "SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ "
 }
 
 // Equal dates are deliberately inclusive. A committed page removes its
@@ -138,10 +152,6 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any) tidbGroup
 	cutoff := tidbCutoff(p.Plan)
 	pred += " AND " + date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
-	hint := "3000"
-	if d := p.firstPageReadTimeout(pos); d > 0 {
-		hint = strconv.FormatInt(d.Milliseconds(), 10)
-	}
-	stmt := "SELECT /*+ MAX_EXECUTION_TIME(" + hint + ") */ " + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + group + ", " + date + " LIMIT ?"
+	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + group + ", " + date + " LIMIT ?"
 	return tidbGroupQuery{stmt, args, "[" + g + " " + floor + "," + g + " " + strconv.Quote(cutoff) + ")"}
 }
