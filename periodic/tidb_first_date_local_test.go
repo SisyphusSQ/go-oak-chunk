@@ -45,7 +45,8 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 			t.Fatal(err)
 		}
 		req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
-			Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh}
+			Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh,
+			UseProbedGroupReadTimeout: true}
 		if one {
 			n := int64(1)
 			req.Remaining.Rows = &n
@@ -55,6 +56,9 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		r, err := engine.NewRun(ctx, c, req, f.hooks)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if r.(*tidbRun).plan.probeHit != (fresh && p.probeHit) {
+			t.Fatal("wrong execution evidence")
 		}
 		if d := r.(*tidbRun).plan.firstRead; fresh && d != 8*time.Second || !fresh && d != 0 {
 			t.Fatal("wrong fresh budget", d)
@@ -95,10 +99,10 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 	}
 	raw, err := json.Marshal(p)
 	var copyPlan TiDBPlan
-	if err != nil || json.Unmarshal(raw, &copyPlan) != nil || copyPlan.firstRead != 0 || copyPlan.firstGroup.Valid {
+	if !p.probeHit || normal.probeHit || err != nil || json.Unmarshal(raw, &copyPlan) != nil || copyPlan.firstRead != 0 || copyPlan.firstGroup.Valid || copyPlan.probeHit {
 		t.Fatal("serialized transient evidence")
 	}
-	for _, tc := range []string{"serialized", "resume", "short"} {
+	for _, tc := range []string{"serialized", "resume", "short", "off", "no_fresh", "smaller_preview"} {
 		writer, err := engine.Acquire(ctx, c, p.Spec.Target, "lease")
 		if err != nil {
 			t.Fatal(err)
@@ -107,9 +111,21 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		req := TiDBRequest{
 			Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
 			Plan:    p, Writer: writer, Window: Window{Unlimited: true}, NextNumber: 1, UseFreshGroupReadTimeout: true,
-			Remaining: Limits{BatchSize: 1, Rows: &zero, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second},
+			Remaining:                 Limits{BatchSize: 1, Rows: &zero, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second},
+			UseProbedGroupReadTimeout: true,
 		}
+		var want time.Duration
 		switch tc {
+		case "off":
+			req.UseProbedGroupReadTimeout = false
+			want = 8 * time.Second
+		case "no_fresh":
+			req.UseFreshGroupReadTimeout = false
+		case "smaller_preview":
+			lower := fast
+			lower.FirstGroupReadTimeout = 7 * time.Second
+			req.Plan = plan(lower, 1)
+			want = 7 * time.Second
 		case "serialized":
 			req.Plan = copyPlan
 		case "resume":
@@ -118,7 +134,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 			req.Remaining.Statement = 3 * time.Second
 		}
 		r, err := engine.NewRun(ctx, c, req, newTiDBFixture(t).hooks)
-		if err != nil || r.(*tidbRun).plan.firstRead != 0 {
+		if err != nil || r.(*tidbRun).plan.firstRead != want || r.(*tidbRun).plan.probeHit {
 			t.Fatal("fresh budget leaked", tc, err)
 		}
 		if out, err := r.Run(ctx); err != nil || out.Batches != 0 {
@@ -130,7 +146,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 	exec("UPDATE events SET dt='2025-01-01' WHERE g='middle'")
 	miss := plan(fast, 1)
 	full := plan(v, 1)
-	if miss.Digest != full.Digest || miss.Count.Rows != 1 || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
+	if miss.probeHit || miss.Digest != full.Digest || miss.Count.Rows != 1 || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
 		t.Fatal("empty probe skipped older rows", miss.ScanStats, full.ScanStats)
 	}
 	exec("INSERT INTO events VALUES (3,'before','2025-03-02',0)")
