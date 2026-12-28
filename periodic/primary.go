@@ -27,7 +27,7 @@ var (
 	ErrPrimaryCheckpoint = errors.New("periodic: primary checkpoint not confirmed")
 )
 
-// Span is the maximum inclusive integer width of a segment. Rows and Duration
+// Span is the maximum integer width (visible rows for BoundedScan) of a segment. Rows and Duration
 // bound visible rows inspected and cumulative read time for the entire pass,
 // independently of the DELETE allowance. All three must be positive.
 type PrimaryLimits struct {
@@ -36,7 +36,7 @@ type PrimaryLimits struct {
 }
 
 // PrimaryCursor is a trusted, durable checkpoint, not caller-supplied task
-// input. High is inclusive, After exclusive. Key strings are canonical decimal.
+// input. High is inclusive, After exclusive. Key strings are canonical decimal for v1 and opaque for bounded scans.
 type PrimaryCursor struct {
 	Version, RunID, Digest, High, After string
 	Number                              int
@@ -92,6 +92,9 @@ func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	if err != nil {
 		return Plan{}, sessionError(ctx, err)
 	}
+	if s.BoundedScan {
+		return inspectBounded(ctx, q, s, fields)
+	}
 	cols, err := planColumns(ctx, q, s)
 	if err != nil {
 		return Plan{}, sessionError(ctx, err)
@@ -124,8 +127,7 @@ func primaryInspect(ctx context.Context, q mysqlQuery, s Spec) (Plan, error) {
 	return p, nil
 }
 
-// Plan verifies a declared single integer id PRIMARY and counts matches
-// using bounded numeric ranges, a fixed high key and a total timeout.
+// Plan verifies the selected scan and counts matches under a fixed high key and total timeout.
 func (PrimaryEngine) Plan(ctx context.Context, conn *sql.Conn, spec Spec, count CountRequest) (Plan, error) {
 	if ctx == nil || conn == nil || validateSpecFor(spec, MySQLPrimary) != nil || count.Cap < 1 || count.Cap > 1_000_000 || count.Timeout <= 0 {
 		return Plan{}, ErrPlan

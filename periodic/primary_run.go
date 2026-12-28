@@ -39,6 +39,19 @@ func primaryCheckpoint(p Plan, req PrimaryRequest) (PrimaryCursor, error) {
 		saved.Number == 0 && saved.Confirmed != 0 || int64(saved.Number) > saved.Scanned {
 		return PrimaryCursor{}, ErrCursor
 	}
+	if p.Spec.BoundedScan {
+		if saved.High == "" || saved.After == saved.High || saved.After == "" && saved.Number != 0 {
+			return PrimaryCursor{}, ErrCursor
+		}
+		for _, key := range []string{saved.High, saved.After} {
+			if key != "" {
+				if _, err := p.scanArgs(saved.High, key); err != nil {
+					return PrimaryCursor{}, ErrCursor
+				}
+			}
+		}
+		return saved, nil
+	}
 	if _, err := primaryKey(p, saved.High); err != nil {
 		return PrimaryCursor{}, ErrCursor
 	}
@@ -173,7 +186,7 @@ func (r *primaryRun) precheck(ctx context.Context) error {
 	defer cancel()
 	started := time.Now()
 	if r.cursor.High == "" {
-		high, err := primaryOne(op, r.conn, r.req.Plan, " ORDER BY `id` DESC LIMIT 1")
+		high, err := primaryHigh(op, r.conn, r.req.Plan)
 		if err != nil {
 			return err
 		}

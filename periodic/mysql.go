@@ -52,6 +52,9 @@ type Spec struct {
 	// every previously approved digest unchanged. Supported only by
 	// MySQLTime, MySQLPartition, OBTime and OBPartition.
 	ForceIndex string `json:",omitempty"`
+	// BoundedScan explicitly opts MySQLPrimary into row-counted keyset pages.
+	// The planner may choose an ascending covering index instead of PRIMARY.
+	BoundedScan bool `json:",omitempty"`
 }
 type CountRequest struct {
 	Cap     int64
@@ -73,6 +76,7 @@ type Plan struct {
 	Time                          Column
 	PK                            []Column
 	Count                         Count
+	ScanOrder                     []Column `json:",omitempty"`
 }
 
 // Cursor is durable only after AfterCommit succeeds. Number and Confirmed
