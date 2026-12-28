@@ -369,13 +369,18 @@ func (r *mysqlRun) handleSerialLockWait(ctx, readCtx context.Context, b Batch, o
 		}
 		return baseErr
 	}
-	if !r.isRecoverableLockWait(ctx, *out, cause) {
+	release := r.hooks.ReleaseLockWait
+	guard := r.canReleaseTiDBGuard(ctx, readCtx, b, *out, cause)
+	if guard {
+		release = r.lockWait.releaseTiDBGuard
+		r.lockWait.releaseTiDBGuard = nil
+	} else if !r.isRecoverableLockWait(ctx, *out, cause) {
 		return false, runAfter(cause)
 	}
 	diag := *out.Diagnostic
-	canRetry := r.hooks.ReleaseLockWait != nil && r.lockWait.canRetry() && r.checkTime(ctx) == nil && readCtx.Err() == nil
+	canRetry := release != nil && r.lockWait.canRetry() && r.checkTime(ctx) == nil && readCtx.Err() == nil
 	if canRetry {
-		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, r.hooks.ReleaseLockWait, b, diag); err != nil {
+		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, release, b, diag); err != nil {
 			out.Ack = Unconfirmed
 			r.afterLockRelease = nil
 			return false, err
@@ -388,6 +393,9 @@ func (r *mysqlRun) handleSerialLockWait(ctx, readCtx context.Context, b Batch, o
 			return false, errors.Join(cause, err)
 		}
 		delay := r.lockWait.recordWait("", b.Limit)
+		if guard {
+			delay += tiDBGuardJitter()
+		}
 		out.Ack = Durable
 		if waitErr := waitSerialBackoff(ctx, readCtx, delay, r.checkTime); waitErr != nil {
 			out.Phase = "backoff"
@@ -396,6 +404,9 @@ func (r *mysqlRun) handleSerialLockWait(ctx, readCtx context.Context, b Batch, o
 		}
 		out.Diagnostic = nil
 		return true, nil
+	}
+	if guard {
+		return false, runAfter(cause)
 	}
 	r.lockWait.markExhausted()
 	if r.hooks.ReleaseTerminalLockWait != nil {

@@ -54,6 +54,27 @@ func Prepare(ctx context.Context, writer *sql.Conn, req periodic.TiDBRequest,
 5. A lost commit or failed rollback after a write freezes the run. A known commit with an unconfirmed receipt requires metadata reconciliation. Even when `tx.Commit` returns a server error, `Result.Diagnostic` records only the sanitized `BatchDiagnostic` (phase/kind/number/timings, never raw SQL or driver text) while `Effect` stays `unknown` with no retry. By default the SDK never replays a failed transaction. Opting into `TiDBHooks.ReleaseLockWait` / `ReleaseTerminalLockWait` (`SupportsSerialLockWaitRecoveryV1()`) admits bounded in-runner backoff and batch halving (consecutive 3, total 12) strictly after a confirmed rollback on direct pre-commit server errors (`1205`/`1213`/`3024`/`9007`/`8022`/`8028`), requiring synchronous closure of registered intents (`diag.Registered==true`), fresh candidate reads, and full `tidbRecheck` before any retry. A successful stop observation cannot clear an unknown outcome.
 6. After fencing the old epoch, use `engine.VerifyStopped(ctx, observer, prior)` on a fresh independent connection on the same cluster with PROCESS visibility. The SDK checks the observer, cluster process list, active transactions and warnings. Unavailable cluster metadata or warnings fail closed. Once stopped and reconciled, restore the same approved plan, `Resume`, `Confirmed` and `NextNumber=Resume.Number+1` with a new writer and epoch. Deduct elapsed time and prior consumption.
 
+### Expired commit fence after DELETE
+
+A controller with a read-only `BeforeCommit` fence may supply
+`TiDBHooks.ReleaseGuardTimeout`. This separate, optional callback covers
+only a local statement deadline observed at that fence after DELETE
+completed and before any attempt to COMMIT. A successful explicit ROLLBACK
+is mandatory. The callback receives the registered batch and a diagnostic
+with phase `guard`, kind `deadline` and no server error number. Recheck
+ownership and durably record the rollback against that exact intent.
+Do not advance the checkpoint or the confirmed count. A callback error,
+timeout or panic leaves an unconfirmed receipt and stops the runner.
+
+Once per runner, a successful release permits a new selection on the
+same session with a new batch number. It uses the existing serial retry
+limits and batch reduction, adding 1–100 ms of jitter. All admission,
+locking, row validation and commit checks run again. The SDK reserves
+time for the release, backoff and another statement inside the original
+deadline. Cancellation, window closure, a wrapped or joined error, a
+denial, a missing rollback response or any attempted COMMIT cannot use
+this path. Existing lock-wait callbacks receive no new diagnostics.
+
 ## Candidate semantics
 
 Clustered handles use the full ordered primary key. Nonclustered tables use the hidden `_tidb_rowid`. User-defined columns shadowing this handle are rejected. Tuple bounds and ordering use the server's indexed collation. The cursor stores ordered key bytes, batch number and confirmed watermark. Its timestamp stays zero. Each page requires an ordered TiDB scan with a limit. The controller should still bound duration because a selective filter can scan many rows.

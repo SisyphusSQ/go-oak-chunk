@@ -172,8 +172,9 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		return nil, op.Err()
 	}
 	var lw *serialLockWaitState
-	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil || h.ReleaseGuardTimeout != nil {
 		lw = newSerialLockWaitState(isTiDBRetryableError)
+		lw.releaseTiDBGuard = h.ReleaseGuardTimeout
 	}
 	base := &mysqlRun{conn: c, done: make(chan struct{}), lockWait: lw,
 		req: MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
@@ -241,6 +242,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return sessionError(op, ErrTiDBWrite)
 	}
 	txStart := time.Now()
+	var expired *BatchDiagnostic
 	committed := false
 	defer func() {
 		if committed {
@@ -255,6 +257,10 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 			}
 		} else if out.Effect == Unknown {
 			out.Effect = RolledBack
+			if expired != nil {
+				out.Diagnostic = expired
+				failure = rolledBackGuardDeadline{failure}
+			}
 		}
 	}()
 	out.Phase = "lock"
@@ -299,7 +305,12 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return ErrPartialBatch
 	}
 	out.Phase = "guard"
+	start := time.Now()
 	if err = r.finishGuard(op, b); err != nil {
+		if out.Effect == Unknown && r.lockWait != nil && r.lockWait.releaseTiDBGuard != nil && localGuardDeadline(op, err) {
+			expired = &BatchDiagnostic{Phase: "guard", Kind: "deadline", Registered: true,
+				Before: start.Sub(txStart), Elapsed: time.Since(start)}
+		}
 		return err
 	}
 	out.Phase, out.Effect = "commit", Unknown
