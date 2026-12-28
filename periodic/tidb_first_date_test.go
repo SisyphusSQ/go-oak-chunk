@@ -169,3 +169,52 @@ func TestTiDBFirstDateLimits(t *testing.T) {
 		t.Fatal("unverified plan", err)
 	}
 }
+
+// A successful narrow preview measures the subset, not the price of reading
+// the original prefix again. Only confirmed progress may replace that signal.
+func TestTiDBFirstDateCostAfterFastPreview(t *testing.T) {
+	p := dateFixture(t)
+	p.Index, p.Prefix = "by_time", []string{"g", "ts"}
+	p.GroupColumns = []TiDBGroupColumn{{Column: Column{Name: "g", SQLType: "varchar(32)", Collation: "utf8mb4_bin", MaxBytes: 128}}, {Column: p.Time}}
+	p.Spec.TiDBScan.PageRows = 4
+	p.ScanStats = &TiDBScanStats{Groups: 2, MaxLatency: tidbSlowScan - 1}
+	digest, err := p.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Digest = digest
+	pos := tidbPosition{ordinal: 1, id: []byte("6")}
+	pos.fields[0] = sql.NullString{String: "middle", Valid: true}
+	pos.fields[1] = sql.NullString{String: "2025-02-01", Valid: true}
+	c := Cursor{Version: p.Version, Digest: p.Digest, RunID: "previous", Number: 2, Confirmed: 4, Key: pos.cursor().Key}
+	if h := p.FirstGroupHint(c); h == nil || h.date.Valid {
+		t.Fatal("fast single-page scan must retain only its group")
+	}
+	c.Confirmed++
+	h := p.FirstGroupHint(c)
+	if h == nil || h.date != pos.fields[1] {
+		t.Fatal("fast preview discarded the probe date after multi-page progress")
+	}
+	p.firstGroup = h.forPlan(p)
+	pos.id = nil
+	if h.probeDate(p, pos, 1) != pos.fields[1] || h.probeDate(p, pos, 2).Valid {
+		t.Fatal("wrong preview scope")
+	}
+	for _, mode := range []string{"no receipt", "foreign plan", "another group", "unverified date"} {
+		cursor := c
+		cursor.Key = append([][]byte(nil), c.Key...)
+		switch mode {
+		case "no receipt":
+			cursor.Confirmed = 0
+		case "foreign plan":
+			cursor.Digest = "other"
+		case "another group":
+			cursor.Key[0] = []byte("row/2")
+		case "unverified date":
+			cursor.Key[2] = []byte("\x012025-02-29")
+		}
+		if p.FirstGroupHint(cursor) != nil {
+			t.Fatal(mode)
+		}
+	}
+}

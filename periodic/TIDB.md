@@ -261,8 +261,11 @@ do not recover this hint.
 
 With `ProbeHighGroup` and the verified `FirstGroup` above, a fresh preview
 can opt into `ProbeFirstDate` with a count cap of one. The hint carries
-a date only if the previous preview had a scan taking at least 250 ms.
-Fast previews incur no extra requests. After full group discovery,
+a date if a previous preview scan took at least 250 ms or the previous
+run confirmed more than one configured scan page of rows in the first
+group. A fast probe near the last receipt can otherwise hide the cost
+of scanning a long deleted prefix. A fast preview with at most one
+page of confirmed work adds no request. After full group discovery,
 the first group must match the hint. The reader checks the
 ordinary entry plan and an ordered subset starting inclusively at the
 confirmed date. Both use the new high key and exclusive cutoff. One
