@@ -208,6 +208,9 @@ func (p *obPipeline) fill(ctx context.Context) error {
 	if credit < 0 || credit > math.MaxInt64-p.reserved-p.out.CommittedRows {
 		return ErrBudget
 	}
+	if p.deferRefill() {
+		return nil
+	}
 	n = min(n, int(credit))
 	for ; n > 0 && !p.halt.Load(); n-- {
 		part, slot := p.parts[0], p.free[0]
