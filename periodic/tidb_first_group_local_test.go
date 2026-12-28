@@ -101,7 +101,7 @@ func TestTiDBFirstGroupLocal(t *testing.T) {
 		t.Fatal("group coverage", p.ScanStats, baseline.ScanStats)
 	}
 	// Check the server's ordered range, including the exclusive upper end.
-	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(p.Spec.TiDBScan, time.Second, nil), nil, false, "3000")
+	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(p.Spec.TiDBScan, time.Second, nil), nil, false, "3000", false)
 	if err != nil || !seed.prefixOnly || query.lower != `["","middle")` {
 		t.Fatal("unexpected first-group plan", err)
 	}
