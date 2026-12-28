@@ -277,6 +277,26 @@ page read on a miss. It can avoid scanning a long deleted prefix twice.
 Execution always searches the full group again, including earlier dates.
 No row or date from the probe becomes a checkpoint or a write permit.
 
+### Previewing a date-leading index
+
+For an admitted date-leading index, set `AllowDateIndex`, `ProbeHighGroup`,
+`ProbeFirstDate` and `ProbeDateIndex` together with the explicit
+`FirstGroupReadTimeout` described below. This gives the first nonlocking
+date page the same bounded read budget as the first grouped page.
+The default date-leading SQL hint is still three seconds.
+
+With a verified ISO sample, set `preview.FirstGroup = oldPlan.DateIndexHint(cursor)`
+only after verifying the prior plan, binding and receipt. The prior plan must
+have used a single date range and either spent at least 250 ms on a scan
+request or confirmed more than one page. The hint applies only to an
+existence check with a count cap of one. A change in table identity, shape
+or index discards it. The full entry plan is checked first. A matching
+subset can prove a positive lower bound. A miss requires the full page
+and an error stops the preview. The execution still starts from the
+earliest eligible date, including any late inserts. The comparison remains
+inclusive at equal dates. Neither the probe nor the read budget survives
+serialization.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
@@ -347,8 +367,8 @@ with a nonlocking date page that may scan an empty historical range.
 Use a positive whole number of milliseconds up to five seconds. Zero
 preserves the original encoding, three-second SQL hint and caller budget.
 The preview deadline still bounds the entire plan. During execution the
-shorter statement limit wins. Continuations, date-leading scans, EXPLAIN
-budgets, row locks and DELETE keep their previous limits. Keep a serialized
+shorter statement limit wins. Continuations, EXPLAIN budgets, row locks and DELETE keep their previous
+limits. A date-leading scan needs the separate opt-in described above. Keep a serialized
 plan unchanged when resuming it.
 
 For an expensive first group, a caller that configured a five-second
@@ -356,7 +376,8 @@ For an expensive first group, a caller that configured a five-second
 `TiDBPreview.FirstGroupReadTimeout` to a whole number of milliseconds
 above five seconds and up to eight seconds. The total preview deadline
 still applies. This option covers only the first nonlocking page of
-group one. To give the initial full read the same allowance during
+group one or the single date range with `ProbeDateIndex` enabled.
+To give the initial full read the same allowance during
 execution, supply the original in-memory plan, a five-second statement
 limit and `TiDBRequest.UseFreshGroupReadTimeout`. Execution with a shorter
 limit, a serialized plan or a checkpoint keeps the ordinary limits.

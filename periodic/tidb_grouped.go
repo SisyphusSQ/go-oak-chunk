@@ -444,7 +444,7 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 	if preview && pos.emptyPreview && pos.id == nil {
 		return nil, nil
 	}
-	if preview && probe.Valid && pos.id == nil && pos.ordinal == 1 && limit == 1 && len(p.GroupColumns) == 2 && p.datePrefix() {
+	if preview && probe.Valid && pos.id == nil && pos.ordinal == 1 && limit == 1 && p.datePrefix() && (!p.UsesDateIndex() || p.firstRead > 0) {
 		// Check the ordinary first-page plan above even on a hit. Only
 		// an ineligible probe plan or a clean miss can use the full page.
 		tail := pos

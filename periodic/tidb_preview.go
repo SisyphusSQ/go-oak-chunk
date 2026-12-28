@@ -40,6 +40,10 @@ type TiDBPreview struct {
 	// FirstGroup date when the count cap is one. A miss needs the full
 	// group. No historical date restricts a run.
 	ProbeFirstDate bool
+	// ProbeDateIndex extends the initial group budget and positive-only
+	// preview to an admitted date-leading index. It never limits execution.
+	// Requires AllowDateIndex, ProbeFirstDate and FirstGroupReadTimeout.
+	ProbeDateIndex bool
 	// FirstGroupReadTimeout allows up to 8s on the first nonlocking
 	// page of the first group, inside the count deadline. Requires
 	// FirstPageReadTimeout of 5s. Execution must opt in separately.
@@ -49,7 +53,7 @@ type TiDBPreview struct {
 	// by itself. An empty suffix requires a fresh unrestricted read;
 	// errors abort and cold samples retain their original scope.
 	HighKeyHint string `json:"-"`
-	// FirstGroup optionally partitions a fresh, verified grouped scan.
+	// FirstGroup carries a verified FirstGroupHint or DateIndexHint.
 	// It is not a resume position. The entire prefix must still be read.
 	FirstGroup *TiDBFirstGroup `json:"-"`
 	// VerifyISO is called only for ISO columns, after the session, physical
@@ -79,6 +83,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.ProbeDateIndex && (!preview.AllowDateIndex || !preview.ProbeFirstDate || preview.FirstGroupReadTimeout == 0) {
+		return TiDBPlan{}, ErrPlan
+	}
 	if preview.ProbeFirstDate && !preview.ProbeHighGroup {
 		return TiDBPlan{}, ErrPlan
 	}

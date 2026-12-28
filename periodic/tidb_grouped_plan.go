@@ -312,8 +312,11 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 		}
 		p.highGroup = sql.NullString{}
 	}
-	if candidate != nil && len(candidate.GroupColumns) == 2 {
+	if candidate != nil && (len(candidate.GroupColumns) == 2 || preview.ProbeDateIndex && candidate.UsesDateIndex()) {
 		candidate.firstRead = preview.FirstGroupReadTimeout
+		if !verified && candidate.UsesDateIndex() {
+			preview.FirstGroup = nil
+		}
 	}
 	if err == nil {
 		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)
