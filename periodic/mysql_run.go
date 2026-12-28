@@ -100,7 +100,7 @@ func (r *mysqlRun) nextBatchNumber(out Result) int {
 }
 
 func matchesPlan(actual, approved Plan) bool {
-	return actual.Digest == approved.Digest && actual.Version == approved.Version && actual.Shape == approved.Shape &&
+	return slices.Equal(actual.ScanOrder, approved.ScanOrder) && actual.Digest == approved.Digest && actual.Version == approved.Version && actual.Shape == approved.Shape &&
 		actual.Spec.KeyIndex == approved.Spec.KeyIndex && actual.Spec.ForceIndex == approved.Spec.ForceIndex &&
 		actual.Index == approved.Index && actual.Time == approved.Time && slices.Equal(actual.Prefix, approved.Prefix) && slices.Equal(actual.PK, approved.PK)
 }

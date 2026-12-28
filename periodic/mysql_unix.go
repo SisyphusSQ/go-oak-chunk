@@ -14,6 +14,9 @@ const (
 func (t Target) unixClock() bool { return t.TimeRule == UnixSeconds || t.TimeRule == UnixMilliseconds }
 
 func (s Spec) mysqlVersion() string {
+	if s.Strategy == MySQLPrimary && s.BoundedScan {
+		return MySQLBoundedVersion
+	}
 	if s.Strategy == MySQLTime && s.Target.unixClock() {
 		return MySQLUnixVersion
 	}
