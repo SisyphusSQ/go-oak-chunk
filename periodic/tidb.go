@@ -115,6 +115,12 @@ type TiDBHooks struct {
 	// ReleaseTerminalLockWait optionally settles (without retrying) the final
 	// rolled-back batch when lock-wait retries are exhausted.
 	ReleaseTerminalLockWait func(context.Context, Batch, BatchDiagnostic) error
+	// ReleaseGuardTimeout opts into one fresh selection after a local
+	// deadline at the post-DELETE fence and an acknowledged ROLLBACK.
+	// BeforeCommit must be a read-only fence. Persist the release of the
+	// exact registered intent, without advancing the cursor, before
+	// returning nil. Any error or panic stops recovery with ErrReceipt.
+	ReleaseGuardTimeout func(context.Context, Batch, BatchDiagnostic) error
 }
 
 type TiDBAPI interface {

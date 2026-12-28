@@ -19,7 +19,7 @@ const (
 )
 
 // BatchDiagnostic carries sanitized, structured failure classification for one
-// serial batch attempt (lock, execute, rows_affected, or commit). It never
+// serial batch attempt (lock, execute, guard, rows_affected, or commit). It never
 // contains raw SQL, row values, or driver error text, and never by itself
 // authorizes replay or release.
 type BatchDiagnostic struct {
@@ -120,13 +120,14 @@ type serialLockWaitScope struct {
 }
 
 type serialLockWaitState struct {
-	isRetryable    func(uint16) bool
-	backoffBase    time.Duration
-	total          int
-	streak         int
-	consecutiveHit bool
-	totalHit       bool
-	scopes         map[string]*serialLockWaitScope
+	releaseTiDBGuard func(context.Context, Batch, BatchDiagnostic) error
+	isRetryable      func(uint16) bool
+	backoffBase      time.Duration
+	total            int
+	streak           int
+	consecutiveHit   bool
+	totalHit         bool
+	scopes           map[string]*serialLockWaitScope
 }
 
 func newSerialLockWaitState(isRetryable func(uint16) bool) *serialLockWaitState {
