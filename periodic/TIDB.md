@@ -192,6 +192,16 @@ Per-request timeouts, the group limit, ordered range checks and serialized
 plan stay unchanged. A timeout aborts the preview even after some groups
 were found.
 
+For a slow initial group/date lookup, set `TiDBPreview.ExtendFirstGroupSeek`
+with `ProbeHighGroup` and `ProbeGroupDate`. This opts the first non-NULL
+ordered group/date seek into `FirstGroupReadTimeout` (up to eight seconds).
+It requires a five-second `GroupReadTimeout` and a `GroupDiscoveryTimeout`
+at least as long as the first read. Both the query hint and the client
+deadline use the selected limit. Shorter caller, count and discovery
+deadlines still apply. The option defaults to false and adds no requests.
+The NULL probe, strict successors, a group-only fallback, execution and
+resume retain their original limits. A read error stops the preview.
+
 ### Checking the earliest date during group discovery
 
 For a fresh preview with `GroupDatePrefix`, opt in with
