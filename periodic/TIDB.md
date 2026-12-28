@@ -384,6 +384,20 @@ limit, a serialized plan or a checkpoint keeps the ordinary limits.
 The run deadline, window, cancellation, row locks, write and receipt
 budgets remain in force. All new options default to off.
 
+If the narrow date probe succeeds, it has not measured the cost of reading
+the whole first group. A controller with enough lease headroom may set
+`TiDBRequest.UseProbedGroupReadTimeout` together with
+`UseFreshGroupReadTimeout`. This allows at most twelve seconds on one
+nonlocking SELECT, starting at the beginning of the matching group. It
+requires an eight-second preview setting, a verified in-memory first-group
+hint, a successful subset hit with a count cap of one, the first batch
+with no confirmed rows, and at least twelve seconds left on the read
+context. An earlier group, a probe miss, a date-only index, a checkpoint
+or a repeated read after a lock conflict cannot use the allowance.
+The option adds no queries or retries. It does not extend the preview,
+EXPLAIN, lock, write, acknowledgement or run deadlines. Cancellation and
+the normal guard checks still apply. A timed-out read ends the attempt.
+
 A controller supplying `ReadSelectContext() context.Context` can also
 implement `TiDBReadDrainCause() error`. Return a stable, distinct comparable
 shutdown sentinel and use it as the exact cancellation cause of the read

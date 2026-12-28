@@ -138,6 +138,9 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		}
 		if req.UseFreshGroupReadTimeout && req.Remaining.Statement == 5*time.Second && p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second {
 			p.firstRead = req.Plan.firstRead
+			p.probeHit = req.UseProbedGroupReadTimeout && req.NextNumber == 1 && req.Confirmed == 0 &&
+				req.Plan.probeHit && p.firstGroup.Valid && p.firstRead == 8*time.Second &&
+				p.Count.State == "at_least" && p.Count.Rows == 1
 		}
 	}
 	if len(p.PK)*req.Remaining.BatchSize+1100 > 65535 {

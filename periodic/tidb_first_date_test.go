@@ -143,7 +143,11 @@ func TestTiDBFirstDatePage(t *testing.T) {
 				},
 			})
 			l := newTiDBLimiter(p.Spec.TiDBScan, 5*time.Second, nil)
-			page, err := p.groupPage(ctx, c, l, next, 1, tc.name != "run")
+			plan := p
+			page, err := plan.groupPage(ctx, c, l, next, 1, tc.name != "run")
+			if plan.probeHit != (tc.name == "hit" || tc.name == "short_parent") {
+				t.Fatal("wrong first-group probe evidence", plan.probeHit)
+			}
 			if (err != nil) != tc.fail || !tc.fail && len(page) != 1 || int(l.stats.Requests) != tc.requests || full != tc.full || subset != tc.subset {
 				t.Fatal("wrong candidate path", err, len(page), l.stats.Requests, full, subset)
 			}
@@ -216,5 +220,85 @@ func TestTiDBFirstDateCostAfterFastPreview(t *testing.T) {
 		if p.FirstGroupHint(cursor) != nil {
 			t.Fatal(mode)
 		}
+	}
+}
+
+func TestTiDBProbedGroupRead(t *testing.T) {
+	base := dateFixture(t)
+	base.Index, base.Prefix = "by_time", []string{"g", "ts"}
+	base.GroupColumns = []TiDBGroupColumn{{Column: Column{Name: "g", SQLType: "varchar(32)", Collation: "utf8mb4_bin", MaxBytes: 128}}, {Column: base.Time}}
+	base.firstGroup = sql.NullString{String: "middle", Valid: true}
+	base.Spec.TiDBScan.FirstPageReadTimeout = 5 * time.Second
+	base.firstRead, base.probeHit = 8*time.Second, true
+	start := tidbPosition{ordinal: 1}
+	start.fields[0] = base.firstGroup
+	for _, tc := range []string{"hit", "earlier_group", "null", "short", "continuation", "later", "off", "cancel", "invalid", "timeout"} {
+		t.Run(tc, func(t *testing.T) {
+			r := &tidbRun{plan: base}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			pos := start
+			switch tc {
+			case "earlier_group":
+				pos.fields[0].String = "early"
+			case "null":
+				pos.fields[0] = sql.NullString{}
+			case "short":
+				ctx2, stop := context.WithTimeout(ctx, 10*time.Second)
+				defer stop()
+				ctx = ctx2
+			case "continuation":
+				pos.id = []byte("7")
+			case "later":
+				pos.ordinal++
+			case "off":
+				r.plan.probeHit = false
+			}
+			p := r.groupReadPlan(ctx, pos)
+			if r.groupReadPlan(ctx, start).firstRead != 8*time.Second || r.plan.probeHit {
+				t.Fatal("allowance reused on a second attempt")
+			}
+			if tc != "hit" && tc != "invalid" && tc != "timeout" && tc != "cancel" {
+				if p.firstRead != 8*time.Second {
+					t.Fatal("unexpected extension")
+				}
+				return
+			}
+			reads := 0
+			c := newScriptConn(t, &mysqlScript{
+				observeSQL: func(op context.Context, q string) {
+					end, ok := op.Deadline()
+					left := time.Until(end)
+					if !ok || strings.HasPrefix(q, "EXPLAIN ") && left > 5*time.Second || strings.HasPrefix(q, "SELECT ") && (left > 12*time.Second || left < 11500*time.Millisecond) {
+						t.Fatal("statement budget", left)
+					}
+				},
+				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+					if !strings.Contains(q, "MAX_EXECUTION_TIME(12000)") || strings.Contains(q, ">=") || len(a) != 4 || a[0].Value != "middle" || a[1].Value != "2026-01-02" || a[2].Value != int64(9) || a[3].Value != int64(1) {
+						t.Fatal("changed initial bounds", q)
+					}
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
+						return mysqlRows("id,access object,operator info", []driver.Value{"Limit_1", "", "count:1"}, []driver.Value{"IndexRangeScan_2", access, `range:["middle" -inf,"middle" "2026-01-02"), keep order:true`}), nil
+					}
+					reads++
+					date := "2024-01-01"
+					switch tc {
+					case "invalid":
+						date = "2025-02-29"
+					case "timeout":
+						return nil, context.DeadlineExceeded
+					case "cancel":
+						cancel()
+					}
+					return mysqlRows("ts,id", []driver.Value{date, int64(7)}), nil
+				},
+			})
+			l := newTiDBLimiter(base.Spec.TiDBScan, 5*time.Second, nil)
+			page, err := p.groupPage(ctx, c, l, pos, 1, false)
+			if reads != 1 || l.stats.Requests != 2 || (tc == "hit") != (err == nil) || tc == "hit" && len(page) != 1 || tc == "invalid" && !errors.Is(err, ErrTiDBISODate) || tc == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatal("full prefix result", err, reads, l.stats.Requests)
+			}
+		})
 	}
 }

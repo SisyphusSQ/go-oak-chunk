@@ -431,14 +431,14 @@ func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbL
 	})
 }
 
-func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
+func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
 	probe := pos.probeDate
 	pos.probeDate = sql.NullString{}
 	query, err := p.groupQuery(pos, limit)
 	if err != nil {
 		return nil, err
 	}
-	if err = query.explain(ctx, q, l, p); err != nil {
+	if err = query.explain(ctx, q, l, *p); err != nil {
 		return nil, err
 	}
 	if preview && pos.emptyPreview && pos.id == nil {
@@ -453,9 +453,10 @@ func (p TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		if err != nil {
 			return nil, err
 		}
-		if err = subset.explainRange(ctx, q, l, p, true); err == nil {
+		if err = subset.explainRange(ctx, q, l, *p, true); err == nil {
 			page, err := p.readGroupPage(ctx, q, l, tail, 1, true, subset)
 			if err != nil || len(page) != 0 {
+				p.probeHit = err == nil && len(page) == 1 && p.firstGroup.Valid && pos.fields[0] == p.firstGroup
 				return page, err
 			}
 		} else if !errors.Is(err, errTiDBIndexPlan) {
@@ -538,6 +539,21 @@ func (p TiDBPlan) advances(prev, cur tidbPosition) bool {
 	return ok && cmp < 0
 }
 
+// A probe can hit after a long deleted prefix. The first full read still
+// starts at the very beginning. Spend the allowance at most once, even if
+// a later lock conflict releases the batch without advancing the cursor.
+func (r *tidbRun) groupReadPlan(ctx context.Context, pos tidbPosition) TiDBPlan {
+	p := r.plan
+	r.plan.probeHit = false
+	const budget = 12 * time.Second
+	end, bounded := ctx.Deadline()
+	if p.probeHit && pos.ordinal == 1 && pos.id == nil && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
+		(!bounded || time.Until(end) >= budget) {
+		p.firstRead = budget
+	}
+	return p
+}
+
 func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cursor, error) {
 	p := r.plan
 	var pos *tidbPosition
@@ -560,6 +576,9 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 			return nil, err
 		}
 		pos = next
+	}
+	if p.probeHit {
+		p = r.groupReadPlan(ctx, *pos)
 	}
 	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false)
 	if err != nil || len(page) > 0 {
