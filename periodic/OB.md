@@ -303,8 +303,22 @@ The page consumes the normal row and rate reservations. It parks before
 BEGIN until the gap closes and the prefix settles. No batch number or
 permit is issued for a parked page. A drain still discards these reads.
 
-Each window needs eight times the current width in acknowledged batches
-and normally at least 30 seconds. An upward probe below seven slots
+A fresh V4 run with no prior number, rows or cursor can report
+`probe_candidate` on its first four-slot window, then once more at
+five only after that step. Check once per eligible width after 10 s
+and at least three acknowledged batches per slot. At least 75% must
+be full first pages at the standard batch size taking at least 1 s
+to read. The next wave must
+still have a full width of partitions without cursors. Require mean
+candidate time at least 1.5 s and twice mean DELETE, positive throughput
+below 60% of goal, no rate wait, mean active calls at most 60% of width,
+mean DELETE below 1125 ms and p95 below 1650 ms. At five also require
+a 10% gain without a relative latency rise. Growth is one slot per
+step. Recovery, pressure, cooldown and rechecks are ineligible. No
+extra connection, query or reservation is made outside the new width.
+
+Otherwise each window needs eight times the current width in acknowledged
+batches and normally at least 30 seconds. An upward probe below seven slots
 and below the writer ceiling has one early check after 15 seconds.
 The check requires at least 10% gain, throughput below 90% of the
 configured target, mean DELETE below 1125 ms and p95 below 1650 ms.
@@ -526,7 +540,11 @@ Two further optimizations use those same width and pressure gates.
   average at most 1/4 of that cost. Use the same spare capacity and
   no-throttle checks. At four and five, also defer these short reads
   for a fragmented hook (registration or settlement respectively),
-  even in soft cooldown. This only changes speculative read timing.
+  even in soft cooldown. At seven or eight, require fragmentation in
+  that specific hook, positive acknowledged throughput below target
+  in the current window, no cooldown, mean BEGIN wait at least 120 ms,
+  mean DELETE below 1125 ms and p95 below 1650 ms. These deferrals
+  only change speculative read timing.
   Keep the original grace in cooldown and at four below the ceiling.
   Skip during pressure or hard recovery. Never wait for a missing receipt. Recompute
   credit and width at refill. Always verify the pinned transaction
@@ -549,6 +567,15 @@ launched peers. The entire permit wait must fit alongside write reserve,
 callback cost and 100 ms headroom. A stop, drain, unrelated event or tight peer still
 ends collection. The row budget, dispatch order and receipt rules do
 not change.
+
+At the tail, V4 can place shorter candidate pages first within one
+ready set before assigning batch numbers or obtaining local holds.
+This avoids placing a fast follower behind a larger DELETE when cost
+scales with page size. Equal sizes retain their order. Require standard
+read limits, a measured permit cost and the same transaction headroom
+as for grouping. Skip in cooldown, pressure or hard recovery. Never
+reorder numbered batches. A short page still needs durable settlement
+and a subsequent read to establish exhaustion.
 
 ### V4 window logs
 

@@ -18,7 +18,12 @@ import (
 
 func independentFixture(t *testing.T, writers int) *obFixture {
 	t.Helper()
-	f := obWriters(t, writers, true)
+	return independentPartitions(t, writers, writers)
+}
+
+func independentPartitions(t *testing.T, writers, partitions int) *obFixture {
+	t.Helper()
+	f := obPartitionFixture(t, writers, partitions, true, "")
 	f.req = f.engine.WithIndependentPartitions(f.req, nil)
 	f.req.CatalogRecheckInterval = time.Minute
 	f.req.Remaining.Statement = 5 * time.Second

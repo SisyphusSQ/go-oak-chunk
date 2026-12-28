@@ -33,7 +33,7 @@ func (r closeErrRows) Close() error {
 type obFixture struct {
 	tag                           string
 	proxy                         bool
-	writers                       int
+	writers, partitions           int
 	onPin                         func()
 	deleteResult                  func(int64) (driver.Result, error)
 	commitError                   func(int64) error
@@ -473,7 +473,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 			return row("ix_ts", 1, "ts", true)
 		case q == obPartitionsSQL:
 			parts := [][]driver.Value{{"p0", "HASH", "id", nil}, {"p1", "HASH", "id", nil}}
-			for i := len(parts); i < f.writers; i++ {
+			for i := len(parts); i < f.partitions; i++ {
 				parts = append(parts, []driver.Value{fmt.Sprintf("p%d", i), "HASH", "id", nil})
 			}
 			return mysqlRows("part,method,expr,sub", parts...), nil
@@ -483,7 +483,7 @@ func (f *obFixture) obConn(id int64, partitioned bool) *sql.Conn {
 				tablet++
 			}
 			locs := [][]driver.Value{{"p0", tablet, 1}, {"p1", 95, 1}}
-			for i := len(locs); i < f.writers; i++ {
+			for i := len(locs); i < f.partitions; i++ {
 				locs = append(locs, []driver.Value{fmt.Sprintf("p%d", i), int64(94 + i), 1})
 			}
 			if f.fault == "extra_tablet_part" {
@@ -613,8 +613,13 @@ func obWriters(t *testing.T, n int, proxy bool) *obFixture {
 }
 func obWritersWithTag(t *testing.T, n int, proxy bool, tag string) *obFixture {
 	t.Helper()
+	return obPartitionFixture(t, n, n, proxy, tag)
+}
+
+func obPartitionFixture(t *testing.T, n, partitions int, proxy bool, tag string) *obFixture {
+	t.Helper()
 	partitioned := n > 1
-	f := &obFixture{t: t, writers: n, proxy: proxy, tag: tag}
+	f := &obFixture{t: t, writers: n, partitions: partitions, proxy: proxy, tag: tag}
 	ctx := context.Background()
 	spec := Spec{Target: Target{Resource: "cluster", ServerUUID: "ob-tenant:bound-target:1002", Schema: "app", Table: "events"}, TimeColumn: "ts", Strategy: OBPrimary, CutoffUTC: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), Filters: []Filter{{Field: "tenant", Op: "=", ValueType: "integer", Values: []string{"5"}}}}
 	if partitioned {

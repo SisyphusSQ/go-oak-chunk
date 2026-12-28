@@ -129,7 +129,7 @@ func (p *obPipeline) overlapPermitRead() bool {
 func (p *obPipeline) shortRead(receipt bool) bool {
 	w := p.feedback.window
 	if p.feedbackTarget == 0 || p.groupRecovery || p.feedback.pressure != obNoPressure ||
-		p.width < 4 || p.width > 6 || !w.hasHeadroom(p.width) {
+		p.width < 4 || p.width > 8 || !w.hasHeadroom(p.width) {
 		return false
 	}
 	cost, threshold := p.lastPermit.end.Sub(p.lastPermit.start), 150*time.Millisecond
@@ -139,6 +139,23 @@ func (p *obPipeline) shortRead(receipt bool) bool {
 	read := w.stages.candidate / time.Duration(w.batches)
 	if cost < threshold || read <= 0 || read > cost/4 {
 		return false
+	}
+	// At high width, only defer the specific fragmented callback.
+	// Long reads and saturated writers still benefit from overlap.
+	if p.width >= 7 {
+		// Keep overlapping when the acknowledged window is already
+		// on target. Reducing BEGIN wait alone need not improve throughput.
+		elapsed := time.Since(w.start)
+		if w.start.IsZero() || elapsed <= 0 || w.rows <= 0 ||
+			float64(w.rows) >= float64(p.feedbackTarget)*elapsed.Seconds() {
+			return false
+		}
+		if p.feedback.cooldown != 0 || !w.fragmented(p.width, receipt) ||
+			w.stages.beginWait/time.Duration(w.batches) < 120*time.Millisecond {
+			return false
+		}
+		mean, tail := w.total/time.Duration(w.batches), w.deleteP95()
+		return mean > 0 && mean < obSlowDelete/2 && tail > 0 && tail < obProbeTailLimit
 	}
 	if p.feedback.cooldown == 0 && (p.width == 6 || (p.width == 5 && !receipt)) {
 		return true

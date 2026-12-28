@@ -16,6 +16,7 @@ import (
 // and connection from selection through acknowledgement. The channel transfers
 // exclusive access to the job, including the pinned transaction.
 type obPipeline struct {
+	startup        bool
 	lastGate       *obDispatchGate
 	width          int
 	clean          int
@@ -54,6 +55,7 @@ type obPipeline struct {
 
 type obTurn struct {
 	receiptOrder, receiptCoordinator, settlement time.Duration
+	firstPage                                    bool
 	gapReadIssued                                bool // coordinator only, one speculative page per blocking head
 	gapRead                                      bool
 	sample                                       *obFeedbackWindow
@@ -84,6 +86,7 @@ func (r *obRun) runIndependent(ctx, readCtx context.Context, out *OBResult) erro
 		p.free[i] = i
 	}
 	p.width = p.initialWidth()
+	p.startup = r.feedbackTarget > 0 && r.req.NextNumber == 1 && r.req.Confirmed == 0 && len(out.Cursors) == 0
 	if r.feedbackTarget > 0 {
 		defer func() {
 			p.reportFeedback(p.feedback.window, time.Now(), obFeedbackEvent{next: p.width, reason: "run_end"})
@@ -231,6 +234,8 @@ func (p *obPipeline) fill(ctx context.Context) error {
 		var after *Cursor
 		if c, ok := p.out.Cursors[part]; ok {
 			after = &c
+		} else {
+			t.firstPage = true
 		}
 		p.running++
 		go p.start(ctx, t, after)
@@ -500,6 +505,29 @@ func (p *obPipeline) retire(t *obTurn, again bool) {
 	}
 }
 
+// A partial page often finishes before its full-sized peers. Within a
+// single ready set, put smaller tails first so they need not wait for a
+// larger DELETE to close the receipt prefix. No number or hold exists yet.
+// Never move an issued turn or infer exhaustion from a short page.
+func (p *obPipeline) orderTail(now time.Time) {
+	if p.feedbackTarget == 0 || len(p.ready) < 2 || p.groupRecovery || p.feedback.cooldown != 0 || p.feedback.pressure != obNoPressure {
+		return
+	}
+	size := p.req.Remaining.BatchSize
+	partial := false
+	for _, t := range p.ready {
+		if t.limit != size || t.batch.Number != 0 || len(t.page) == 0 {
+			return
+		}
+		partial = partial || len(t.page) < size
+	}
+	cost := p.lastPermit.end.Sub(p.lastPermit.start)
+	if !partial || cost <= 0 || !p.groupHasBudget(now, cost, 0) {
+		return
+	}
+	slices.SortStableFunc(p.ready, func(a, b *obTurn) int { return len(a.page) - len(b.page) })
+}
+
 // Only the coordinator assigns numbers, after the expensive parallel work.
 // A rotating proxy must not share a backend with any outstanding writer.
 func (p *obPipeline) admit(ctx context.Context) {
@@ -523,6 +551,7 @@ func (p *obPipeline) admit(ctx context.Context) {
 		}
 		used[t.writer.ConnectionID] = true
 	}
+	p.orderTail(admission)
 	jobs := make([]*obJob, len(p.ready))
 	ops := make([]context.Context, len(p.ready))
 	// BeforeBatch may acquire a local hold, but only the wave hook can register.
@@ -695,6 +724,7 @@ func (p *obPipeline) reduceFor(reason string, trigger time.Duration) {
 
 func (p *obPipeline) resetWidth(next int, reason string, trigger time.Duration) {
 	if p.feedbackTarget > 0 {
+		p.startup = false
 		p.groupRecovery = true
 		p.reportFeedback(p.feedback.window, time.Now(), obFeedbackEvent{next: next, reason: reason, trigger: trigger})
 	}
