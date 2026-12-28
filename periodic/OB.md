@@ -310,7 +310,12 @@ The check requires at least 10% gain, throughput below 90% of the
 configured target, mean DELETE below 1125 ms and p95 below 1650 ms.
 Neither latency metric may show the relative cost rise defined below.
 It applies only when average active calls at DELETE start are at most
-75% of width with no throttle wait. A below-target 5 to 6 probe can also pass
+75% of width with no throttle wait. A regular climb from four to five
+can use this same early check at 90% to below 100% of target if the
+target is below the approved rate, mean is below 562.5 ms and p95
+below 1125 ms. Always measure a retry to five or six, including
+a recovery from four, for the full 30 seconds before probing higher.
+A below-target 5 to 6 probe can also pass
 the early check from 90% up to (but excluding) 110% of target if
 p95 is below 1125 ms and both the measured rate and target are
 below the approved rate. All other gain, latency and utilization
@@ -327,6 +332,9 @@ and ordering gaps still apply across windows.
 - At four and five, the following exceptions require measured mean
   DELETE below 562.5 ms, p95 below 1125 ms, average active calls at
   most 75% of width and no throttle wait in each qualifying window.
+  For `retry_probe` these limits apply to the window authorizing
+  the retry. The failed probe and any preceding cooldown sample
+  use the separate spare capacity limits below.
   - After meeting the goal at five, allow one `hold_latency` on two
     consecutive degradations if the first reaches 85% of goal and the
     second rebounds by at least 3% to at least 90% of goal without
@@ -340,6 +348,18 @@ and ordering gaps still apply across windows.
     recover on a 3% gain to at least 85% without a relative cost rise.
     Measure the new probe against the last four-slot window. A failed
     probe gets the ordinary cooldown. A target hit stays at four.
+  - After a failed ordinary probe to five or six, a low-load window
+    at the lower width can retry once (`retry_probe`). The failed
+    sample must have reached 80% of goal with spare capacity (at most
+    75% active, no throttle, mean below 1125 ms and p95 below 1650 ms).
+    Require at most 60% active on retry, at least 85% of goal, retention
+    of 90% of the failed rate and a relative DELETE cost improvement
+    without a relative rise in the other metric. The first cooldown
+    window may qualify directly. If it misses with positive throughput
+    and spare capacity, the second must also gain 3% over the first
+    without a cost rise. Take the latest lower-width sample as reference.
+    A target hit cancels the retry. Failed retries, confirmations,
+    rechecks and above-goal probes get the full cooldown.
   - After climbing from four to five, allow one `probe_headroom` to
     six on two consecutive regular target hits below both 110% of
     target and the approved rate. Exclude probe evaluation, pressure,
@@ -405,7 +425,8 @@ and ordering gaps still apply across windows.
 - On a below-goal probe from five to six with rising DELETE cost, allow
   one `probe_hold_latency` recheck if five reached 95% of goal, the loss
   is at most 5% and the six-slot window passes the tighter latency and
-  spare capacity checks above. Compare against the original five-slot
+  spare capacity checks above. From 85% to below 95% of goal, require
+  the same checks and no throughput loss. Compare against the original five-slot
   sample. Existing gains eligible for `probe_recheck` keep that reason.
   Never extend a confirmation, a recheck or an above-goal probe.
 - A failed probe at six or more slots can also get a single recheck
@@ -492,7 +513,9 @@ Two further optimizations use those same width and pressure gates.
   at least 150 ms and the last receipt cost at least 96 ms. Allow
   refill before BEGIN only if the measured candidate mean fits
   within 1/5 of receipt cost and 25 ms. Wait for at most the mean
-  plus 3 ms within both bounds. A pair proceeds immediately.
+  plus 3 ms within both bounds. If both hooks are fragmented,
+  allow up to 1/4 of receipt cost and 35 ms, still subject to
+  the mean plus 3 ms. A pair proceeds immediately.
   At five or six slots with spare capacity and no throttle wait,
   if the last registration took at least 150 ms and measured reads
   average at most 1/4 of that cost, leave ordinary speculative reads
@@ -501,7 +524,11 @@ Two further optimizations use those same width and pressure gates.
   is ready for settlement, defer filling free slots until it
   settles if the last receipt cost at least 96 ms and measured reads
   average at most 1/4 of that cost. Use the same spare capacity and
-  no-throttle checks. This never waits for a missing receipt. Recompute
+  no-throttle checks. At four and five, also defer these short reads
+  for a fragmented hook (registration or settlement respectively),
+  even in soft cooldown. This only changes speculative read timing.
+  Keep the original grace in cooldown and at four below the ceiling.
+  Skip during pressure or hard recovery. Never wait for a missing receipt. Recompute
   credit and width at refill. Always verify the pinned transaction
   before registration and recheck binding before DELETE.
 - For a sparse permit or receipt group, allow up to 1/3 of callback

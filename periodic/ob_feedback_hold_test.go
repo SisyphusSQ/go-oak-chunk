@@ -174,6 +174,9 @@ func TestOBFeedbackHoldHardReduction(t *testing.T) {
 			if n, _ := p.feedback.decide(8, 8, obPerformance{4000, 900 * time.Millisecond, time.Second}, 4200); n != 8 || p.feedback.pressure != obLatencyHold {
 				t.Fatal("missing hold", n)
 			}
+			// Seed both retry fields after decide consumes previous samples.
+			p.feedback.retrying = true
+			p.feedback.failedProbe = obPerformance{3500, 700 * time.Millisecond, time.Second}
 			now := time.Now()
 			turn := &obTurn{finished: now}
 			switch reason {
