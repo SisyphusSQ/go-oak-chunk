@@ -55,6 +55,8 @@ const (
 )
 
 type obFeedbackWindow struct {
+	startupChecked, startupProbe  bool
+	slowFirst                     int64
 	earlyChecked                  bool
 	stages                        obStageTotals
 	start                         time.Time
@@ -68,16 +70,17 @@ type obFeedbackWindow struct {
 }
 
 func (w *obFeedbackWindow) performance(elapsed time.Duration) obPerformance {
-	result := obPerformance{rate: float64(w.rows) / elapsed.Seconds(), mean: w.total / time.Duration(w.batches)}
+	return obPerformance{rate: float64(w.rows) / elapsed.Seconds(), mean: w.total / time.Duration(w.batches), p95: w.deleteP95()}
+}
+func (w *obFeedbackWindow) deleteP95() time.Duration {
 	rank := w.batches - w.batches/20
 	for i, n := range w.latency {
 		rank -= n
 		if rank <= 0 {
-			result.p95 = time.Duration(i) * obLatencyBin
-			break
+			return time.Duration(i) * obLatencyBin
 		}
 	}
-	return result
+	return 0
 }
 
 // A low start count can reflect time spent outside DELETE. Require real
@@ -123,9 +126,42 @@ func (m obPerformance) cleanGain(previous obPerformance) bool {
 		m.p95 < obProbeTailLimit && !m.slowerThan(previous)
 }
 
-// Only shorten a clean, clearly productive upward probe, never a baseline,
+// The first page has no cursor. On a large partition set its scan can
+// dominate entire waves. Try one earlier step at four and, only after
+// a measured gain, one at five. Never count a single long outlier.
+func (p *obPipeline) startupDue(w *obFeedbackWindow, elapsed time.Duration) bool {
+	f := &p.feedback
+	if !p.startup || p.feedbackTarget <= 0 || w.startupChecked || p.width < 4 || p.width > 5 ||
+		p.width >= p.widthLimit() || elapsed < 10*time.Second || w.batches < int64(3*p.width) {
+		return false
+	}
+	w.startupChecked = true
+	if p.groupRecovery || f.cooldown != 0 || f.pressure != obNoPressure || f.confirming || f.retrying ||
+		len(p.parts) < p.width || w.slowFirst*4 < w.batches*3 || !w.hasHeadroom(p.width) ||
+		5*w.activeSum > 3*int64(p.width)*w.batches {
+		return false
+	}
+	// Don't grow on the last cold pages or on a resumed cursor.
+	for _, part := range p.parts[:p.width] {
+		if _, ok := p.out.Cursors[part]; ok {
+			return false
+		}
+	}
+	m := w.performance(elapsed)
+	if m.rate <= 0 || m.rate >= 0.6*float64(p.feedbackTarget) || m.mean <= 0 || m.mean >= obSlowDelete/2 ||
+		m.p95 <= 0 || m.p95 >= obProbeTailLimit || w.stages.candidate/time.Duration(w.batches) < max(1500*time.Millisecond, 2*m.mean) {
+		return false
+	}
+	return (p.width == 4 && f.probe.rate == 0) || (p.width == 5 && f.fromFour && f.probe.rate > 0 && m.cleanGain(f.probe))
+}
+
+// Outside startup, only shorten a productive upward probe, never a baseline,
 // confirmation, hold or cooldown. Check once, not after each lucky burst.
 func (p *obPipeline) feedbackDue(w *obFeedbackWindow, elapsed time.Duration) bool {
+	if p.startupDue(w, elapsed) {
+		w.startupProbe = true
+		return true
+	}
 	if w.batches < int64(8*p.width) {
 		return false
 	}
@@ -199,6 +235,10 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 				f.fromFour = true
 			}
 		}
+		p.startup = w.startupProbe && p.width == 4 && next == 5
+		if w.startupProbe && next > p.width {
+			reason = "probe_candidate"
+		}
 		p.groupRecovery = false
 		p.reportFeedback(w, now, obFeedbackEvent{next: next, reason: reason, complete: true})
 		if next != p.width {
@@ -223,6 +263,9 @@ func (p *obPipeline) observeFeedback(prefix []*obTurn, now time.Time) {
 			w.permits++
 		}
 		w.stages.add(t)
+		if t.firstPage && t.candidate >= time.Second && t.limit > 0 && t.limit == p.req.Remaining.BatchSize && len(t.page) == t.limit {
+			w.slowFirst++
+		}
 		w.activeSum += int64(t.deleteActive)
 		w.activePeak = max(w.activePeak, int64(t.deleteActive))
 		w.batches++
