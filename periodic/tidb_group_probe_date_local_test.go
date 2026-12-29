@@ -35,13 +35,18 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 		v.ProbeGroupDate = on
 		return e.PlanWithPreview(ctx, c, s, count, v)
 	}
-	extended := func() (TiDBPlan, error) {
+	extended := func(useRemainder bool) (TiDBPlan, error) {
 		v := preview
 		v.ProbeGroupDate = true
 		v.FirstGroupReadTimeout = 8 * time.Second
 		v.GroupDiscoveryTimeout = 10 * time.Second
 		v.ExtendFirstGroupSeek = true
-		return e.PlanWithPreview(ctx, c, s, count, v)
+		req := count
+		if useRemainder {
+			v.UseRemainingGroupBudget = true
+			req.Timeout = 10 * time.Second
+		}
+		return e.PlanWithPreview(ctx, c, s, req, v)
 	}
 	check := func(want int64, saved int64) TiDBPlan {
 		t.Helper()
@@ -53,9 +58,12 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 		if err != nil || after.Digest != before.Digest || after.Count.State != before.Count.State || after.Count.Rows != want || after.ScanStats.Groups != before.ScanStats.Groups || before.ScanStats.Requests-after.ScanStats.Requests != saved {
 			t.Fatal("mismatch", err, before.ScanStats, after.ScanStats)
 		}
-		longer, err := extended()
-		if err != nil || longer.Digest != after.Digest || longer.ScanStats.Requests != after.ScanStats.Requests || longer.ScanStats.Groups != after.ScanStats.Groups {
-			t.Fatal("first seek changed the preview", err, after.ScanStats, longer.ScanStats)
+		for _, useRemainder := range []bool{false, true} {
+			longer, err := extended(useRemainder)
+			if err != nil || longer.Digest != after.Digest || longer.ScanStats.Requests != after.ScanStats.Requests || longer.ScanStats.Groups != after.ScanStats.Groups ||
+				longer.Count.Rows != want || longer.Count.State != after.Count.State || longer.firstRead != 8*time.Second {
+				t.Fatal("read budget changed the preview", err, after.ScanStats, longer.ScanStats)
+			}
 		}
 		return after
 	}
@@ -85,8 +93,10 @@ func TestTiDBGroupDateProbeLocal(t *testing.T) {
 	if _, err := run(true); !errors.Is(err, ErrTiDBISODate) {
 		t.Fatal("invalid candidate", err)
 	}
-	if _, err := extended(); !errors.Is(err, ErrTiDBISODate) {
-		t.Fatal("invalid candidate with extended seek", err)
+	for _, useRemainder := range []bool{false, true} {
+		if _, err := extended(useRemainder); !errors.Is(err, ErrTiDBISODate) {
+			t.Fatal("invalid candidate with extended preview", err)
+		}
 	}
 	exec("DELETE FROM events WHERE id=15")
 	s.TiDBScan.MaxGroups = 5

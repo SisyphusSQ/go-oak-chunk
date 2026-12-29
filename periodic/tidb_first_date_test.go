@@ -55,7 +55,7 @@ func TestTiDBFirstDatePage(t *testing.T) {
 		requests, subset, full int
 		fail                   bool
 	}{
-		{"hit", 3, 1, 0, false}, {"miss", 4, 1, 1, false}, {"bad_range", 3, 0, 1, false},
+		{"hit", 3, 1, 0, false}, {"miss", 4, 1, 1, false}, {"remaining", 4, 1, 1, false}, {"bad_range", 3, 0, 1, false},
 		{"bad_base", 1, 0, 0, true}, {"bad_explain", 2, 0, 0, true}, {"error", 3, 1, 0, true}, {"earlier", 3, 1, 0, true}, {"invalid", 3, 1, 0, true},
 		{"cancel", 3, 1, 0, true}, {"run", 2, 0, 1, false}, {"short_parent", 3, 1, 0, false}, {"second_group", 2, 0, 1, false},
 	} {
@@ -64,6 +64,9 @@ func TestTiDBFirstDatePage(t *testing.T) {
 			defer cancel()
 			next := pos
 			want := 8 * time.Second
+			if tc.name == "remaining" {
+				next.fullPreview = 9300 * time.Millisecond
+			}
 			if tc.name == "short_parent" {
 				short, stop := context.WithTimeout(ctx, time.Second)
 				defer stop()
@@ -87,12 +90,18 @@ func TestTiDBFirstDatePage(t *testing.T) {
 						}
 						return
 					}
+					if tc.name == "remaining" && !strings.Contains(q, "`ts` >= ?") {
+						want = next.fullPreview
+					}
 					if left > want || left < want-500*time.Millisecond {
 						t.Fatal("read deadline", left, want)
 					}
 				},
 				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
 					hint := "8000"
+					if tc.name == "remaining" && !strings.Contains(q, "`ts` >= ?") {
+						hint = "9300"
+					}
 					if next.ordinal != 1 {
 						hint = "5000"
 					}
@@ -124,7 +133,7 @@ func TestTiDBFirstDatePage(t *testing.T) {
 						subset++
 						date = h.date.String
 						switch tc.name {
-						case "miss":
+						case "miss", "remaining":
 							return mysqlRows("ts,id"), nil
 						case "error":
 							return nil, errors.New("read failure")
