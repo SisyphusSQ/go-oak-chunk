@@ -177,6 +177,11 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 // Cover a fast preview followed by multiple real receipts in the same group.
 // Adding a row before the hinted date must not narrow the next execution.
 func TestTiDBFirstDateProgressLocal(t *testing.T) {
+	t.Run("multiple", func(t *testing.T) { testFirstDateProgress(t, false) })
+	t.Run("single", func(t *testing.T) { testFirstDateProgress(t, true) })
+}
+
+func testFirstDateProgress(t *testing.T, single bool) {
 	c, _ := isolatedTiDB(t)
 	ctx := context.Background()
 	exec := func(q string) {
@@ -187,7 +192,10 @@ func TestTiDBFirstDateProgressLocal(t *testing.T) {
 	}
 	exec("CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED, g VARCHAR(32) NOT NULL, dt VARCHAR(32), x INT, KEY by_time(g,dt,x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
 	defer exec("DROP TABLE events")
-	exec("INSERT INTO events VALUES(1,'first','2025-01-01',1),(2,'first','2025-02-01',2),(3,'first','2025-03-01',3),(4,'first','2025-04-01',4),(5,'next','2026-02-01',5)")
+	exec("INSERT INTO events VALUES(1,'first','2025-01-01',1),(2,'first','2025-02-01',2),(3,'first','2025-03-01',3),(4,'first','2025-04-01',4)")
+	if !single {
+		exec("INSERT INTO events VALUES(5,'next','2026-02-01',5)")
+	}
 	s := groupSpec()
 	s.TiDBScan.GroupDatePrefix, s.TiDBScan.SampleFromHigh = true, true
 	s.TiDBScan.PageRows, s.TiDBScan.RequestsPerSec = 2, 1000
@@ -226,6 +234,14 @@ func TestTiDBFirstDateProgressLocal(t *testing.T) {
 	}
 	prev.ScanStats.MaxLatency = tidbSlowScan - 1
 	opts.FirstGroup = prev.FirstGroupHint(*old.DurableCursor)
+	if single {
+		if opts.FirstGroup != nil || prev.ScanStats.Groups != 1 {
+			t.Fatal("single-group receipt became a split")
+		}
+		opts.FirstGroup = prev.SingleGroupDateHint(*old.DurableCursor)
+	} else if prev.SingleGroupDateHint(*old.DurableCursor) != nil {
+		t.Fatal("unexpected single-group evidence")
+	}
 	if opts.FirstGroup == nil {
 		t.Fatal("missing group")
 	}
@@ -233,6 +249,28 @@ func TestTiDBFirstDateProgressLocal(t *testing.T) {
 	full := preview(opts)
 	opts.ProbeFirstDate = true
 	hit := preview(opts)
+	if single {
+		plain := opts
+		plain.FirstGroup = nil
+		if !hit.probeHit || !hit.dateOnly || full.ScanStats.Requests != preview(plain).ScanStats.Requests {
+			t.Fatal("single-group probe changed discovery")
+		}
+		cold := opts
+		cold.VerifyISO = nil
+		if p := preview(cold); p.probeHit || p.dateOnly || p.firstGroup.Valid {
+			t.Fatal("unverified probe")
+		}
+		exec("UPDATE events SET dt='2024-01-01' WHERE id=4")
+		if miss := preview(opts); miss.probeHit || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
+			t.Fatal("vanished suffix did not check the whole group")
+		}
+		exec("UPDATE events SET dt='2025-04-01' WHERE id=4")
+		exec("INSERT INTO events VALUES(-1,'before','2025-01-01',1)")
+		if earlier := preview(opts); earlier.probeHit || earlier.ScanStats.Groups != 2 {
+			t.Fatal("new earlier group was ignored")
+		}
+		exec("DELETE FROM events WHERE id=-1")
+	}
 	if hit.Digest != full.Digest || hit.ScanStats.Requests != full.ScanStats.Requests+1 || hit.ScanStats.Rows != full.ScanStats.Rows {
 		t.Fatal("probe not retained", hit.ScanStats, full.ScanStats)
 	}
