@@ -263,6 +263,17 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
 			preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
 			preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
+			if later := preview.FirstGroup.later; reverse && preview.ProbeLaterGroup && !pos.lastPreview &&
+				p.simpleGroup(later).Valid && p.groupOrder(later) > p.groupOrder(pos.fields[0]) {
+				fresh, hit, err := p.discoverLaterGroup(probe, q, l, *pos, later, preview.FirstGroupReadTimeout)
+				if err != nil {
+					return err
+				}
+				if fresh != nil {
+					groups, witness = fresh, hit
+					break
+				}
+			}
 			witness = &tidbPosition{}
 		}
 		previous = pos

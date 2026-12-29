@@ -560,6 +560,30 @@ the preview. The same limiter, outer deadlines, first-page checks and
 continuation check still apply. Execution always re-reads candidates in
 ascending order and validates their dates under lock.
 
+When several older groups have long deleted prefixes, a preview may
+time out before finding a successor. `TiDBPreview.ProbeLaterGroup` is
+off by default and requires `ReverseProgressTail`. It uses only a
+verified later name alongside the matching first split. A receipt at
+the first or second group keeps the normal path without an extra
+lookup. No date, row handle or ordinal is carried over. NULL and
+earlier groups still win.
+
+After matching the first split, check every remaining group from the
+high end, including the final empty interval, under the same cap and
+discovery deadline. Reconstruct their ascending order from these fresh
+reads. If the later name is still present, try one bounded, nonlocking
+read of the latest date below the current cutoff in that group. Check
+the current ceiling **after** limiting to one row to keep the inner
+range ordered. A newer handle is a miss. Only an exact descending
+index range without a sort can be used for the probe.
+
+A valid hit proves only a lower bound of one. Check the ordinary page
+plans through the hit and a real continuation. An absent group, a miss
+or an unsuitable date probe plan requires the ordinary count across the
+freshly discovered groups. A read error stops the preview. On a hit the
+additional cost is one EXPLAIN and one SELECT in place of relying on a
+projected successor. Execution still starts at the beginning.
+
 `TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
 pages of a fresh grouped date scan use a five-second SQL hint within
 the existing five-second statement limit. It requires
