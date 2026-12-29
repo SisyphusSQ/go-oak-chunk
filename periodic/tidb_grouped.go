@@ -145,7 +145,14 @@ func (p TiDBPlan) groupHint() sql.NullString {
 }
 
 func (p TiDBPlan) simpleGroup(v sql.NullString) sql.NullString {
-	if !p.datePrefix() || len(p.GroupColumns) != 2 || !v.Valid || len(v.String) == 0 || len(v.String) > 128 || !validGroupValue(p.GroupColumns[0], v) {
+	if !p.datePrefix() || len(p.GroupColumns) != 2 {
+		return sql.NullString{}
+	}
+	return simpleGroupValue(p.GroupColumns[0], v)
+}
+
+func simpleGroupValue(column TiDBGroupColumn, v sql.NullString) sql.NullString {
+	if !v.Valid || len(v.String) == 0 || len(v.String) > 128 || !validGroupValue(column, v) {
 		return sql.NullString{}
 	}
 	for _, r := range v.String {
@@ -163,14 +170,19 @@ type tidbProbeSeed struct {
 
 // The seed only changes the first non-NULL seek. Query NULL and all
 // strict successors in the usual order, including after a group ends.
-func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string, withDate bool) (tidbGroupQuery, tidbProbeSeed, error) {
+func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string, withDate, withHandle bool) (tidbGroupQuery, tidbProbeSeed, error) {
 	col := quoted(p.Prefix[0])
 	fields := col
 	if withDate {
 		fields += ", " + quoted(p.Time.Name)
 	}
-	start := "SELECT /*+ MAX_EXECUTION_TIME(" + timeout + ") */ " + fields + " FROM " + p.groupSource() + " WHERE " + col
 	order := " ORDER BY " + fields + " LIMIT 1"
+	if withHandle {
+		// The clustered handle is covered. Ordering by it could require
+		// a sort when the index has columns after the date.
+		fields += ", " + quoted(p.PK[0].Name)
+	}
+	start := "SELECT /*+ MAX_EXECUTION_TIME(" + timeout + ") */ " + fields + " FROM " + p.groupSource() + " WHERE " + col
 	pred, lower, args := " >= ?", `["",`, []any{""}
 	if null {
 		pred, lower, args = " IS NULL", "[NULL,", nil
@@ -205,7 +217,7 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 	return query, tidbProbeSeed{}, query.explain(ctx, q, l, p)
 }
 
-func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview *TiDBPreview) (*tidbPosition, error) {
+func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview *TiDBPreview, witness *tidbPosition) (*tidbPosition, error) {
 	if p.UsesDateIndex() {
 		if prev != nil {
 			return nil, nil
@@ -236,12 +248,13 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			seekLimit = preview.FirstGroupReadTimeout
 			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
 		}
-		query, seed, err := p.groupSeek(ctx, q, l, prev, null, seekHint, withDate)
+		withHandle := withDate && witness != nil && witness.id == nil && prev != nil && prev.fields[0].Valid
+		query, seed, err := p.groupSeek(ctx, q, l, prev, null, seekHint, withDate, withHandle)
 		if withDate && errors.Is(err, errTiDBIndexPlan) {
 			// Only an unsuitable EXPLAIN can fall back. Never mask a read error.
-			withDate = false
+			withDate, withHandle = false, false
 			seekLimit = limit
-			query, seed, err = p.groupSeek(ctx, q, l, prev, null, hint, false)
+			query, seed, err = p.groupSeek(ctx, q, l, prev, null, hint, false, false)
 		}
 		if err != nil {
 			return nil, err
@@ -249,9 +262,13 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		found := false
 		err = l.doWithin(ctx, false, seekLimit, func(op context.Context) (int, error) {
 			var value, first sql.NullString
+			var id []byte
 			dest := []any{&value}
 			if withDate {
 				dest = append(dest, &first)
+			}
+			if withHandle {
+				dest = append(dest, &id)
 			}
 			err := q.QueryRowContext(op, query.stmt, query.args...).Scan(dest...)
 			if err == sql.ErrNoRows {
@@ -290,6 +307,11 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 				pos.emptyPreview = err == nil && !eligible
 			}
 			pos.fields[0], found = value, true
+			if withHandle {
+				if err := p.observeSuccessor(witness, pos, first, id); err != nil {
+					return 1, err
+				}
+			}
 			l.stats.Groups++
 			return 1, nil
 		})
@@ -306,6 +328,26 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			return nil, nil
 		}
 	}
+}
+
+// A seek has no date or handle predicate. Apply both before reusing it.
+// A malformed date inside the filter must never yield a successful hit.
+func (p TiDBPlan) observeSuccessor(witness *tidbPosition, pos tidbPosition, date sql.NullString, id []byte) error {
+	key := [][]byte{id}
+	if _, err := tidbValues(p.Plan, key); err != nil || len(p.HighKey) != 1 {
+		return ErrCandidate
+	}
+	cmp, ok := tidbCompare(p.Plan, key, p.HighKey)
+	if !ok || cmp > 0 || !date.Valid || date.String >= tidbCutoff(p.Plan) {
+		return nil
+	}
+	eligible, err := tidbEligibleDate(date, p.Plan)
+	if err != nil || !eligible {
+		return err
+	}
+	*witness = pos
+	witness.fields[1], witness.id = date, id
+	return nil
 }
 
 func groupComparison(column string, value sql.NullString, greater bool) (string, []any) {
@@ -573,7 +615,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		pos = &current
 	}
 	if pos == nil || pos.id == nil {
-		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos, nil)
+		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos, nil, nil)
 		if err != nil {
 			return nil, err
 		}

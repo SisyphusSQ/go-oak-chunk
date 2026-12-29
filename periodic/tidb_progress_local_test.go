@@ -2,6 +2,7 @@ package periodic
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -64,6 +65,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 		t.Fatal("original run", err, out.ConfirmedRows)
 	}
 	first := old.FirstGroupHint(history["row/1"])
+	opts.ProbeProgress = true
 	for _, phase := range []string{"end/1", "row/2", "end/2"} {
 		opts.FirstGroup = old.ProgressGroupHint(history[phase], first)
 		if opts.FirstGroup == nil || opts.FirstGroup.date.Valid || opts.FirstGroup.split.String != "middle" {
@@ -71,16 +73,25 @@ func TestTiDBProgressLocal(t *testing.T) {
 		}
 		// All the eligible rows disappeared, but the split is not proof of zero.
 		p := preview(opts)
-		if !p.firstGroup.Valid || p.Count.Rows != 0 || p.Count.State != "exact" {
+		if !p.firstGroup.Valid || p.Count.Rows != 0 || p.Count.State != "exact" || p.probeHit {
 			t.Fatal("empty range", phase)
 		}
 	}
 	exec("INSERT INTO events VALUES (16,'next','2025-10-02',0)")
+	ordinary := opts
+	ordinary.ProbeProgress = false
+	full := preview(ordinary)
 	p := preview(opts)
-	if p.Count.Rows != 1 || !p.firstGroup.Valid {
-		t.Fatal("missing later candidate")
+	if p.Count.Rows != 1 || p.Count.State != "at_least" || !p.firstGroup.Valid || !p.probeHit ||
+		full.probeHit || p.Digest != full.Digest || p.ScanStats.Requests+2 != full.ScanStats.Requests {
+		t.Fatal("wrong later candidate", p.ScanStats, full.ScanStats)
 	}
-	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), nil, false, "8000", true)
+	var decoded TiDBPlan
+	raw, err := json.Marshal(p)
+	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid {
+		t.Fatal("exposed discovery evidence", err)
+	}
+	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), nil, false, "8000", true, false)
 	if err != nil || !seed.prefixOnly || query.lower != "[\"\",\"middle\")" {
 		t.Fatal("unbounded initial seek", err)
 	}
@@ -88,6 +99,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	// arrive after preview. Retain the frozen high key and validate each date.
 	exec("INSERT INTO events VALUES(1,NULL,'2025-02-29',0),(2,'alpha','2025-09-01',0),(3,'middle','2025-11-01',0),(21,'middle','2025-11-01',0)")
 	req.Plan = p
+	req.UseProbedGroupReadTimeout = true
 	req.Binding.RunID = "fresh"
 	req.Binding.ApprovedDigest = p.Digest
 	for _, mode := range []string{"dirty", "before_commit", ""} {
@@ -97,10 +109,13 @@ func TestTiDBProgressLocal(t *testing.T) {
 		f = newTiDBFixture(t)
 		f.fault = mode
 		run, err = e.NewRun(ctx, c, req, f.hooks)
-		if err != nil {
+		if err != nil || !run.(*tidbRun).plan.probeHit {
 			t.Fatal(err)
 		}
 		result, err := run.Run(ctx)
+		if run.(*tidbRun).plan.probeHit {
+			t.Fatal("a new earlier group did not consume the allowance")
+		}
 		if mode != "" {
 			if err == nil || result.DurableCursor != nil || result.ConfirmedRows != 0 || mode == "dirty" && !errors.Is(err, ErrTiDBISODate) {
 				t.Fatal("advanced on fault", mode, err)

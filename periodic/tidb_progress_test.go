@@ -107,8 +107,17 @@ func TestTiDBProgressSplit(t *testing.T) {
 				}
 				return
 			}
-			if got == nil || got.forPlan(p) != first.fields[0] || got.date.Valid || got.dateIndex || p.FirstGroupHint(cur) != nil || !prior.date.Valid {
+			if got == nil || !got.progress || got.forPlan(p) != first.fields[0] || got.date.Valid || got.dateIndex || p.FirstGroupHint(cur) != nil || !prior.date.Valid {
 				t.Fatal("expected a split only")
+			}
+			evidence := plan.GroupProgress(cur)
+			if evidence == nil || (evidence.FirstGroupHint(nil) != nil) != (mode == "end") {
+				t.Fatal("invalid anchor")
+			}
+			raw, err := json.Marshal(evidence)
+			var restored TiDBGroupProgress
+			if err != nil || string(raw) != "{}" || json.Unmarshal(raw, &restored) != nil || restored.FirstGroupHint(h) != nil {
+				t.Fatal("persisted transient group evidence")
 			}
 			// The result cannot carry a date from either checkpoint.
 			future := p
@@ -199,6 +208,70 @@ func TestTiDBContinuedGroupReadBudget(t *testing.T) {
 			var restored TiDBPlan
 			if json.Unmarshal(raw, &restored) != nil || restored.continued {
 				t.Fatal("continued read escaped into checkpoint")
+			}
+		})
+	}
+}
+
+func TestTiDBContinuedDateIndexBudget(t *testing.T) {
+	base, pos, c := progressFixture(t)
+	base.GroupColumns = base.GroupColumns[1:]
+	base.Prefix = base.Prefix[1:]
+	base.firstRead = 8 * time.Second
+	pos.fields[0] = sql.NullString{}
+	old, err := base.groupQuery(pos, 2)
+	if err != nil || !base.UsesDateIndex() || !strings.Contains(old.stmt, "TIME(3000)") {
+		t.Fatal("date fixture", err)
+	}
+	for _, mode := range []string{"fresh", "off", "group only", "no fresh", "short", "released", "resume", "confirmed", "no preview", "wrong preview", "wrong index", "wrong page", "exact", "wide"} {
+		t.Run(mode, func(t *testing.T) {
+			p := base
+			scan := *base.Spec.TiDBScan
+			p.Spec.TiDBScan = &scan
+			req := TiDBRequest{Plan: base, UseFreshGroupReadTimeout: true, UseContinuedDateIndexReadTimeout: true,
+				Remaining: Limits{Statement: 5 * time.Second}, NextNumber: 1}
+			switch mode {
+			case "off":
+				req.UseContinuedDateIndexReadTimeout = false
+			case "group only":
+				req.UseContinuedDateIndexReadTimeout, req.UseContinuedGroupReadTimeout = false, true
+			case "no fresh":
+				req.UseFreshGroupReadTimeout = false
+			case "short":
+				req.Remaining.Statement--
+			case "released":
+				req.NextNumber++
+			case "resume":
+				req.Resume = &c
+			case "confirmed":
+				req.Confirmed = 1
+			case "no preview":
+				req.Plan.firstRead = 0
+			case "wrong preview":
+				req.Plan.GroupColumns = nil
+			case "wrong index":
+				p.GroupColumns = nil
+			case "wrong page":
+				scan.FirstPageReadTimeout--
+			case "exact":
+				p.Count.State = "exact"
+			case "wide":
+				p.Count.Rows = 2
+			}
+			p.continued = req.allowContinuedRead(p)
+			if p.continued != (mode == "fresh") {
+				t.Fatal("wrong date index budget")
+			}
+			if !p.UsesDateIndex() {
+				return
+			}
+			query, err := p.groupQuery(pos, 2)
+			expected := old.stmt
+			if mode == "fresh" {
+				expected = strings.Replace(expected, "TIME(3000)", "TIME(5000)", 1)
+			}
+			if err != nil || query.stmt != expected || query.lower != old.lower || p.datePageSelect(tidbPosition{ordinal: 1}) != base.datePageSelect(tidbPosition{ordinal: 1}) {
+				t.Fatal("date range or first page changed", err)
 			}
 		})
 	}

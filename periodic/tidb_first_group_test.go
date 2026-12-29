@@ -63,7 +63,7 @@ func TestTiDBFirstGroupRange(t *testing.T) {
 			if tc.name != "runtime" {
 				preview = &TiDBPreview{}
 			}
-			pos, err := p.nextGroup(ctx, c, l, nil, preview)
+			pos, err := p.nextGroup(ctx, c, l, nil, preview, nil)
 			if (err != nil) != tc.fail || l.stats.Requests != tc.n || tc.fail && pos != nil {
 				t.Fatal("unexpected result", err, l.stats)
 			}

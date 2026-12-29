@@ -75,7 +75,7 @@ func TestTiDBGroupDateProbe(t *testing.T) {
 				opt = nil
 			}
 			l := newTiDBLimiter(p.Spec.TiDBScan, time.Second, nil)
-			pos, err := p.nextGroup(ctx, c, l, nil, opt)
+			pos, err := p.nextGroup(ctx, c, l, nil, opt, nil)
 			if tc.fail {
 				if err == nil || pos != nil || explains != 1 || tc.name == "explain_error" && reads != 0 {
 					t.Fatal("unexpected fallback", err)
@@ -163,7 +163,7 @@ func TestTiDBFirstGroupSeekBudget(t *testing.T) {
 					return mysqlRows("g,ts", []driver.Value{"b", "2025-01-01"}), nil
 				},
 			})
-			pos, err := p.nextGroup(ctx, c, l, prev, v)
+			pos, err := p.nextGroup(ctx, c, l, prev, v, nil)
 			wantExplains := 1
 			if mode == "fallback" {
 				wantExplains++

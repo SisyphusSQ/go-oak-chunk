@@ -30,6 +30,7 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 			s := groupSpec()
 			cfg := s.TiDBScan
 			cfg.GroupDatePrefix, cfg.SampleFromHigh = true, true
+			cfg.GroupReadTimeout = 5 * time.Second
 			cfg.PageRows, cfg.RequestsPerSec, cfg.FirstPageReadTimeout = 2, 1000, 5*time.Second
 			normal := TiDBPreview{HighReadTimeout: 3 * time.Second, ProbeHighGroup: true, ProbeGroupDate: true, AllowDateIndex: true, ProbeFirstDate: true, FirstGroupReadTimeout: 8 * time.Second, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}
 			plan := func(v TiDBPreview, capRows int64) TiDBPlan {
@@ -47,6 +48,7 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 					t.Fatal(err)
 				}
 				req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest}, Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, Rows: rows, RowsPerSec: 500, Statement: statement, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh}
+				req.UseContinuedDateIndexReadTimeout = true
 				if resume != nil {
 					req.Resume, req.NextNumber, req.Confirmed = resume, resume.Number+1, resume.Confirmed
 				}
@@ -58,6 +60,9 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				if d := r.(*tidbRun).plan.firstRead; d != want {
 					t.Fatalf("first budget got %s, want %s", d, want)
+				}
+				if r.(*tidbRun).plan.continued != (want == 8*time.Second && p.Count.State == "at_least" && p.Count.Rows == 1) {
+					t.Fatal("unexpected date continuation budget")
 				}
 				return r.Run(ctx)
 			}

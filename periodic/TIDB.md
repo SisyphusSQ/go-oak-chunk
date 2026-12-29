@@ -415,8 +415,8 @@ limit, a serialized plan or a checkpoint keeps the ordinary limits.
 The run deadline, window, cancellation, row locks, write and receipt
 budgets remain in force. All new options default to off.
 
-If the narrow date probe succeeds, it has not measured the cost of reading
-the whole first group. A controller with enough lease headroom may set
+A successful date probe or successor probe leaves the cost of reading
+the whole first group unknown. A controller with enough lease headroom may set
 `TiDBRequest.UseProbedGroupReadTimeout` together with
 `UseFreshGroupReadTimeout`. This allows at most twelve seconds on one
 nonlocking SELECT, starting at the beginning of the matching group. It
@@ -439,6 +439,27 @@ and receipts before use. A mismatch yields no hint. Pass the result as
 Discovery checks NULL, every earlier value, the split and its successors,
 including when the old group disappeared.
 
+For consecutive later positions, call `TiDBPlan.GroupProgress` on each
+verified completed plan and receipt. An end of the first group provides
+a split through `FirstGroupHint(nil)`. A later position needs the preceding
+split. Start with a verified first-group row or end and apply each
+position's `FirstGroupHint` in chronological order. Bound any history
+lookup. Discard the chain on a missing or incompatible link. These
+in-memory values cannot be restored from JSON.
+
+With `TiDBPreview.ProbeProgress`, a matching progress split and a count
+cap of one, an ordered successor seek can select the clustered handle
+alongside the group and date. A valid date before the current cutoff
+and a handle within the fresh ceiling can prove a lower bound of one.
+Discovery still checks the full group limit, page plans through the
+matching group and a real continuation plan. Without a qualifying
+row the ordinary count is required. A failed read ends the attempt.
+The option is off by default and requires `ExtendFirstGroupSeek` and
+an eight-second `FirstGroupReadTimeout`. Execution always starts at
+the beginning, including earlier groups and rows inserted after preview.
+The separate opt-in for one twelve-second read still requires the same
+first group and fresh run. No observed row is passed to the writer.
+
 `TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
 pages of a fresh grouped date scan use a five-second SQL hint within
 the existing five-second statement limit. It requires
@@ -448,6 +469,12 @@ count capped at one, and a fresh first batch without a checkpoint or
 confirmed rows. The default SQL hint remains three seconds. A shorter
 parent deadline wins. Interrupted reads stop without retry. The option
 changes no predicates, pacing, exclusions, row locks or write budgets.
+
+A date-leading index requires its own opt-in,
+`TiDBRequest.UseContinuedDateIndexReadTimeout`, under the same limits.
+Both the fresh preview and the structural recheck must use the
+date-leading index. Neither option modifies the first page or enables
+the other. A checkpoint retains the original continuation policy.
 
 A controller supplying `ReadSelectContext() context.Context` can also
 implement `TiDBReadDrainCause() error`. Return a stable, distinct comparable
