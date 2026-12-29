@@ -86,7 +86,12 @@ func TestTiDBProgressLocal(t *testing.T) {
 	short := opts
 	short.ExtendProgressSeek = false
 	previous := preview(short)
+	extended := preview(opts)
+	opts.UseRemainingGroupBudget, opts.UseProgressTailBudget = true, true
 	p := preview(opts)
+	if !extended.probeHit || extended.Digest != p.Digest || extended.ScanStats.Requests != p.ScanStats.Requests {
+		t.Fatal("tail changed plan or requests")
+	}
 	if !previous.probeHit || previous.Digest != p.Digest || previous.ScanStats.Requests != p.ScanStats.Requests {
 		t.Fatal("unexpected change in plan or requests", previous.ScanStats, p.ScanStats)
 	}

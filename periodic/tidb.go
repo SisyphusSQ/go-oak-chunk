@@ -83,6 +83,10 @@ type TiDBRequest struct {
 	// first group (a date probe or an eligible successor seek).
 	// Requires UseFreshGroupReadTimeout. Never changes the scan bounds.
 	UseProbedGroupReadTimeout bool
+	// UseProbedDateIndexReadTimeout separately permits a single 12s
+	// nonlocking read from the start of a date-leading index after a
+	// qualified subset hit. Requires UseContinuedDateIndexReadTimeout.
+	UseProbedDateIndexReadTimeout bool
 	// UseContinuedGroupReadTimeout lets nonlocking group/date continuation
 	// pages use the existing five-second statement limit on a fresh run.
 	// Requires UseFreshGroupReadTimeout. It never retries an interruption.

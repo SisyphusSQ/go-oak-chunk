@@ -18,6 +18,11 @@ func TestTiDBProgressPreview(t *testing.T) {
 	if _, err := (TiDBEngine{}).PlanWithPreview(ctx, nil, Spec{}, CountRequest{}, TiDBPreview{ExtendProgressSeek: true}); !errors.Is(err, ErrBudget) {
 		t.Fatal("extended successor without progress", err)
 	}
+	for _, invalid := range []TiDBPreview{{UseProgressTailBudget: true}, {UseProgressTailBudget: true, ExtendProgressSeek: true}} {
+		if _, err := (TiDBEngine{}).PlanWithPreview(ctx, nil, Spec{}, CountRequest{}, invalid); !errors.Is(err, ErrBudget) {
+			t.Fatal("unbounded progress tail", err)
+		}
+	}
 	base, first, c := progressFixture(t)
 	first.id = nil
 	first.fields[1].Valid = false
@@ -26,7 +31,7 @@ func TestTiDBProgressPreview(t *testing.T) {
 	if hint == nil {
 		t.Fatal("no split")
 	}
-	for _, mode := range []string{"hit", "extended", "short", "disabled", "ordinary", "stale", "wide", "before", "above", "null", "recent", "bad date", "missing id", "invalid id", "unsupported", "first plan", "next plan", "continuation", "read error", "tail error", "stopped", "group limit"} {
+	for _, mode := range []string{"hit", "extended", "short", "tail", "remaining", "cold", "disabled", "ordinary", "stale", "wide", "before", "above", "null", "recent", "bad date", "missing id", "invalid id", "unsupported", "first plan", "next plan", "continuation", "read error", "tail error", "stopped", "group limit"} {
 		t.Run(mode, func(t *testing.T) {
 			p := base
 			cfg := *p.Spec.TiDBScan
@@ -47,11 +52,16 @@ func TestTiDBProgressPreview(t *testing.T) {
 			}
 			preview := TiDBPreview{ProbeGroupDate: true, ProbeProgress: mode != "disabled", ExtendFirstGroupSeek: true, FirstGroupReadTimeout: p.firstRead, GroupDiscoveryTimeout: 10 * time.Second, FirstGroup: &h}
 			preview.ExtendProgressSeek = preview.ProbeProgress && mode != "hit"
+			preview.UseProgressTailBudget = mode != "hit" && mode != "extended" && mode != "disabled"
+			preview.UseRemainingGroupBudget = mode != "cold"
 			capRows := int64(1)
 			if mode == "wide" {
 				capRows = 2
 			}
 			budget := 10 * time.Second
+			if mode == "remaining" {
+				budget = 7200 * time.Millisecond
+			}
 			if mode == "short" {
 				budget = time.Second
 			}
@@ -65,6 +75,20 @@ func TestTiDBProgressPreview(t *testing.T) {
 				want := 5 * time.Second
 				if mode != "hit" && strings.Contains(q, " `g`, `ts`, `id` FROM ") && reads == 1 {
 					want = 8 * time.Second
+				}
+				if reads == 2 {
+					switch mode {
+					case "tail", "tail error", "stopped", "first plan", "next plan", "continuation":
+						want = 8 * time.Second
+					case "remaining":
+						// Round down and never spend the rest of the outer deadline.
+						hint, _, _ := strings.Cut(strings.SplitN(q, "MAX_EXECUTION_TIME(", 2)[1], ")")
+						ms, err := strconv.Atoi(hint)
+						if err != nil || ms%100 != 0 || ms <= 5000 || ms >= 7200 {
+							t.Fatal("outside remaining budget", hint)
+						}
+						want = time.Duration(ms) * time.Millisecond
+					}
 				}
 				if !strings.Contains(q, "MAX_EXECUTION_TIME("+strconv.FormatInt(want.Milliseconds(), 10)+")") {
 					t.Error("wrong successor hint", q)
@@ -160,7 +184,7 @@ func TestTiDBProgressPreview(t *testing.T) {
 			l := newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
 			err := p.countGroups(ctx, conn, l, capRows, preview)
 			switch mode {
-			case "hit", "extended", "short":
+			case "hit", "extended", "short", "tail", "remaining", "cold":
 				if err != nil || !p.probeHit || p.Count.Rows != 1 || p.Count.State != "at_least" || reads != 3 || extended != 1 || plans != 3 || advance != 1 || full != 0 {
 					t.Fatal("unsafe short cut", err, p.Count, reads, extended, plans, advance, full)
 				}

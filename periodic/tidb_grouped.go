@@ -252,6 +252,16 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		if first || progress {
 			seekLimit = preview.FirstGroupReadTimeout
 			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
+		} else if withDate && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget &&
+			witness != nil && witness.id != nil && witness.ordinal >= 2 && prev != nil && prev.ordinal >= witness.ordinal {
+			// The eligible row proves existence only. Still visit every group
+			// and check the group cap, within the original discovery deadline.
+			if end, ok := ctx.Deadline(); ok {
+				d := min(preview.FirstGroupReadTimeout, time.Until(end).Truncate(100*time.Millisecond))
+				if d > limit {
+					seekLimit, seekHint = d, strconv.FormatInt(d.Milliseconds(), 10)
+				}
+			}
 		} else if preview == nil && prev != nil && prev.seekBudget > limit {
 			seekLimit = prev.seekBudget
 			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
@@ -513,7 +523,7 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 		if err = subset.explainRange(ctx, q, l, *p, true); err == nil {
 			page, err := p.readGroupPage(ctx, q, l, tail, 1, true, subset)
 			if err != nil || len(page) != 0 {
-				p.probeHit = err == nil && len(page) == 1 && p.firstGroup.Valid && pos.fields[0] == p.firstGroup
+				p.probeHit = err == nil && len(page) == 1 && (p.UsesDateIndex() || p.firstGroup.Valid && pos.fields[0] == p.firstGroup)
 				return page, err
 			}
 		} else if !errors.Is(err, errTiDBIndexPlan) {
@@ -604,8 +614,11 @@ func (r *tidbRun) groupReadPlan(ctx context.Context, pos tidbPosition) TiDBPlan 
 	r.plan.probeHit = false
 	const budget = 12 * time.Second
 	end, bounded := ctx.Deadline()
-	if p.probeHit && pos.ordinal == 1 && pos.id == nil && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
-		(!bounded || time.Until(end) >= budget) {
+	match := p.firstGroup.Valid && pos.fields[0] == p.firstGroup
+	if p.UsesDateIndex() {
+		match = p.continued && !pos.fields[0].Valid
+	}
+	if p.probeHit && pos.ordinal == 1 && pos.id == nil && match && (!bounded || time.Until(end) >= budget) {
 		p.firstRead = budget
 	}
 	return p
