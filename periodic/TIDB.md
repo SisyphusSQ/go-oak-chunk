@@ -540,6 +540,26 @@ applies to all requests together. Each remaining group must be visited
 and the group cap checked before accepting the one-row lower bound.
 Without a hit, normal discovery limits still apply.
 
+With `TiDBPreview.ReverseProgressTail`, the same verified preview can
+check the remaining groups from the high end of the index. This avoids
+walking the oldest entries of every group when only the group count
+is needed. It is off by default and requires `UseProgressTailBudget`.
+
+A fresh qualifying successor or a hit in the first group's date subset
+is required. For a matching multi-group first-row hint the subset probe
+moves before tail discovery. A miss still requires normal ascending
+discovery and an unrestricted first page. Historical positions alone
+never prove existence or emptiness.
+
+After a hit, each descending seek checks the open interval strictly
+above the hit and below the previous maximum. A final empty interval
+is required. Every group counts against the same cap. An unsuitable
+first reverse EXPLAIN leaves discovery in ascending order. A read error,
+a changed reverse plan after a read, or an out-of-order result stops
+the preview. The same limiter, outer deadlines, first-page checks and
+continuation check still apply. Execution always re-reads candidates in
+ascending order and validates their dates under lock.
+
 `TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
 pages of a fresh grouped date scan use a five-second SQL hint within
 the existing five-second statement limit. It requires

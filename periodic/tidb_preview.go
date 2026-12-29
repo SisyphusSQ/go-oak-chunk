@@ -52,6 +52,11 @@ type TiDBPreview struct {
 	// share the existing preview deadline after an eligible successor
 	// was observed. Requires ExtendProgressSeek and UseRemainingGroupBudget.
 	UseProgressTailBudget bool
+	// ReverseProgressTail counts the remaining groups from the high end
+	// after a fresh successor or first-date probe proves a lower bound
+	// of one for a matched multi-group preview. It never
+	// changes execution order. Requires UseProgressTailBudget.
+	ReverseProgressTail bool
 	// ProbeDateIndex extends the initial group budget and positive-only
 	// preview to an admitted date-leading index. It never limits execution.
 	// Requires AllowDateIndex, ProbeFirstDate and FirstGroupReadTimeout.
@@ -105,6 +110,9 @@ type TiDBISOCheck struct {
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
 	if preview.UseRemainingGroupBudget && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second ||
 		preview.GroupDiscoveryTimeout != 10*time.Second || count.Cap != 1 || count.Timeout != 10*time.Second) {
+		return TiDBPlan{}, ErrBudget
+	}
+	if preview.ReverseProgressTail && !preview.UseProgressTailBudget {
 		return TiDBPlan{}, ErrBudget
 	}
 	if preview.UseProgressTailBudget && (!preview.ExtendProgressSeek || !preview.UseRemainingGroupBudget) {

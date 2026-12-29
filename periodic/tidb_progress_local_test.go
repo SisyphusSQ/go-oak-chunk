@@ -99,6 +99,39 @@ func TestTiDBProgressLocal(t *testing.T) {
 		full.probeHit || p.Digest != full.Digest || p.ScanStats.Requests+2 != full.ScanStats.Requests {
 		t.Fatal("wrong later candidate", p.ScanStats, full.ScanStats)
 	}
+	opts.ReverseProgressTail = true
+	backward := preview(opts)
+	if !backward.probeHit || backward.Digest != p.Digest || backward.ScanStats.Groups != p.ScanStats.Groups ||
+		backward.ScanStats.Requests != p.ScanStats.Requests || backward.ScanStats.Rows != p.ScanStats.Rows {
+		t.Fatal("changed discovery", p.ScanStats, backward.ScanStats)
+	}
+	p = backward
+
+	// With a first-group row receipt, only a hit on the fresh date
+	// subset can move tail discovery. Check a vanished split, an older
+	// arrival outside the subset and a matching row at the old date.
+	byDate := opts
+	byDate.FirstGroup = first
+	if first == nil || !first.date.Valid {
+		t.Fatal("no date")
+	}
+	for _, step := range []string{"absent", "earlier", "matching"} {
+		if step == "earlier" {
+			exec("INSERT INTO events VALUES (10,'middle','2025-09-01',1)")
+		} else if step == "matching" {
+			exec("INSERT INTO events VALUES (11,'middle','2025-12-03',1)")
+		}
+		byDate.ReverseProgressTail = false
+		left := preview(byDate)
+		byDate.ReverseProgressTail = true
+		right := preview(byDate)
+		if right.probeHit != (step == "matching") || left.Digest != right.Digest ||
+			left.ScanStats.Requests != right.ScanStats.Requests || right.ScanStats.Groups != left.ScanStats.Groups ||
+			right.Count.State != "at_least" || right.Count.Rows != 1 {
+			t.Fatal(step, left.ScanStats, right.ScanStats)
+		}
+	}
+	exec("DELETE FROM events WHERE id IN (10,11)")
 	var decoded TiDBPlan
 	raw, err := json.Marshal(p)
 	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid {

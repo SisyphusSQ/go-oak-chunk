@@ -227,6 +227,39 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 			break
 		}
 		groups = append(groups, *pos)
+		reverse := preview.ReverseProgressTail && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget
+		if reverse && preview.ProbeFirstDate && pos.ordinal == 1 && !pos.lastPreview && preview.FirstGroup != nil &&
+			!preview.FirstGroup.dateOnly && !preview.FirstGroup.progress && len(p.GroupColumns) == 2 {
+			// Move the same narrow date probe ahead of the tail, at most
+			// once. A miss still requires the unrestricted first page.
+			if date := preview.FirstGroup.probeDate(*p, *pos, capRows); date.Valid {
+				preview.ProbeFirstDate = false
+				first := *pos
+				first.probeDate = date
+				page, err := p.previewDateSubset(probe, q, l, first)
+				if err != nil {
+					return err
+				}
+				if len(page) == 1 {
+					hit, err := p.decodePosition(page[0])
+					if err != nil {
+						return err
+					}
+					witness = &hit
+				}
+			}
+		}
+		// After a hit we need cardinality only. Keep the ascending prefix
+		// through the witness for countProgress and its page plan checks.
+		if reverse && witness != nil && witness.id != nil && witness.ordinal == pos.ordinal {
+			complete, err := p.reverseProgressTail(probe, q, l, *witness, preview.FirstGroupReadTimeout)
+			if err != nil {
+				return err
+			}
+			if complete {
+				break
+			}
+		}
 		if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
 			preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
 			preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
@@ -298,12 +331,12 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	return nil
 }
 
-// The ordered seek already observed this row inside the fresh high key
+// A bounded probe already observed this row inside the fresh high key
 // and before the cutoff. Preserve the page plans up to the hit and check
 // a real continuation. The witness is neither a cursor nor proof that
 // earlier ranges are empty. Execution must read those ranges from scratch.
 func (p *TiDBPlan) countProgress(ctx context.Context, q mysqlQuery, l *tidbLimiter, groups []tidbPosition, hit tidbPosition) error {
-	if hit.ordinal < 2 || hit.ordinal > len(groups) || hit.fields[0] != groups[hit.ordinal-1].fields[0] {
+	if hit.ordinal < 1 || hit.ordinal > len(groups) || hit.fields[0] != groups[hit.ordinal-1].fields[0] {
 		return ErrCandidate
 	}
 	for _, pos := range groups[:hit.ordinal] {
