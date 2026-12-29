@@ -199,8 +199,9 @@ It requires a five-second `GroupReadTimeout` and a `GroupDiscoveryTimeout`
 at least as long as the first read. Both the query hint and the client
 deadline use the selected limit. Shorter caller, count and discovery
 deadlines still apply. The option defaults to false and adds no requests.
-The NULL probe, strict successors, a group-only fallback, execution and
-resume retain their original limits. A read error stops the preview.
+The NULL probe, a group-only fallback, execution and resume retain their
+original limits. Strict successors use the normal limit unless the separate
+progress option below applies. A read error stops the preview.
 
 ### Checking the earliest date during group discovery
 
@@ -468,6 +469,15 @@ an eight-second `FirstGroupReadTimeout`. Execution always starts at
 the beginning, including earlier groups and rows inserted after preview.
 The separate opt-in for one twelve-second read still requires the same
 first group and fresh run. No observed row is passed to the writer.
+
+For a slow first successor lookup, `TiDBPreview.ExtendProgressSeek` lets
+the ordered seek immediately after a verified first-group split share the
+eight-second read limit. This option defaults to false and requires
+`ProbeProgress`. It applies only to the group, date and handle projection.
+A missing or changed split, an earlier group, an unsuitable plan and
+later successors get no extra time. The SQL hint and client limit change
+together. Earlier caller, count and discovery deadlines still apply.
+No request is added or retried. Execution and resume are unchanged.
 
 `TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
 pages of a fresh grouped date scan use a five-second SQL hint within

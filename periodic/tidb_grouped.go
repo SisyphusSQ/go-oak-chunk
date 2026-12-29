@@ -241,14 +241,16 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 			}
 		}
 		withDate := preview != nil && preview.ProbeGroupDate && p.datePrefix()
-		// Once a non-NULL group is found, all remaining seeks are strict
-		// successors. Neither those nor the NULL probe get extra time.
+		withHandle := withDate && witness != nil && witness.id == nil && prev != nil && prev.fields[0].Valid
+		// countGroups opens the witness only after matching the first
+		// split. A miss must not extend subsequent seeks.
+		first := withDate && preview.ExtendFirstGroupSeek && !null && (prev == nil || !prev.fields[0].Valid)
+		progress := withHandle && preview.ExtendProgressSeek && prev.ordinal == 1
 		seekHint, seekLimit := hint, limit
-		if withDate && preview.ExtendFirstGroupSeek && !null && (prev == nil || !prev.fields[0].Valid) {
+		if first || progress {
 			seekLimit = preview.FirstGroupReadTimeout
 			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
 		}
-		withHandle := withDate && witness != nil && witness.id == nil && prev != nil && prev.fields[0].Valid
 		query, seed, err := p.groupSeek(ctx, q, l, prev, null, seekHint, withDate, withHandle)
 		if withDate && errors.Is(err, errTiDBIndexPlan) {
 			// Only an unsuitable EXPLAIN can fall back. Never mask a read error.

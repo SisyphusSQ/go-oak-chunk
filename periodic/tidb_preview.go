@@ -44,6 +44,10 @@ type TiDBPreview struct {
 	// successor seek to prove a one-row lower bound after a verified
 	// ProgressGroupHint. Never skips a group at execution or proves zero.
 	ProbeProgress bool
+	// ExtendProgressSeek applies the existing eight-second preview limit
+	// to the first strict successor with a verified progress split and a
+	// handle projection. Requires ProbeProgress. Does not extend discovery.
+	ExtendProgressSeek bool
 	// ProbeDateIndex extends the initial group budget and positive-only
 	// preview to an admitted date-leading index. It never limits execution.
 	// Requires AllowDateIndex, ProbeFirstDate and FirstGroupReadTimeout.
@@ -91,6 +95,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.ExtendProgressSeek && !preview.ProbeProgress {
+		return TiDBPlan{}, ErrBudget
+	}
 	if preview.ProbeProgress && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second) {
 		return TiDBPlan{}, ErrBudget
 	}

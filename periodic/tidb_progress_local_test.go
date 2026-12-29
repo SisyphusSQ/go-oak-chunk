@@ -66,6 +66,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	}
 	first := old.FirstGroupHint(history["row/1"])
 	opts.ProbeProgress = true
+	opts.ExtendProgressSeek = true
 	for _, phase := range []string{"end/1", "row/2", "end/2"} {
 		opts.FirstGroup = old.ProgressGroupHint(history[phase], first)
 		if opts.FirstGroup == nil || opts.FirstGroup.date.Valid || opts.FirstGroup.split.String != "middle" {
@@ -80,8 +81,15 @@ func TestTiDBProgressLocal(t *testing.T) {
 	exec("INSERT INTO events VALUES (16,'next','2025-10-02',0)")
 	ordinary := opts
 	ordinary.ProbeProgress = false
+	ordinary.ExtendProgressSeek = false
 	full := preview(ordinary)
+	short := opts
+	short.ExtendProgressSeek = false
+	previous := preview(short)
 	p := preview(opts)
+	if !previous.probeHit || previous.Digest != p.Digest || previous.ScanStats.Requests != p.ScanStats.Requests {
+		t.Fatal("unexpected change in plan or requests", previous.ScanStats, p.ScanStats)
+	}
 	if p.Count.Rows != 1 || p.Count.State != "at_least" || !p.firstGroup.Valid || !p.probeHit ||
 		full.probeHit || p.Digest != full.Digest || p.ScanStats.Requests+2 != full.ScanStats.Requests {
 		t.Fatal("wrong later candidate", p.ScanStats, full.ScanStats)
