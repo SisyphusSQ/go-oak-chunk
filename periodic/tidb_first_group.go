@@ -9,6 +9,7 @@ type TiDBFirstGroup struct {
 	shape, index, column string
 	split, date          sql.NullString
 	dateIndex            bool
+	dateOnly             bool
 	progress             bool
 }
 
@@ -20,6 +21,21 @@ func (p TiDBPlan) FirstGroupHint(c Cursor) *TiDBFirstGroup {
 		return nil
 	}
 	return p.confirmedFirstRow(c, false)
+}
+
+// SingleGroupDateHint opts a verified single-group receipt into a
+// positive-only first date probe. Keep ordinary group discovery. The
+// caller must check the completed run and receipt as for FirstGroupHint.
+func (p TiDBPlan) SingleGroupDateHint(c Cursor) *TiDBFirstGroup {
+	if !p.datePrefix() || len(p.GroupColumns) != 2 || p.ScanStats == nil || p.ScanStats.Groups != 1 {
+		return nil
+	}
+	h := p.confirmedFirstRow(c, false)
+	if h == nil || !h.date.Valid {
+		return nil
+	}
+	h.dateOnly = true
+	return h
 }
 
 // DateIndexHint is an optional existence probe for a single date range.
@@ -80,7 +96,7 @@ func (g *TiDBGroupProgress) FirstGroupHint(earlier *TiDBFirstGroup) *TiDBFirstGr
 	if g.later {
 		// Both values are simple ASCII with no spaces, so the admitted
 		// binary collations agree on the strict ordering.
-		if !earlier.matches(g.target, g.shape, g.index, g.column.Name) ||
+		if !earlier.matches(g.target, g.shape, g.index, g.column.Name) || earlier.dateOnly ||
 			!simpleGroupValue(g.column, earlier.split).Valid || earlier.split.String >= split.String {
 			return nil
 		}

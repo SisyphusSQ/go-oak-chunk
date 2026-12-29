@@ -145,6 +145,7 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		if !p.UsesDateIndex() {
 			p.highGroup = req.Plan.highGroup
 			p.firstGroup = req.Plan.firstGroup
+			p.dateOnly = req.Plan.dateOnly
 		}
 		if req.UseFreshGroupReadTimeout && req.Remaining.Statement == 5*time.Second && p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second {
 			p.firstRead = req.Plan.firstRead

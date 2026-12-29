@@ -194,6 +194,20 @@ func TestTiDBFirstDateCostAfterFastPreview(t *testing.T) {
 	if h := p.FirstGroupHint(c); h == nil || h.date.Valid {
 		t.Fatal("fast single-page scan must retain only its group")
 	}
+	p.ScanStats.Groups = 1
+	if p.SingleGroupDateHint(c) != nil {
+		t.Fatal("unexpected probe for a fast single page")
+	}
+	p.ScanStats.MaxLatency = tidbSlowScan
+	only := p.SingleGroupDateHint(c)
+	if only == nil || !only.dateOnly || only.date != pos.fields[1] || p.FirstGroupHint(c) != nil {
+		t.Fatal("slow single group needs a date without a discovery split")
+	}
+	g := &TiDBGroupProgress{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0], group: sql.NullString{String: "next", Valid: true}, later: true}
+	if g.FirstGroupHint(only) != nil {
+		t.Fatal("date-only evidence became a historical split")
+	}
+	p.ScanStats.Groups, p.ScanStats.MaxLatency = 2, tidbSlowScan-1
 	c.Confirmed++
 	h := p.FirstGroupHint(c)
 	if h == nil || h.date != pos.fields[1] {
@@ -220,6 +234,11 @@ func TestTiDBFirstDateCostAfterFastPreview(t *testing.T) {
 		if p.FirstGroupHint(cursor) != nil {
 			t.Fatal(mode)
 		}
+		p.ScanStats.Groups = 1
+		if p.SingleGroupDateHint(cursor) != nil {
+			t.Fatal("single group", mode)
+		}
+		p.ScanStats.Groups = 2
 	}
 }
 

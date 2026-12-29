@@ -26,6 +26,7 @@ type TiDBPlan struct {
 	ScanStats    *TiDBScanStats    `json:",omitempty"`
 	highGroup    sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
 	firstGroup   sql.NullString    // transient split point, never a lower bound on the new scan
+	dateOnly     bool              // keep the ordinary group seek for a single-group date hint
 	continued    bool              // fresh grouped continuation only, never serialized
 	firstRead    time.Duration     // initial fresh page only, never restored from a checkpoint
 	probeHit     bool              // a positive subset read left the full group prefix untested

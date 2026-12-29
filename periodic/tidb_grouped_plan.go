@@ -350,6 +350,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 		candidate.HighKey, candidate.highGroup = p.HighKey, p.highGroup
 		if verified && group != "" && len(p.HighKey) == 1 {
 			candidate.firstGroup = preview.FirstGroup.forPlan(*candidate)
+			candidate.dateOnly = candidate.firstGroup.Valid && preview.FirstGroup.dateOnly
 		}
 		p.highGroup = sql.NullString{}
 	}

@@ -308,6 +308,15 @@ page read on a miss. It can avoid scanning a long deleted prefix twice.
 Execution always searches the full group again, including earlier dates.
 No row or date from the probe becomes a checkpoint or a write permit.
 
+For a verified previous plan with exactly one group, use
+`preview.FirstGroup = oldPlan.SingleGroupDateHint(cursor)` together with
+`ProbeFirstDate`. The same receipt, latency or page-count threshold and
+fresh ISO verification requirements apply. This opt-in keeps the ordinary
+group discovery queries. It cannot supply a split to a later group.
+Only a matching first group may use the inclusive date probe. A newly
+inserted earlier group is checked first. A clean miss still needs the full
+range. The execution reads from the beginning and validates every row.
+
 ### Previewing a date-leading index
 
 For an admitted date-leading index, set `AllowDateIndex`, `ProbeHighGroup`,

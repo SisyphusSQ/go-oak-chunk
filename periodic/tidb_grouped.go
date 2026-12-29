@@ -188,7 +188,7 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		pred, lower, args = " IS NULL", "[NULL,", nil
 	} else if prev != nil && prev.fields[0].Valid {
 		pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
-	} else if first := p.simpleGroup(p.firstGroup); first.Valid {
+	} else if first := p.simpleGroup(p.firstGroup); first.Valid && !p.dateOnly {
 		// A previous first group is never a lower bound. Look for every
 		// earlier value, then probe this group and all of its successors.
 		head := tidbGroupQuery{
