@@ -435,6 +435,25 @@ Only the first full group/date page can use the extra time. Its SQL hint
 is set when building the page and its context shares the original
 deadline, including time already spent on discovery, EXPLAIN, pacing
 and any narrow date probe. The feature adds no requests or retries.
+
+### Strict successors after empty groups
+
+With a fresh grouped date plan, `TiDBRequest.UseSuccessorReadBudget`
+can share three additional seconds across nonlocking strict successor
+lookups. It requires `UseFreshGroupReadTimeout` and
+`UseContinuedGroupReadTimeout`, a fresh eight-second preview, a
+one-row lower bound, and five-second group, first-page and statement
+budgets. The feature is off by default. A restored plan, a resumed run,
+a date-leading index or a shorter statement budget cannot opt in.
+
+Only consecutive acknowledged group ends with zero confirmed rows
+qualify. The preview group count caps the eligible ordinals, never the
+scan. Each lookup still reads the full strict range in order. Any time
+over five seconds, including pacing and EXPLAIN, is charged against the
+shared allowance. Only whole seconds can extend a query. No lookup
+gets more than eight seconds, or an extension beyond the run deadline.
+The option does not retry or skip a group, change a cursor, or extend
+the time allowed for a page, EXPLAIN, locking read, write or receipt.
 A timeout still leaves the count unavailable. Cold samples, date-only
 indexes, narrow probes, later groups, execution and resume keep their
 original budgets.

@@ -87,6 +87,10 @@ type TiDBRequest struct {
 	// pages use the existing five-second statement limit on a fresh run.
 	// Requires UseFreshGroupReadTimeout. It never retries an interruption.
 	UseContinuedGroupReadTimeout bool
+	// UseSuccessorReadBudget shares up to three extra seconds across
+	// strict group seeks after durable zero-row pages on a fresh run.
+	// Requires UseContinuedGroupReadTimeout. No retries or range changes.
+	UseSuccessorReadBudget bool
 	// UseContinuedDateIndexReadTimeout separately opts a date-leading
 	// index into the same nonlocking continuation budget. The group
 	// option alone never changes a date-leading read.

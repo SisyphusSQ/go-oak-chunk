@@ -20,6 +20,7 @@ type tidbRun struct {
 	scanRows     int
 	scanOnly     bool
 	dense        bool
+	successors   tidbSuccessorBudget
 	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
 	plan         TiDBPlan
 	beforeCommit func(context.Context, Batch) error
@@ -209,7 +210,8 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
 	}
 	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
-	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p,
+		successors: req.successorBudget(p), beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
