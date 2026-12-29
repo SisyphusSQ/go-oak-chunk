@@ -445,6 +445,10 @@ func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimite
 }
 
 func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact bool) error {
+	return s.explainOrdered(ctx, q, l, p, exact, false)
+}
+
+func (s tidbGroupQuery) explainOrdered(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact, reverse bool) error {
 	return l.do(ctx, true, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, "EXPLAIN "+s.stmt, s.args...)
 		if err != nil {
@@ -481,7 +485,14 @@ func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbL
 				if exact && (order < 0 || desc[:order] != "range:"+s.lower || strings.SplitN(desc[order+2:], ",", 2)[0] != "keep order:true") {
 					valid = false
 				}
-				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") || strings.Contains(desc[order:], ", desc") {
+				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") {
+					valid = false
+				} else if reverse {
+					const prefix = ", keep order:true, desc"
+					if !exact || desc[order:] != prefix && !strings.HasPrefix(desc[order:], prefix+", ") {
+						valid = false
+					}
+				} else if strings.Contains(desc[order:], ", desc") {
 					valid = false
 				}
 			default:
@@ -516,21 +527,26 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 		// an ineligible probe plan or a clean miss can use the full page.
 		tail := pos
 		tail.probeDate = probe
-		subset, err := p.groupQuery(tail, 1)
-		if err != nil {
-			return nil, err
-		}
-		if err = subset.explainRange(ctx, q, l, *p, true); err == nil {
-			page, err := p.readGroupPage(ctx, q, l, tail, 1, true, subset)
-			if err != nil || len(page) != 0 {
-				p.probeHit = err == nil && len(page) == 1 && (p.UsesDateIndex() || p.firstGroup.Valid && pos.fields[0] == p.firstGroup)
-				return page, err
-			}
-		} else if !errors.Is(err, errTiDBIndexPlan) {
-			return nil, err
+		page, err := p.previewDateSubset(ctx, q, l, tail)
+		if err != nil || len(page) != 0 {
+			p.probeHit = err == nil && len(page) == 1 && (p.UsesDateIndex() || p.firstGroup.Valid && pos.fields[0] == p.firstGroup)
+			return page, err
 		}
 	}
 	return p.readGroupPage(ctx, q, l, pos, limit, preview, query)
+}
+
+func (p TiDBPlan) previewDateSubset(ctx context.Context, q mysqlQuery, l *tidbLimiter, tail tidbPosition) ([]Cursor, error) {
+	subset, err := p.groupQuery(tail, 1)
+	if err != nil {
+		return nil, err
+	}
+	if err = subset.explainRange(ctx, q, l, p, true); errors.Is(err, errTiDBIndexPlan) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	return p.readGroupPage(ctx, q, l, tail, 1, true, subset)
 }
 
 func (p TiDBPlan) readGroupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool, query tidbGroupQuery) ([]Cursor, error) {
