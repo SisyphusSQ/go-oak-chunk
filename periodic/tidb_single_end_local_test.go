@@ -73,7 +73,56 @@ func TestTiDBSingleGroupEndLocal(t *testing.T) {
 	if same := plan(use, false); same.probeHit || same.ScanStats.Requests != empty.ScanStats.Requests || same.Digest != empty.Digest {
 		t.Fatal("same day")
 	}
+	trial := use
+	trial.UnorderedSingleGroupCount = true
+	if a := plan(trial, false); a.ScanStats.Requests != empty.ScanStats.Requests+2 || a.Digest != empty.Digest || a.probeHit {
+		t.Fatal("unrestricted count", a.ScanStats.Requests, empty.ScanStats.Requests)
+	}
+	absent := trial
+	absent.FirstGroup = nil
+	if a := plan(absent, false); a.ScanStats.Requests != empty.ScanStats.Requests {
+		t.Fatal("absent history")
+	}
+	untrusted := trial
+	untrusted.VerifyISO = nil
+	normal := untrusted
+	normal.UnorderedSingleGroupCount = false
+	if a, b := plan(untrusted, false), plan(normal, false); a.ScanStats.Requests != b.ScanStats.Requests || a.Digest != b.Digest {
+		t.Fatal("unverified sample")
+	}
+	exec("SET SESSION tidb_distsql_scan_concurrency=16")
+	if a := plan(trial, false); a.ScanStats.Requests != empty.ScanStats.Requests+1 || a.Digest != empty.Digest {
+		t.Fatal("high parallelism", a.ScanStats.Requests)
+	}
+	var actual int
+	if err := c.QueryRowContext(ctx, "SELECT @@SESSION.tidb_distsql_scan_concurrency").Scan(&actual); err != nil || actual != 16 {
+		t.Fatal("unexpected concurrency change", actual, err)
+	}
+	exec("SET SESSION tidb_distsql_scan_concurrency=15")
+	exec("INSERT INTO events VALUES(7,'other','2024-08-03',7)")
+	if a, b := plan(trial, true), plan(use, true); a.ScanStats.Groups != 2 || a.ScanStats.Requests != b.ScanStats.Requests || a.Digest != b.Digest {
+		t.Fatal("group changed")
+	}
+	exec("DELETE FROM events WHERE id=7")
+	exec("INSERT INTO events VALUES(5,'a','2025-01-01',5),(6,'a','2025-03-10',6)")
+	found, baseline := plan(trial, true), plan(use, true)
+	if found.ScanStats.Requests != baseline.ScanStats.Requests+2 || found.Digest != baseline.Digest || found.probeHit {
+		t.Fatal("lower bound")
+	}
+	exec("INSERT INTO events VALUES(7,'a','2024-02-31',7)")
+	if bad, err := run(found, "dirty-same-cutoff"); !errors.Is(err, ErrTiDBISODate) || bad.ConfirmedRows != 0 {
+		t.Fatal("dirty before first row", err, bad.ConfirmedRows)
+	}
+	exec("DELETE FROM events WHERE id=7")
+	exec("INSERT INTO events VALUES(8,'a','2023-02-28',8)")
+	var remaining string
+	if res, err := run(plan(trial, true), "late-same-cutoff"); err != nil || res.ConfirmedRows != 3 || c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&remaining) != nil || remaining != "10" {
+		t.Fatal("missed late rows or touched protected data", remaining, err, res.ConfirmedRows)
+	}
 	s.CutoffUTC = s.CutoffUTC.AddDate(0, 0, 1)
+	if a, b := plan(trial, false), plan(use, false); a.ScanStats.Requests != b.ScanStats.Requests || a.Digest != b.Digest {
+		t.Fatal("changed day")
+	}
 	if miss := plan(use, false); miss.probeHit || miss.ScanStats.Requests != empty.ScanStats.Requests+2 {
 		t.Fatal("clean miss must read the full range")
 	}

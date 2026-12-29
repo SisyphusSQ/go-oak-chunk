@@ -140,7 +140,7 @@ func (p TiDBPlan) datePageSelect(pos tidbPosition) string {
 // Equal dates are deliberately inclusive. A committed page removes its
 // locked rows before a successor is read. A tie can span any number of
 // pages, including a checkpoint. Only an empty range closes the group.
-func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any) tidbGroupQuery {
+func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any, ordered bool) tidbGroupQuery {
 	group, date, id := quoted(p.Prefix[0]), quoted(p.Prefix[1]), quoted(p.PK[0].Name)
 	pred, args := groupComparison(p.Prefix[0], p.groupBound(pos.fields[0]), false)
 	g := p.groupLiteral(pos.fields[0])
@@ -157,6 +157,10 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any) tidbGroup
 	cutoff := tidbCutoff(p.Plan)
 	pred += " AND " + date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
-	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + group + ", " + date + " LIMIT ?"
+	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred
+	if ordered {
+		stmt += " ORDER BY " + group + ", " + date
+	}
+	stmt += " LIMIT ?"
 	return tidbGroupQuery{stmt, args, "[" + g + " " + floor + "," + g + " " + strconv.Quote(cutoff) + ")"}
 }

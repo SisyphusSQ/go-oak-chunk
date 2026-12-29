@@ -326,7 +326,36 @@ work. On the next calendar day only, a fresh ISO verification, a matching
 high group and an ordered complement seek that finds no other group
 allow a probe from the old cutoff up to the new cutoff. A hit proves only
 existence. A miss requires the full date range, including older inserts.
-An error aborts preview. There is no probe on the same day or after a gap.
+An error aborts preview. There is no narrow date probe on the same day or after a gap.
+
+### Full-range existence checks after a single group ends
+
+`TiDBPreview.UnorderedSingleGroupCount` is off by default. It requires
+`ProbeFirstDate` and `UseRemainingGroupBudget` (count cap one, ten-second
+preview). Supply a verified `SingleGroupEndHint` as above. For an unchanged
+ISO cutoff only, the high group, physical target, shape, time column and
+index must still match. A fresh, ordered complement seek must rule out
+other groups. A missing or stale hint retains the normal path.
+
+The complete ordered entry plan is checked first. The preview can then
+drop ordering from a single covering `LIMIT 1` read. It keeps the full
+group equality, exclusive cutoff and inclusive high key. Two extra
+requests check the pinned session's `tidb_distsql_scan_concurrency` and
+the exact alternative plan. They share the existing deadline and request
+limiter. A value outside 1–15, a slow scan signal, or an ineligible plan
+retains the ordered read. A failed settings query, failed EXPLAIN or
+interrupted read ends the preview. No session setting changes.
+
+Dropping ordering can use more storage workers and CPU, particularly for
+a range with many deleted keys. The ceiling above applies to the session
+setting for regular scan workers. The database can schedule additional
+small tasks. Check resource headroom before enabling this option.
+
+Only a successful full-range miss can yield an exact zero here. A hit
+requires a valid date and handle and an ordered continuation plan. It
+proves a lower bound of one. The returned row never becomes a resume
+point. Execution starts with the ordinary ordered page, under the same
+limits, and revalidates locked rows before deletion.
 
 ### Previewing a date-leading index
 

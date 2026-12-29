@@ -46,7 +46,7 @@ func (p TiDBPlan) reverseGroups(ctx context.Context, q mysqlQuery, l *tidbLimite
 			query.lower = "(" + p.groupLiteral(low) + "," + p.groupLiteral(high) + ")"
 		}
 		query.stmt += " ORDER BY " + col + " DESC LIMIT 1"
-		if err := query.explainOrdered(ctx, q, l, p, true, true); err != nil {
+		if err := query.explainScan(ctx, q, l, p, true, tidbOrderReverse); err != nil {
 			// An unsuitable initial plan permits normal ascending discovery.
 			// Never restart after a reverse read, or on a database error.
 			if errors.Is(err, errTiDBIndexPlan) {
@@ -132,7 +132,7 @@ func (p TiDBPlan) discoverLaterGroup(ctx context.Context, q mysqlQuery, l *tidbL
 		args:  []any{p.groupBound(pos.fields[0]).String, cutoff, high[0]},
 		lower: "[" + g + " -inf," + g + " " + strconv.Quote(cutoff) + ")",
 	}
-	if err = query.explainOrdered(ctx, q, l, p, true, true); errors.Is(err, errTiDBIndexPlan) {
+	if err = query.explainScan(ctx, q, l, p, true, tidbOrderReverse); errors.Is(err, errTiDBIndexPlan) {
 		return groups, nil, nil
 	} else if err != nil {
 		return nil, nil, err
