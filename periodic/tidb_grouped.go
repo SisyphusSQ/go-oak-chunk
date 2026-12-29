@@ -14,14 +14,15 @@ import (
 // exhausted group. Its ordinal also fences newly appearing groups on resume.
 // Component tags distinguish SQL NULL from an empty string in every encoding.
 type tidbPosition struct {
-	ordinal      int
-	lastPreview  bool              // only for this discovery, never encoded in a checkpoint
-	emptyPreview bool              // the first date ruled out the entire group in this seek
-	probeDate    sql.NullString    // positive-only preview probe, never encoded
-	fullPreview  time.Duration     // only the unsplit preview page, never encoded
-	seekBudget   time.Duration     // one strict execution seek, never encoded
-	fields       [4]sql.NullString // group, date, first suffix, second suffix
-	id           []byte
+	ordinal        int
+	lastPreview    bool              // only for this discovery, never encoded in a checkpoint
+	emptyPreview   bool              // the first date ruled out the entire group in this seek
+	probeDate      sql.NullString    // positive-only preview probe, never encoded
+	fullPreview    time.Duration     // only the unsplit preview page, never encoded
+	unorderedCount bool              // one fresh existence check only, never encoded
+	seekBudget     time.Duration     // one strict execution seek, never encoded
+	fields         [4]sql.NullString // group, date, first suffix, second suffix
+	id             []byte
 }
 
 func (pos tidbPosition) cursor() Cursor {
@@ -390,7 +391,7 @@ func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error
 		return p.dateIndexQuery(pos, limit, high[0]), nil
 	}
 	if p.datePrefix() {
-		return p.datePageQuery(pos, limit, high[0]), nil
+		return p.datePageQuery(pos, limit, high[0], true), nil
 	}
 	id := quoted(p.PK[0].Name)
 	order := quoted(p.Prefix[1]) + ", " + quoted(p.Prefix[2]) + ", " + quoted(p.Prefix[3]) + ", " + id
@@ -445,10 +446,25 @@ func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimite
 }
 
 func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact bool) error {
-	return s.explainOrdered(ctx, q, l, p, exact, false)
+	return s.explainScan(ctx, q, l, p, exact, tidbOrderForward)
 }
 
-func (s tidbGroupQuery) explainOrdered(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact, reverse bool) error {
+type tidbScanOrder uint8
+
+const (
+	tidbOrderForward tidbScanOrder = iota
+	tidbOrderReverse
+	tidbOrderNone
+)
+
+func (s tidbGroupQuery) explainScan(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact bool, mode tidbScanOrder) error {
+	expectedOrder := "keep order:true"
+	if mode == tidbOrderNone {
+		expectedOrder = "keep order:false"
+	}
+	if mode > tidbOrderNone || !exact && mode != tidbOrderForward {
+		return errTiDBIndexPlan
+	}
 	return l.do(ctx, true, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, "EXPLAIN "+s.stmt, s.args...)
 		if err != nil {
@@ -482,14 +498,14 @@ func (s tidbGroupQuery) explainOrdered(ctx context.Context, q mysqlQuery, l *tid
 				scans++
 				desc := v[info].String
 				order := strings.LastIndex(desc, ", keep order:")
-				if exact && (order < 0 || desc[:order] != "range:"+s.lower || strings.SplitN(desc[order+2:], ",", 2)[0] != "keep order:true") {
+				if exact && (order < 0 || desc[:order] != "range:"+s.lower) {
 					valid = false
 				}
-				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || !strings.HasPrefix(desc[order:], ", keep order:true") {
+				if v[access].String != expected || !strings.HasPrefix(desc, "range:"+s.lower) || order < 0 || strings.SplitN(desc[order+2:], ",", 2)[0] != expectedOrder {
 					valid = false
-				} else if reverse {
+				} else if mode == tidbOrderReverse {
 					const prefix = ", keep order:true, desc"
-					if !exact || desc[order:] != prefix && !strings.HasPrefix(desc[order:], prefix+", ") {
+					if desc[order:] != prefix && !strings.HasPrefix(desc[order:], prefix+", ") {
 						valid = false
 					}
 				} else if strings.Contains(desc[order:], ", desc") {
@@ -531,6 +547,12 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 		if err != nil || len(page) != 0 {
 			p.probeHit = err == nil && len(page) == 1 && (p.UsesDateIndex() || p.firstGroup.Valid && pos.fields[0] == p.firstGroup)
 			return page, err
+		}
+	}
+	if preview && pos.unorderedCount && l.countScanReady() && !probe.Valid && limit == 1 && pos.id == nil && pos.ordinal == 1 && pos.lastPreview {
+		query, err = p.singleCountQuery(ctx, q, l, pos, query)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return p.readGroupPage(ctx, q, l, pos, limit, preview, query)
