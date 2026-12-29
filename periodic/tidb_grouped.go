@@ -19,6 +19,7 @@ type tidbPosition struct {
 	emptyPreview bool              // the first date ruled out the entire group in this seek
 	probeDate    sql.NullString    // positive-only preview probe, never encoded
 	fullPreview  time.Duration     // only the unsplit preview page, never encoded
+	seekBudget   time.Duration     // one strict execution seek, never encoded
 	fields       [4]sql.NullString // group, date, first suffix, second suffix
 	id           []byte
 }
@@ -250,6 +251,9 @@ func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		seekHint, seekLimit := hint, limit
 		if first || progress {
 			seekLimit = preview.FirstGroupReadTimeout
+			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
+		} else if preview == nil && prev != nil && prev.seekBudget > limit {
+			seekLimit = prev.seekBudget
 			seekHint = strconv.FormatInt(seekLimit.Milliseconds(), 10)
 		}
 		query, seed, err := p.groupSeek(ctx, q, l, prev, null, seekHint, withDate, withHandle)
@@ -618,7 +622,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		pos = &current
 	}
 	if pos == nil || pos.id == nil {
-		next, err := p.nextGroup(ctx, r.conn, r.limiter, pos, nil, nil)
+		next, err := r.seekNextGroup(ctx, after, pos)
 		if err != nil {
 			return nil, err
 		}

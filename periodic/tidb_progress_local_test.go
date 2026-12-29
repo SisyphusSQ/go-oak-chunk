@@ -108,6 +108,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	exec("INSERT INTO events VALUES(1,NULL,'2025-02-29',0),(2,'alpha','2025-09-01',0),(3,'middle','2025-11-01',0),(21,'middle','2025-11-01',0)")
 	req.Plan = p
 	req.UseProbedGroupReadTimeout = true
+	req.UseSuccessorReadBudget = true
 	req.Binding.RunID = "fresh"
 	req.Binding.ApprovedDigest = p.Digest
 	for _, mode := range []string{"dirty", "before_commit", ""} {
@@ -154,6 +155,51 @@ func TestTiDBProgressLocal(t *testing.T) {
 	}
 	if !errors.Is(err, ErrReceipt) || out.Ack != Unconfirmed || out.Effect != Committed || out.DurableCursor != nil || out.ConfirmedRows != 0 || f.receipts != 1 || remain != 1 {
 		t.Fatal("unsafe receipt advance", err, remain)
+	}
+
+	// Each exhausted group still needs its own acknowledgement. The
+	// preview must not hide a dirty date in a later group.
+	exec("DELETE FROM events")
+	exec("INSERT INTO events VALUES (1,'a','2026-02-01',0),(2,'b','2026-02-01',0),(3,'c','2025-01-01',0)")
+	opts.FirstGroup = nil
+	req.Plan = preview(opts)
+	req.Binding.RunID, req.Binding.ApprovedDigest = "empty-prefix", req.Plan.Digest
+	for _, mode := range []string{"lost", "dirty", "valid"} {
+		if mode == "dirty" {
+			exec("UPDATE events SET dt='2025-02-29' WHERE id=3")
+		} else if mode == "valid" {
+			exec("UPDATE events SET dt='2025-02-28' WHERE id=3")
+		}
+		f = newTiDBFixture(t)
+		save = f.hooks.AfterCommit
+		f.hooks.AfterCommit = func(op context.Context, receipt Receipt) error {
+			if mode == "lost" && receipt.Number == 2 {
+				return errors.New("lost empty acknowledgement")
+			}
+			return save(op, receipt)
+		}
+		run, err = e.NewRun(ctx, c, req, f.hooks)
+		if err != nil || run.(*tidbRun).successors.extra != 3*time.Second {
+			t.Fatal("missing successor budget", err)
+		}
+		out, err = run.Run(ctx)
+		if mode == "valid" {
+			if err != nil || out.ConfirmedRows != 1 || f.receipts != 4 {
+				t.Fatal("successor not reached", err, out.ConfirmedRows, f.receipts)
+			}
+			continue
+		}
+		want, count := ErrTiDBISODate, 2
+		if mode == "lost" {
+			want, count = ErrReceipt, 1
+		}
+		if !errors.Is(err, want) || out.ConfirmedRows != 0 || out.DurableCursor == nil ||
+			out.DurableCursor.Number != count || f.receipts != count {
+			t.Fatal("advanced without proof", mode, err, f.receipts)
+		}
+	}
+	if err = c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&left); err != nil || left != "1,2" {
+		t.Fatal("wrong successor result", err)
 	}
 	exec("DROP TABLE events")
 	exec(ddl)
