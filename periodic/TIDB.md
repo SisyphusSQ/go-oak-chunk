@@ -318,6 +318,16 @@ Only a matching first group may use the inclusive date probe. A newly
 inserted earlier group is checked first. A clean miss still needs the full
 range. The execution reads from the beginning and validates every row.
 
+If the confirmed cursor is the end of group one, there is no row date.
+After authenticating the completed run, plan and receipt, the controller
+can instead supply `oldPlan.SingleGroupEndHint(cursor)`. This requires
+one group, a one-row lower bound, and more than one page of confirmed
+work. On the next calendar day only, a fresh ISO verification, a matching
+high group and an ordered complement seek that finds no other group
+allow a probe from the old cutoff up to the new cutoff. A hit proves only
+existence. A miss requires the full date range, including older inserts.
+An error aborts preview. There is no probe on the same day or after a gap.
+
 ### Previewing a date-leading index
 
 For an admitted date-leading index, set `AllowDateIndex`, `ProbeHighGroup`,
@@ -337,6 +347,14 @@ and an error stops the preview. The execution still starts from the
 earliest eligible date, including any late inserts. The comparison remains
 inclusive at equal dates. Neither the probe nor the read budget survives
 serialization.
+
+For an index led by the date, `TiDBRequest.UseProbedDateIndexReadTimeout`
+opts into a single twelve-second nonlocking full read after a successful
+fresh probe. It requires `UseContinuedDateIndexReadTimeout` and all its
+fresh-plan checks, including a one-row lower bound. The allowance is
+consumed on the first attempt, even on a short parent deadline. A clean
+miss, an ordinary count, a serialized plan or a resume cannot use it.
+Row locks, writes, receipts and the overall run deadline are unchanged.
 
 ## Offline regression
 
@@ -511,6 +529,16 @@ A missing or changed split, an earlier group, an unsuitable plan and
 later successors get no extra time. The SQL hint and client limit change
 together. Earlier caller, count and discovery deadlines still apply.
 No request is added or retried. Execution and resume are unchanged.
+
+Separately, `TiDBPreview.UseProgressTailBudget` lets a later ordered
+group/date seek use up to eight seconds of the **remaining** discovery
+time. This requires `ExtendProgressSeek`, `UseRemainingGroupBudget`,
+successful ISO verification and a fresh eligible successor inside the
+high key. The SQL hint rounds the available time down to 100 ms steps
+when extending a seek. The enclosing ten-second preview limit still
+applies to all requests together. Each remaining group must be visited
+and the group cap checked before accepting the one-row lower bound.
+Without a hit, normal discovery limits still apply.
 
 `TiDBRequest.UseContinuedGroupReadTimeout` lets nonlocking continuation
 pages of a fresh grouped date scan use a five-second SQL hint within

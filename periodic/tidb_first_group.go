@@ -1,6 +1,9 @@
 package periodic
 
-import "database/sql"
+import (
+	"database/sql"
+	"time"
+)
 
 // TiDBFirstGroup is an opaque split point for the first non-NULL seek.
 // It contains no continuation key and cannot authorize a read or a write.
@@ -10,6 +13,7 @@ type TiDBFirstGroup struct {
 	split, date          sql.NullString
 	dateIndex            bool
 	dateOnly             bool
+	singleEnd            bool
 	progress             bool
 }
 
@@ -36,6 +40,27 @@ func (p TiDBPlan) SingleGroupDateHint(c Cursor) *TiDBFirstGroup {
 	}
 	h.dateOnly = true
 	return h
+}
+
+// SingleGroupEndHint returns the previous calendar cutoff as a positive
+// probe for one newly eligible day. Verify the completed run and receipt
+// before calling it. A group end contains no date or continuation key.
+func (p TiDBPlan) SingleGroupEndHint(c Cursor) *TiDBFirstGroup {
+	if !p.datePrefix() || len(p.GroupColumns) != 2 || !tidbISO(p.Plan) || p.GroupColumns[1].Column != p.Time ||
+		p.ScanStats == nil || p.ScanStats.Groups != 1 ||
+		p.Count.State != "at_least" || p.Count.Rows != 1 || c.Confirmed <= int64(p.Spec.TiDBScan.PageRows) {
+		return nil
+	}
+	pos, ok := p.confirmedHintPosition(c)
+	if !ok || pos.id != nil || pos.ordinal != 1 || !p.simpleGroup(pos.fields[0]).Valid ||
+		c.Partition != "" || c.Number < 3 || (c.Confirmed-1)/int64(p.Spec.TiDBScan.PageRows) >= int64(c.Number-1) {
+		return nil
+	}
+	return &TiDBFirstGroup{
+		target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name,
+		split: pos.fields[0], date: sql.NullString{String: tidbCutoff(p.Plan), Valid: true},
+		dateOnly: true, singleEnd: true,
+	}
 }
 
 // DateIndexHint is an optional existence probe for a single date range.
@@ -157,6 +182,13 @@ func (h *TiDBFirstGroup) probeDate(p TiDBPlan, pos tidbPosition, capRows int64) 
 			return sql.NullString{}
 		}
 	} else if !p.firstGroup.Valid || pos.fields[0] != p.firstGroup || h.forPlan(p) != p.firstGroup {
+		return sql.NullString{}
+	}
+	// A fresh high-group seek must have ruled out every other group.
+	// Do not spend a query on an unchanged cutoff or a wider gap.
+	if h.singleEnd && (!h.dateOnly || !pos.lastPreview || p.groupHint() != h.split ||
+		!tidbISO(p.Plan) || len(p.GroupColumns) != 2 || p.GroupColumns[1].Column != p.Time ||
+		p.dateBoundary().AddDate(0, 0, -1).Format(time.DateOnly) != h.date.String) {
 		return sql.NullString{}
 	}
 	if ok, err := tidbEligibleDate(h.date, p.Plan); err != nil || !ok {

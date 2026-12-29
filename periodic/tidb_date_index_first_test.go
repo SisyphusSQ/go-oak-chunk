@@ -32,6 +32,46 @@ func TestTiDBDateIndexFirstPage(t *testing.T) {
 	}
 }
 
+func TestTiDBDateIndexOneFullRead(t *testing.T) {
+	base := dateFixture(t)
+	base.Index, base.Prefix = "by_time", []string{"ts", "n"}
+	base.GroupColumns = []TiDBGroupColumn{{Column: base.Time, Nullable: true}}
+	base.firstRead, base.continued, base.probeHit = 8*time.Second, true, true
+	for _, mode := range []string{"hit", "short", "no probe", "disabled", "continued", "group", "later"} {
+		t.Run(mode, func(t *testing.T) {
+			r := &tidbRun{plan: base}
+			pos := tidbPosition{ordinal: 1}
+			deadline := 20 * time.Second
+			switch mode {
+			case "short":
+				deadline = 11 * time.Second
+			case "no probe":
+				r.plan.probeHit = false
+			case "disabled":
+				r.plan.continued = false
+			case "continued":
+				pos.id = []byte("3")
+			case "group":
+				pos.fields[0] = sql.NullString{Valid: true, String: "a"}
+			case "later":
+				pos.ordinal++
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), deadline)
+			defer cancel()
+			want := 8 * time.Second
+			if mode == "hit" {
+				want = 12 * time.Second
+			}
+			if got := r.groupReadPlan(ctx, pos); got.firstRead != want || r.plan.probeHit {
+				t.Fatal("unexpected full read", got.firstRead, r.plan.probeHit)
+			}
+			if got := r.groupReadPlan(context.Background(), tidbPosition{ordinal: 1}); got.firstRead != 8*time.Second {
+				t.Fatal("repeated allowance")
+			}
+		})
+	}
+}
+
 func TestTiDBDateIndexHintChecks(t *testing.T) {
 	p := dateFixture(t)
 	p.Index, p.Prefix = "by_time", []string{"ts", "n"}

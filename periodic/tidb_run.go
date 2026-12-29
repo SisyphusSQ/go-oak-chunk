@@ -151,8 +151,12 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		if req.UseFreshGroupReadTimeout && req.Remaining.Statement == 5*time.Second && p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second {
 			p.firstRead = req.Plan.firstRead
 			p.continued = req.allowContinuedRead(p)
-			p.probeHit = req.UseProbedGroupReadTimeout && req.NextNumber == 1 && req.Confirmed == 0 &&
-				req.Plan.probeHit && p.firstGroup.Valid && p.firstRead == 8*time.Second &&
+			probed := req.UseProbedGroupReadTimeout && p.firstGroup.Valid
+			if p.UsesDateIndex() {
+				probed = req.UseProbedDateIndexReadTimeout && p.continued
+			}
+			p.probeHit = probed && req.NextNumber == 1 && req.Confirmed == 0 &&
+				req.Plan.probeHit && p.firstRead == 8*time.Second &&
 				p.Count.State == "at_least" && p.Count.Rows == 1
 		}
 	}

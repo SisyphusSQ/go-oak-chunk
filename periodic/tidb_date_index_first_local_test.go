@@ -41,6 +41,7 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				return p
 			}
+			probed := true
 			run := func(p TiDBPlan, rows *int64, fresh bool, fault string, resume *Cursor, statement time.Duration, want time.Duration) (Result, error) {
 				t.Helper()
 				writer, err := e.Acquire(ctx, c, p.Spec.Target, "lease")
@@ -49,6 +50,8 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest}, Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, Rows: rows, RowsPerSec: 500, Statement: statement, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh}
 				req.UseContinuedDateIndexReadTimeout = true
+				req.UseProbedDateIndexReadTimeout = probed
+				req.UseProbedGroupReadTimeout = true
 				if resume != nil {
 					req.Resume, req.NextNumber, req.Confirmed = resume, resume.Number+1, resume.Confirmed
 				}
@@ -63,6 +66,9 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				if r.(*tidbRun).plan.continued != (want == 8*time.Second && p.Count.State == "at_least" && p.Count.Rows == 1) {
 					t.Fatal("unexpected date continuation budget")
+				}
+				if got := r.(*tidbRun).plan.probeHit; got != (probed && p.probeHit && want == 8*time.Second) {
+					t.Fatal("unexpected date probe allowance", got)
 				}
 				return r.Run(ctx)
 			}
@@ -91,6 +97,9 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				t.Fatal("accepted wrong digest")
 			}
 			base, hit := plan(normal, 1), plan(v, 1)
+			if !hit.probeHit || base.probeHit {
+				t.Fatal("missing or spurious probe evidence")
+			}
 			if base.firstRead != 0 || hit.firstRead != extra || hit.Digest != base.Digest || hit.Count.State != "at_least" || hit.Count.Rows != 1 || hit.ScanStats.Requests != base.ScanStats.Requests+1 {
 				t.Fatal("unexpected probe", base.ScanStats, hit.ScanStats, hit.Count)
 			}
@@ -119,7 +128,7 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 			}
 			raw, err := json.Marshal(hit)
 			var restored TiDBPlan
-			if err != nil || json.Unmarshal(raw, &restored) != nil || restored.firstRead != 0 {
+			if err != nil || json.Unmarshal(raw, &restored) != nil || restored.firstRead != 0 || restored.probeHit {
 				t.Fatal("transient plan persisted")
 			}
 			for _, tc := range []struct {
@@ -134,9 +143,14 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 					t.Fatal("unexpected work", err)
 				}
 			}
+			probed = false
+			if out, err := run(hit, &zero, true, "", nil, ordinary, extra); err != nil || out.Batches != 0 {
+				t.Fatal("opt-out", err)
+			}
+			probed = true
 			exec("UPDATE events SET dt='2025-01-01 00:00:00' WHERE id<13")
 			miss, full := plan(v, 1), plan(normal, 1)
-			if miss.Digest != full.Digest || miss.Count.Rows != 1 || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
+			if miss.probeHit || full.probeHit || miss.Digest != full.Digest || miss.Count.Rows != 1 || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
 				t.Fatal("empty suffix discarded earlier rows", miss.ScanStats, full.ScanStats)
 			}
 			exec("INSERT INTO events VALUES (2,'2023-02-29 00:00:00',0),(3,'2024-01-01 00:00:00',0),(15,'2025-01-01 00:00:00',0)")
