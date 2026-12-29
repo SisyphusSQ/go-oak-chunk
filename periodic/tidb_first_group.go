@@ -10,7 +10,7 @@ import (
 type TiDBFirstGroup struct {
 	target               Target
 	shape, index, column string
-	split, date          sql.NullString
+	split, date, later   sql.NullString
 	dateIndex            bool
 	dateOnly             bool
 	singleEnd            bool
@@ -72,7 +72,7 @@ func (p TiDBPlan) DateIndexHint(c Cursor) *TiDBFirstGroup {
 	return p.confirmedFirstRow(c, true)
 }
 
-// ProgressGroupHint extracts only a split, never a date or continuation
+// ProgressGroupHint extracts group names only, never a date or continuation
 // bound. The caller must verify the completed run and receipt as for
 // FirstGroupHint. A later group also needs a verified earlier split for
 // this same table shape. Never substitute the later group for the first.
@@ -88,6 +88,7 @@ type TiDBGroupProgress struct {
 	column       TiDBGroupColumn
 	group        sql.NullString
 	later        bool
+	multiSeek    bool
 }
 
 // GroupProgress validates a confirmed group end or later position. Use
@@ -107,7 +108,7 @@ func (p TiDBPlan) GroupProgress(c Cursor) *TiDBGroupProgress {
 	if !split.Valid || pos.ordinal == 1 && pos.id != nil {
 		return nil
 	}
-	return &TiDBGroupProgress{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0], group: split, later: pos.ordinal > 1}
+	return &TiDBGroupProgress{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0], group: split, later: pos.ordinal > 1, multiSeek: pos.ordinal > 2}
 }
 
 // FirstGroupHint returns the split from a first group end, or checks the
@@ -118,6 +119,7 @@ func (g *TiDBGroupProgress) FirstGroupHint(earlier *TiDBFirstGroup) *TiDBFirstGr
 		return nil
 	}
 	split := g.group
+	var later sql.NullString
 	if g.later {
 		// Both values are simple ASCII with no spaces, so the admitted
 		// binary collations agree on the strict ordering.
@@ -126,8 +128,13 @@ func (g *TiDBGroupProgress) FirstGroupHint(earlier *TiDBFirstGroup) *TiDBFirstGr
 			return nil
 		}
 		split = earlier.split
+		// An adjacent group needs only one forward seek. Avoid an
+		// extra probe unless the last run crossed at least two groups.
+		if g.multiSeek {
+			later = g.group
+		}
 	}
-	return &TiDBFirstGroup{target: g.target, shape: g.shape, index: g.index, column: g.column.Name, split: split, progress: true}
+	return &TiDBFirstGroup{target: g.target, shape: g.shape, index: g.index, column: g.column.Name, split: split, later: later, progress: true}
 }
 
 func (p TiDBPlan) confirmedHintPosition(c Cursor) (tidbPosition, bool) {

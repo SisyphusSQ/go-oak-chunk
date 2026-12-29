@@ -22,7 +22,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	ddl := "CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED,g VARCHAR(32), dt VARCHAR(32), x INT, KEY by_time(g,dt,x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
 	exec(ddl)
 	defer exec("DROP TABLE events")
-	exec("INSERT INTO events VALUES(10,'middle','2025-12-01',1),(11,'middle','2025-12-01',1),(12,'middle','2025-12-01',1),(14,'next','2025-12-01',1),(15,'next','2025-12-02',1),(17,'tail','2026-02-01',1),(20,'z',NULL,1)")
+	exec("INSERT INTO events VALUES(10,'middle','2025-12-01',1),(11,'middle','2025-12-01',1),(12,'middle','2025-12-01',1),(13,'moved','2026-12-01',1),(14,'next','2025-12-01',1),(15,'next','2025-12-02',1),(17,'tail','2026-02-01',1),(20,'z',NULL,1)")
 	e := TiDBEngine{CompactChecks: true}
 	s := groupSpec()
 	cfg := s.TiDBScan
@@ -64,10 +64,13 @@ func TestTiDBProgressLocal(t *testing.T) {
 	if err != nil || out.ConfirmedRows != 5 || out.Reason != oak.ControlledExhausted {
 		t.Fatal("original run", err, out.ConfirmedRows)
 	}
+	// Remove the intermediate group. A later name must use the new
+	// ordinal and may never stand in for the first group.
+	exec("DELETE FROM events WHERE id=13")
 	first := old.FirstGroupHint(history["row/1"])
 	opts.ProbeProgress = true
 	opts.ExtendProgressSeek = true
-	for _, phase := range []string{"end/1", "row/2", "end/2"} {
+	for _, phase := range []string{"end/1", "end/2", "row/3", "end/3"} {
 		opts.FirstGroup = old.ProgressGroupHint(history[phase], first)
 		if opts.FirstGroup == nil || opts.FirstGroup.date.Valid || opts.FirstGroup.split.String != "middle" {
 			t.Fatal("lost split", phase, history[phase].Confirmed)
@@ -105,12 +108,34 @@ func TestTiDBProgressLocal(t *testing.T) {
 		backward.ScanStats.Requests != p.ScanStats.Requests || backward.ScanStats.Rows != p.ScanStats.Rows {
 		t.Fatal("changed discovery", p.ScanStats, backward.ScanStats)
 	}
-	p = backward
+	// Keep the verified first split and use the later name solely for a
+	// fresh existence check. Recheck the full prefix on an empty probe.
+	opts.ProbeLaterGroup = true
+	for _, phase := range []string{"end/3", "row/3"} {
+		opts.FirstGroup = old.ProgressGroupHint(history[phase], first)
+		later := preview(opts)
+		if !later.probeHit || later.Digest != backward.Digest || later.ScanStats.Groups != backward.ScanStats.Groups ||
+			later.ScanStats.Requests != backward.ScanStats.Requests+2 || later.ScanStats.Rows != backward.ScanStats.Rows+1 {
+			t.Fatal("expected one extra ordered probe", phase, later.ScanStats, backward.ScanStats)
+		}
+		p = later
+	}
+	exec("DELETE FROM events WHERE id=16")
+	if absent := preview(opts); absent.Count.Rows != 0 || absent.Count.State != "exact" || absent.probeHit {
+		t.Fatal("missing group was treated as a hit")
+	}
+	exec("INSERT INTO events VALUES (16,'next','2026-03-01',0),(10,'middle','2025-09-01',1)")
+	if miss := preview(opts); miss.probeHit || miss.Count.State != "at_least" || miss.Count.Rows != 1 {
+		t.Fatal("miss hid an earlier row")
+	}
+	exec("DELETE FROM events WHERE id=10")
+	exec("UPDATE events SET dt='2025-10-02' WHERE id=16")
 
 	// With a first-group row receipt, only a hit on the fresh date
 	// subset can move tail discovery. Check a vanished split, an older
 	// arrival outside the subset and a matching row at the old date.
 	byDate := opts
+	byDate.ProbeLaterGroup = false
 	byDate.FirstGroup = first
 	if first == nil || !first.date.Valid {
 		t.Fatal("no date")
