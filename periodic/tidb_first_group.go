@@ -9,6 +9,7 @@ type TiDBFirstGroup struct {
 	shape, index, column string
 	split, date          sql.NullString
 	dateIndex            bool
+	progress             bool
 }
 
 // FirstGroupHint extracts a probe hint from a confirmed first-group row of
@@ -35,6 +36,23 @@ func (p TiDBPlan) DateIndexHint(c Cursor) *TiDBFirstGroup {
 // FirstGroupHint. A later group also needs a verified earlier split for
 // this same table shape. Never substitute the later group for the first.
 func (p TiDBPlan) ProgressGroupHint(c Cursor, earlier *TiDBFirstGroup) *TiDBFirstGroup {
+	return p.GroupProgress(c).FirstGroupHint(earlier)
+}
+
+// TiDBGroupProgress retains just the verified group and index binding.
+// It contains no handle, date, plan snapshot or serialized cursor.
+type TiDBGroupProgress struct {
+	target       Target
+	shape, index string
+	column       TiDBGroupColumn
+	group        sql.NullString
+	later        bool
+}
+
+// GroupProgress validates a confirmed group end or later position. Use
+// this form to check consecutive completed runs without interpreting
+// cursor bytes in the controller. A nil result breaks the chain.
+func (p TiDBPlan) GroupProgress(c Cursor) *TiDBGroupProgress {
 	if !p.datePrefix() || len(p.GroupColumns) != 2 || p.ScanStats == nil ||
 		p.ScanStats.Groups < 2 || p.ScanStats.Groups > int64(p.Spec.TiDBScan.MaxGroups) ||
 		c.Confirmed <= int64(p.Spec.TiDBScan.PageRows) {
@@ -45,21 +63,30 @@ func (p TiDBPlan) ProgressGroupHint(c Cursor, earlier *TiDBFirstGroup) *TiDBFirs
 		return nil
 	}
 	split := p.simpleGroup(pos.fields[0])
-	if !split.Valid {
+	if !split.Valid || pos.ordinal == 1 && pos.id != nil {
 		return nil
 	}
-	if pos.ordinal == 1 {
-		if pos.id != nil {
-			return nil
-		}
-	} else {
-		prev := earlier.forPlan(p)
-		if !prev.Valid || p.groupOrder(prev) >= p.groupOrder(split) {
-			return nil
-		}
-		split = prev
+	return &TiDBGroupProgress{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0], group: split, later: pos.ordinal > 1}
+}
+
+// FirstGroupHint returns the split from a first group end, or checks the
+// preceding verified split for a later position. Never cross a missing,
+// incompatible or unverified step.
+func (g *TiDBGroupProgress) FirstGroupHint(earlier *TiDBFirstGroup) *TiDBFirstGroup {
+	if g == nil || !g.group.Valid {
+		return nil
 	}
-	return &TiDBFirstGroup{target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.GroupColumns[0].Name, split: split}
+	split := g.group
+	if g.later {
+		// Both values are simple ASCII with no spaces, so the admitted
+		// binary collations agree on the strict ordering.
+		if !earlier.matches(g.target, g.shape, g.index, g.column.Name) ||
+			!simpleGroupValue(g.column, earlier.split).Valid || earlier.split.String >= split.String {
+			return nil
+		}
+		split = earlier.split
+	}
+	return &TiDBFirstGroup{target: g.target, shape: g.shape, index: g.index, column: g.column.Name, split: split, progress: true}
 }
 
 func (p TiDBPlan) confirmedHintPosition(c Cursor) (tidbPosition, bool) {
@@ -92,9 +119,12 @@ func (p TiDBPlan) confirmedFirstRow(c Cursor, single bool) *TiDBFirstGroup {
 	return h
 }
 
+func (h *TiDBFirstGroup) matches(target Target, shape, index, column string) bool {
+	return h != nil && !h.dateIndex && h.target == target && h.shape == shape && h.index == index && h.column == column
+}
+
 func (h *TiDBFirstGroup) forPlan(p TiDBPlan) sql.NullString {
-	if h == nil || h.dateIndex || h.target != p.Spec.Target || p.Shape != h.shape || p.Index != h.index ||
-		len(p.GroupColumns) != 2 || h.column != p.GroupColumns[0].Name {
+	if len(p.GroupColumns) != 2 || !h.matches(p.Spec.Target, p.Shape, p.Index, p.GroupColumns[0].Name) {
 		return sql.NullString{}
 	}
 	return p.simpleGroup(h.split)

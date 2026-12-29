@@ -217,8 +217,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	defer cancel()
 	var groups []tidbPosition
 	var previous *tidbPosition
+	var witness *tidbPosition
 	for {
-		pos, err := p.nextGroup(probe, q, l, previous, &preview)
+		pos, err := p.nextGroup(probe, q, l, previous, &preview, witness)
 		if err != nil {
 			return err
 		}
@@ -226,6 +227,11 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 			break
 		}
 		groups = append(groups, *pos)
+		if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
+			preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
+			preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
+			witness = &tidbPosition{}
+		}
 		previous = pos
 		if pos.lastPreview {
 			break
@@ -235,6 +241,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		return probe.Err()
 	}
 	cancel()
+	if witness != nil && witness.id != nil {
+		return p.countProgress(ctx, q, l, groups, *witness)
+	}
 	checkedSuccessor := false
 	for _, pos := range groups {
 		if preview.ProbeFirstDate {
@@ -278,6 +287,38 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		}
 	}
 	p.Count.State = "exact"
+	return nil
+}
+
+// The ordered seek already observed this row inside the fresh high key
+// and before the cutoff. Preserve the page plans up to the hit and check
+// a real continuation. The witness is neither a cursor nor proof that
+// earlier ranges are empty. Execution must read those ranges from scratch.
+func (p *TiDBPlan) countProgress(ctx context.Context, q mysqlQuery, l *tidbLimiter, groups []tidbPosition, hit tidbPosition) error {
+	if hit.ordinal < 2 || hit.ordinal > len(groups) || hit.fields[0] != groups[hit.ordinal-1].fields[0] {
+		return ErrCandidate
+	}
+	for _, pos := range groups[:hit.ordinal] {
+		page, err := p.groupQuery(pos, 1)
+		if err != nil {
+			return err
+		}
+		if err = page.explain(ctx, q, l, *p); err != nil {
+			return err
+		}
+	}
+	row, err := p.decodePosition(hit.cursor())
+	if err != nil {
+		return err
+	}
+	continuation, err := p.groupQuery(row, l.config.PageRows)
+	if err != nil {
+		return err
+	}
+	if err = continuation.explain(ctx, q, l, *p); err != nil {
+		return err
+	}
+	p.Count.State, p.Count.Rows, p.probeHit = "at_least", 1, true
 	return nil
 }
 

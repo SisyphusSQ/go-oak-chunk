@@ -40,6 +40,10 @@ type TiDBPreview struct {
 	// FirstGroup date when the count cap is one. A miss needs the full
 	// group. No historical date restricts a run.
 	ProbeFirstDate bool
+	// ProbeProgress permits a fresh, eligible row from an ordered
+	// successor seek to prove a one-row lower bound after a verified
+	// ProgressGroupHint. Never skips a group at execution or proves zero.
+	ProbeProgress bool
 	// ProbeDateIndex extends the initial group budget and positive-only
 	// preview to an admitted date-leading index. It never limits execution.
 	// Requires AllowDateIndex, ProbeFirstDate and FirstGroupReadTimeout.
@@ -87,6 +91,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.ProbeProgress && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second) {
+		return TiDBPlan{}, ErrBudget
+	}
 	if preview.ExtendFirstGroupSeek && (!preview.ProbeGroupDate || !preview.ProbeHighGroup ||
 		preview.FirstGroupReadTimeout == 0 || preview.GroupDiscoveryTimeout < preview.FirstGroupReadTimeout ||
 		s.TiDBScan == nil || s.TiDBScan.GroupReadTimeout != 5*time.Second) {

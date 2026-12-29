@@ -119,10 +119,12 @@ func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expect
 }
 
 func (req *TiDBRequest) allowContinuedRead(p TiDBPlan) bool {
-	return req.UseContinuedGroupReadTimeout && req.UseFreshGroupReadTimeout &&
+	selected := req.UseContinuedGroupReadTimeout && len(p.GroupColumns) == 2 ||
+		req.UseContinuedDateIndexReadTimeout && p.UsesDateIndex() && req.Plan.UsesDateIndex()
+	return selected && req.UseFreshGroupReadTimeout &&
 		req.Resume == nil && req.NextNumber == 1 && req.Confirmed == 0 &&
 		req.Remaining.Statement == 5*time.Second && req.Plan.firstRead == 8*time.Second &&
-		len(p.GroupColumns) == 2 && p.datePrefix() && p.Count.State == "at_least" && p.Count.Rows == 1 &&
+		p.datePrefix() && p.Count.State == "at_least" && p.Count.Rows == 1 &&
 		p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second && p.Spec.TiDBScan.GroupReadTimeout == 5*time.Second
 }
 

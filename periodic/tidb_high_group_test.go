@@ -79,7 +79,7 @@ func TestTiDBHighGroupSeek(t *testing.T) {
 			if tc.name != "runtime" {
 				preview = &TiDBPreview{}
 			}
-			pos, err := p.nextGroup(ctx, c, l, nil, preview)
+			pos, err := p.nextGroup(ctx, c, l, nil, preview, nil)
 			if (err != nil) != tc.bad || l.stats.Requests != tc.requests || tc.bad && pos != nil {
 				t.Fatal(pos, l.stats, err)
 			}

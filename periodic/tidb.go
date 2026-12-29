@@ -78,13 +78,18 @@ type TiDBRequest struct {
 	// A resume, a serialized plan or a shorter limit never inherits it.
 	UseFreshGroupReadTimeout bool
 	// UseProbedGroupReadTimeout permits a single 12s nonlocking read when
-	// a fresh 8s preview found a candidate using a first-group date probe.
+	// a fresh 8s preview proved a lower bound without reading the full
+	// first group (a date probe or an eligible successor seek).
 	// Requires UseFreshGroupReadTimeout. Never changes the scan bounds.
 	UseProbedGroupReadTimeout bool
 	// UseContinuedGroupReadTimeout lets nonlocking group/date continuation
 	// pages use the existing five-second statement limit on a fresh run.
 	// Requires UseFreshGroupReadTimeout. It never retries an interruption.
 	UseContinuedGroupReadTimeout bool
+	// UseContinuedDateIndexReadTimeout separately opts a date-leading
+	// index into the same nonlocking continuation budget. The group
+	// option alone never changes a date-leading read.
+	UseContinuedDateIndexReadTimeout bool
 	// ISOScanRows opts single integer clustered keys into bounded date prefiltering.
 	// Zero preserves locked-page scanning. Empty pages require the same durable
 	// zero-row acknowledgement but have NoWrite effect and no target transaction.
