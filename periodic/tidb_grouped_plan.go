@@ -246,6 +246,14 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	}
 	checkedSuccessor := false
 	for _, pos := range groups {
+		// A full group can cross a large deleted prefix even when no rows
+		// remain. Spend only unused preview time on the original ordered
+		// read. A narrow probe or a later group never gets this allowance.
+		if preview.UseRemainingGroupBudget && capRows == 1 && pos.ordinal == 1 && !pos.emptyPreview && len(p.GroupColumns) == 2 {
+			if end, ok := ctx.Deadline(); ok {
+				pos.fullPreview = min(10*time.Second, time.Until(end).Truncate(time.Millisecond))
+			}
+		}
 		if preview.ProbeFirstDate {
 			pos.probeDate = preview.FirstGroup.probeDate(*p, pos, capRows)
 		}
@@ -361,6 +369,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 		}
 	}
 	if err == nil {
+		preview.UseRemainingGroupBudget = verified && preview.UseRemainingGroupBudget
 		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)
 	}
 	if err != nil || ctx.Err() != nil {

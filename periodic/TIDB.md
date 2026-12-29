@@ -425,6 +425,20 @@ limit, a serialized plan or a checkpoint keeps the ordinary limits.
 The run deadline, window, cancellation, row locks, write and receipt
 budgets remain in force. All new options default to off.
 
+A full page can spend most of its time scanning deleted versions even
+when no eligible row remains. For a fresh one-row preview with successful
+ISO evidence reuse, `TiDBPreview.UseRemainingGroupBudget` can use the
+remaining count time for this one ordered read. It requires
+`ExtendFirstGroupSeek`, an eight-second `FirstGroupReadTimeout` and
+ten seconds each for `GroupDiscoveryTimeout` and `CountRequest.Timeout`.
+Only the first full group/date page can use the extra time. Its SQL hint
+is set when building the page and its context shares the original
+deadline, including time already spent on discovery, EXPLAIN, pacing
+and any narrow date probe. The feature adds no requests or retries.
+A timeout still leaves the count unavailable. Cold samples, date-only
+indexes, narrow probes, later groups, execution and resume keep their
+original budgets.
+
 A successful date probe or successor probe leaves the cost of reading
 the whole first group unknown. A controller with enough lease headroom may set
 `TiDBRequest.UseProbedGroupReadTimeout` together with

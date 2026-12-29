@@ -115,6 +115,9 @@ func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGrou
 func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
 	if pos.id == nil && p.datePrefix() {
 		if pos.ordinal == 1 && p.firstRead > 0 {
+			if !pos.probeDate.Valid && pos.fullPreview > p.firstRead {
+				return pos.fullPreview
+			}
 			return p.firstRead
 		}
 		if !p.UsesDateIndex() {

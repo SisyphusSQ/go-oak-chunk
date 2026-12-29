@@ -18,6 +18,7 @@ type tidbPosition struct {
 	lastPreview  bool              // only for this discovery, never encoded in a checkpoint
 	emptyPreview bool              // the first date ruled out the entire group in this seek
 	probeDate    sql.NullString    // positive-only preview probe, never encoded
+	fullPreview  time.Duration     // only the unsplit preview page, never encoded
 	fields       [4]sql.NullString // group, date, first suffix, second suffix
 	id           []byte
 }

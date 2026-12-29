@@ -60,6 +60,10 @@ type TiDBPreview struct {
 	// non-NULL group/date seek of a fresh preview only. Requires a 5s
 	// GroupReadTimeout and a sufficient aggregate discovery budget.
 	ExtendFirstGroupSeek bool
+	// UseRemainingGroupBudget lets the full first group/date page use
+	// the remainder of a ten-second, one-row preview after verified ISO
+	// reuse. Discovery, narrow probes and execution keep their limits.
+	UseRemainingGroupBudget bool
 	// HighKeyHint is an optional canonical decimal lower bound for a
 	// verified, single-integer ISO high seek. It never becomes a ceiling
 	// by itself. An empty suffix requires a fresh unrestricted read;
@@ -95,6 +99,10 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.UseRemainingGroupBudget && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second ||
+		preview.GroupDiscoveryTimeout != 10*time.Second || count.Cap != 1 || count.Timeout != 10*time.Second) {
+		return TiDBPlan{}, ErrBudget
+	}
 	if preview.ExtendProgressSeek && !preview.ProbeProgress {
 		return TiDBPlan{}, ErrBudget
 	}
