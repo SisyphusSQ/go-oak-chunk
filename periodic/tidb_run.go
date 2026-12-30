@@ -220,6 +220,9 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 	successors := req.successorBudget(p)
 	if req.UseSuccessorSplits && p.probeHit && successors.groups > 1 && len(req.Plan.successorSplits) == successors.groups {
 		p.successorSplits = req.Plan.successorSplits
+		if n := req.Plan.successorPage; req.ShareSuccessorPageBudget && n > 1 && n <= successors.groups {
+			p.successorPage = n
+		}
 	}
 	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p,
 		successors: successors, beforeCommit: h.BeforeCommit}, nil

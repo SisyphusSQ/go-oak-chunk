@@ -74,7 +74,19 @@ func (r *tidbRun) seekNextGroup(ctx context.Context, after *Cursor, pos *tidbPos
 		start := time.Now()
 		next, err := r.plan.nextGroup(ctx, r.conn, r.limiter, &prev, nil, nil)
 		r.successors.charge(time.Since(start))
+		// A newly arrived group wins the seek and invalidates the old
+		// ordinals. Never carry this allowance into a retry or resume.
+		if err != nil || next == nil || !prev.seekSplit.Valid || next.ordinal != pos.ordinal+1 ||
+			next.fields[0] != prev.seekSplit || next.id != nil {
+			r.plan.successorPage = 0
+		} else if next.ordinal == r.plan.successorPage {
+			r.plan.successorPage = 0
+			next.pageBudget = r.successors.limit(ctx, after, pos)
+		}
 		return next, err
+	}
+	if pos != nil {
+		r.plan.successorPage = 0
 	}
 	return r.plan.nextGroup(ctx, r.conn, r.limiter, pos, nil, nil)
 }

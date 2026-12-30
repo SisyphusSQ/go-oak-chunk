@@ -123,15 +123,16 @@ func TestTiDBProgressLocal(t *testing.T) {
 	// The complete reverse discovery can split a fresh strict seek, never
 	// skip the open gap. Check a lost zero-row receipt, a new group and a
 	// vanished boundary before restoring the original fixture.
-	if len(p.successorSplits) < 2 || int64(len(p.successorSplits)) != p.ScanStats.Groups {
+	if p.successorPage != 2 || len(p.successorSplits) < 2 || int64(len(p.successorSplits)) != p.ScanStats.Groups {
 		t.Fatal("missing discovery boundaries")
 	}
 	fresh := req
 	fresh.Plan, fresh.Binding.ApprovedDigest = p, p.Digest
 	fresh.UseSuccessorReadBudget, fresh.UseProbedGroupReadTimeout = true, true
-	for _, mode := range []string{"default", "lost", "dirty", "earlier", "vanished"} {
+	for _, mode := range []string{"default", "split only", "lost", "dirty", "earlier", "vanished"} {
 		fresh.Binding.RunID = "split-" + mode
 		fresh.UseSuccessorSplits = mode != "default"
+		fresh.ShareSuccessorPageBudget = mode != "split only"
 		f = newTiDBFixture(t)
 		if mode == "lost" {
 			exec("INSERT INTO events VALUES (8,'min','2025-02-29',0)")
@@ -149,8 +150,14 @@ func TestTiDBProgressLocal(t *testing.T) {
 		if (len(current.plan.successorSplits) != 0) != fresh.UseSuccessorSplits {
 			t.Fatal("unexpected split activation", mode)
 		}
-		if mode == "default" {
+		if !fresh.ShareSuccessorPageBudget || !fresh.UseSuccessorSplits {
+			if current.plan.successorPage != 0 {
+				t.Fatal("unrequested page allowance", mode)
+			}
 			continue
+		}
+		if current.plan.successorPage != 2 {
+			t.Fatal("missing page allowance", mode)
 		}
 		if mode == "earlier" {
 			pos := tidbPosition{ordinal: 1, seekSplit: p.successorSplits[1]}
@@ -223,7 +230,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	exec("DELETE FROM events WHERE id IN (10,11)")
 	var decoded TiDBPlan
 	raw, err := json.Marshal(p)
-	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid || len(decoded.successorSplits) != 0 {
+	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid || len(decoded.successorSplits) != 0 || decoded.successorPage != 0 {
 		t.Fatal("exposed discovery evidence", err)
 	}
 	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), nil, false, "8000", true, false)

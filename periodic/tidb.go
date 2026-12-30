@@ -27,6 +27,7 @@ type TiDBPlan struct {
 	highGroup       sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
 	firstGroup      sql.NullString    // transient split point, never a lower bound on the new scan
 	successorSplits []sql.NullString  // fresh boundaries for strict execution seeks, never serialized
+	successorPage   int               // witnessed later group in this preview, never serialized
 	dateOnly        bool              // keep the ordinary group seek for a single-group date hint
 	continued       bool              // fresh grouped continuation only, never serialized
 	firstRead       time.Duration     // initial fresh page only, never restored from a checkpoint
@@ -106,6 +107,10 @@ type TiDBRequest struct {
 	// group. Always visit intervening values first, then read the full
 	// group page. Requires UseSuccessorReadBudget and a later-group hit.
 	UseSuccessorSplits bool
+	// ShareSuccessorPageBudget lets one freshly witnessed group's first
+	// ordered page spend the unused portion of UseSuccessorReadBudget.
+	// Requires UseSuccessorSplits and consecutive acknowledged empty groups.
+	ShareSuccessorPageBudget bool
 	// UseContinuedDateIndexReadTimeout separately opts a date-leading
 	// index into the same nonlocking continuation budget. The group
 	// option alone never changes a date-leading read.

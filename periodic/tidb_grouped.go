@@ -22,6 +22,7 @@ type tidbPosition struct {
 	unorderedCount bool              // one fresh existence check only, never encoded
 	seekSplit      sql.NullString    // upper bound of one open gap, never encoded
 	seekBudget     time.Duration     // one strict execution seek, never encoded
+	pageBudget     time.Duration     // one witnessed successor page, never encoded
 	fields         [4]sql.NullString // group, date, first suffix, second suffix
 	id             []byte
 }
@@ -713,6 +714,14 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 	}
 	if p.probeHit {
 		p = r.groupReadPlan(ctx, *pos)
+	}
+	if pos.pageBudget > 0 {
+		// Account for pacing and EXPLAIN as well as the one nonlocking page.
+		start := time.Now()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, pos.pageBudget)
+		defer cancel()
+		defer func() { r.successors.charge(time.Since(start)) }()
 	}
 	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false)
 	if err != nil || len(page) > 0 {
