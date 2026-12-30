@@ -42,13 +42,9 @@ func NewProcedure(ctx context.Context, w *Writer) *Procedure {
 
 func (p *Procedure) BuildSQL(producer chan *Producer) error {
 	if p.ChunkSize == 0 {
-		pr := &Producer{
-			WhereClause:      "",
-			IsFinished:       true,
-			CurrentKeyValues: make([]*KeyValue, 0),
-		}
-		if !p.enqueueProducer(producer, pr) {
-			return nil
+		// 空分块让 Writer 原样执行一次 DML，结束标记本身不执行 SQL。
+		if p.enqueueProducer(producer, &Producer{}) {
+			p.enqueueProducer(producer, &Producer{IsFinished: true})
 		}
 		return nil
 	}

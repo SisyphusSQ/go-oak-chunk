@@ -253,7 +253,9 @@ func selectStrategy(config *conf.Config, writer *mysql.Writer) mysql.ChunkStrate
 			MaxDuration:   time.Duration(config.MaxDuration) * time.Millisecond,
 		})
 	}
-	return mysql.NewRangeStrategy(writer)
+	strategy := mysql.NewRangeStrategy(writer)
+	strategy.DryRun = config.DryRun
+	return strategy
 }
 
 // runPreflight estimates the affected row count via EXPLAIN before launching the

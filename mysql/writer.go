@@ -11,6 +11,7 @@ import (
 
 	"github.com/pingcap/tidb/parser"
 	"github.com/pingcap/tidb/parser/ast"
+	"github.com/pingcap/tidb/parser/format"
 	_ "github.com/pingcap/tidb/parser/test_driver"
 
 	"github.com/SisyphusSQ/go-oak-chunk/v3/conf"
@@ -199,7 +200,8 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 		shouldFinish := false
 	consume:
 		for {
-			if w.TxnSize > 0 && rowAffects >= w.TxnSize {
+			// 单语句模式只剩结束标记，无需为它再开一个事务。
+			if w.ChunkSize > 0 && w.TxnSize > 0 && rowAffects >= w.TxnSize {
 				break
 			}
 
@@ -216,7 +218,6 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 
 			if pr.IsFinished {
 				log.Logger.Debug("Get whereClause is finished")
-				w.SetFinished()
 				shouldFinish = true
 				break consume
 			}
@@ -239,6 +240,10 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 				// 单 chunk 失败时，按错误分类做指数退避重试，每次重试都是独立事务。
 				var finalRes sql.Result
 				retryErr := retry.WithRetry(ctx, retry.DefaultPolicy(), func(attempt int) error {
+					if w.ChunkSize == 0 && attempt == 1 {
+						// 首次执行已失败，由重试策略判断能否再试。
+						return errEx
+					}
 					if attempt > 1 {
 						log.Logger.Debugf("retry chunk execution (attempt %d)", attempt)
 					}
@@ -254,6 +259,11 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 						return execErr
 					}
 
+					if w.ChunkSize == 0 {
+						// 单语句统一在重试循环外提交，提交结果未知时不能重放。
+						tx, finalRes = retryTx, r
+						return nil
+					}
 					if commitErr := retryTx.Commit(); commitErr != nil {
 						_ = retryTx.Rollback()
 						return commitErr
@@ -267,10 +277,12 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 					return fmt.Errorf("execute chunk sql failed after retry: %w", retryErr)
 				}
 
-				// 重试已在独立事务里提交，外层事务已回滚，重开一个供后续 chunk 使用。
-				tx, err = w.MysqlClient.BeginTx(ctx, nil)
-				if err != nil {
-					return err
+				if w.ChunkSize > 0 {
+					// 分块重试已独立提交，为后续 chunk 新开事务。
+					tx, err = w.MysqlClient.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
 				}
 
 				res = finalRes
@@ -289,6 +301,9 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 		}
 		w.AddRowAffects(rowAffects)
 		w.SetCostTime(time.Since(beginTime))
+		if shouldFinish {
+			w.SetFinished()
+		}
 
 		// 行级限流: 按本事务实际影响行数等待 rows/rowsPerSec 秒。
 		// ctx 取消时按既有的 clean-stop 语义返回 nil。
@@ -313,7 +328,7 @@ func (w *Writer) Write(ctx context.Context, bucket Bucket, bucketNum <-chan int6
 		}
 
 		// finish flag
-		if shouldFinish || w.IsFinished() {
+		if w.IsFinished() {
 			log.Logger.Debug("Execute SQL is finished successfully")
 			return nil
 		}
@@ -346,17 +361,19 @@ func (w *Writer) getInfoFromTable(c *conf.Config) error {
 	node := sqlStmt[0]
 	v := &visitor{}
 	var whereNode ast.ExprNode
+	var order *ast.OrderByClause
+	var limit *ast.Limit
 	switch n := node.(type) {
 	case *ast.DeleteStmt:
 		w.SqlType = "Delete"
 		node.Accept(v)
-		whereNode = n.Where
+		whereNode, order, limit = n.Where, n.Order, n.Limit
 
 		w.ExecuteSQL = fmt.Sprintf("DELETE FROM %s WHERE ", QualifiedTableName(w.Database, w.Table))
 	case *ast.UpdateStmt:
 		w.SqlType = "Update"
 		node.Accept(v)
-		whereNode = n.Where
+		whereNode, order, limit = n.Where, n.Order, n.Limit
 
 		setClause, extractErr := extractUpdateSetClause(w.ExecuteSQL)
 		if extractErr != nil {
@@ -401,6 +418,28 @@ func (w *Writer) getInfoFromTable(c *conf.Config) error {
 		log.Logger.Debugf("originWhereClause: [%s]", whereClause)
 
 		w.ExecuteSQL += w.OriginWhereClause
+	}
+
+	// 分块模式自行生成范围和 LIMIT。单语句必须保留用户指定的顺序和行数上限。
+	if w.ChunkSize == 0 {
+		if w.OriginWhereClause == "" {
+			return fmt.Errorf("single-statement DML requires a WHERE clause")
+		}
+		var suffix strings.Builder
+		restore := format.NewRestoreCtx(format.DefaultRestoreFlags, &suffix)
+		if order != nil {
+			suffix.WriteByte(' ')
+			if err := order.Restore(restore); err != nil {
+				return fmt.Errorf("restore ORDER BY: %w", err)
+			}
+		}
+		if limit != nil {
+			suffix.WriteByte(' ')
+			if err := limit.Restore(restore); err != nil {
+				return fmt.Errorf("restore LIMIT: %w", err)
+			}
+		}
+		w.ExecuteSQL += suffix.String()
 	}
 
 	forceColumns, err := normalizeForceChunkingColumns(c.ForceChunkingColumn)

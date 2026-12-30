@@ -2,6 +2,8 @@ package mysql
 
 import (
 	"context"
+
+	"github.com/SisyphusSQ/go-oak-chunk/v3/log"
 )
 
 // RangeStrategy 是现有 pt-archiver 范围式分块的策略实现。
@@ -16,6 +18,7 @@ import (
 // RangeStrategy 仅作为统一入口, 为 P2 多策略预留扩展点。
 type RangeStrategy struct {
 	writer *Writer
+	DryRun bool
 }
 
 // NewRangeStrategy 从 Writer 创建范围分块策略。
@@ -34,6 +37,12 @@ func (rs *RangeStrategy) Name() string {
 // 启动生产者 goroutine 跑 BuildSQL, 当前 goroutine 跑 Writer.Write 消费,
 // 任一出错即返回(并取消另一边)。
 func (rs *RangeStrategy) Run(ctx context.Context, params RunParams) error {
+	if rs.DryRun {
+		log.Logger.Infof("[DRY-RUN] base DML: %s", rs.writer.ExecuteSQL)
+		rs.writer.SetFinished()
+		return nil
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
