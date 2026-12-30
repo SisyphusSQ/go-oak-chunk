@@ -41,7 +41,7 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				return p
 			}
-			probed := true
+			probed, extended := true, false
 			run := func(p TiDBPlan, rows *int64, fresh bool, fault string, resume *Cursor, statement time.Duration, want time.Duration) (Result, error) {
 				t.Helper()
 				writer, err := e.Acquire(ctx, c, p.Spec.Target, "lease")
@@ -51,6 +51,8 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest}, Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, Rows: rows, RowsPerSec: 500, Statement: statement, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh}
 				req.UseContinuedDateIndexReadTimeout = true
 				req.UseProbedDateIndexReadTimeout = probed
+				req.ShareGroupPreviewBudget, req.UseExtendedGroupReadTimeout = true, true
+				req.UseExtendedDateIndexReadTimeout = extended
 				req.UseProbedGroupReadTimeout = true
 				if resume != nil {
 					req.Resume, req.NextNumber, req.Confirmed = resume, resume.Number+1, resume.Confirmed
@@ -69,6 +71,10 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				}
 				if got := r.(*tidbRun).plan.probeHit; got != (probed && p.probeHit && want == 8*time.Second) {
 					t.Fatal("unexpected date probe allowance", got)
+				}
+				shared := extended && probed && want == 8*time.Second && p.probeHit && !p.previewDeadline.IsZero()
+				if got := r.(*tidbRun); got.extendFirst != shared || !got.plan.previewDeadline.IsZero() != shared {
+					t.Fatal("date index shared the wrong budget", shared)
 				}
 				return r.Run(ctx)
 			}
@@ -97,6 +103,21 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				t.Fatal("accepted wrong digest")
 			}
 			base, hit := plan(normal, 1), plan(v, 1)
+			shared := v
+			shared.ExtendFirstGroupSeek, shared.GroupDiscoveryTimeout = true, 10*time.Second
+			shared.UseRemainingGroupBudget, shared.UseRemainingDateIndexBudget = true, true
+			extendedHit := plan(shared, 1)
+			if !extendedHit.probeHit || extendedHit.previewDeadline.IsZero() || !hit.previewDeadline.IsZero() ||
+				extendedHit.Digest != hit.Digest || extendedHit.ScanStats.Requests != hit.ScanStats.Requests {
+				t.Fatal("missing deadline or changed date probe")
+			}
+			if out, err := run(extendedHit, &zero, true, "", nil, ordinary, extra); err != nil || out.Batches != 0 {
+				t.Fatal("group flags enabled the date extension", err)
+			}
+			extended = true
+			if out, err := run(hit, &zero, true, "", nil, ordinary, extra); err != nil || out.Batches != 0 {
+				t.Fatal("non-sharing preview", err)
+			}
 			if !hit.probeHit || base.probeHit {
 				t.Fatal("missing or spurious probe evidence")
 			}
@@ -126,9 +147,9 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 					t.Fatal("unexpected hint", reason, a.ScanStats, b.ScanStats)
 				}
 			}
-			raw, err := json.Marshal(hit)
+			raw, err := json.Marshal(extendedHit)
 			var restored TiDBPlan
-			if err != nil || json.Unmarshal(raw, &restored) != nil || restored.firstRead != 0 || restored.probeHit {
+			if err != nil || json.Unmarshal(raw, &restored) != nil || restored.firstRead != 0 || restored.probeHit || !restored.previewDeadline.IsZero() {
 				t.Fatal("transient plan persisted")
 			}
 			for _, tc := range []struct {
@@ -137,21 +158,18 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				resume *Cursor
 				limit  time.Duration
 			}{
-				{restored, true, nil, ordinary}, {hit, true, &cur, ordinary}, {hit, true, nil, 3 * time.Second}, {hit, false, nil, ordinary},
+				{restored, true, nil, ordinary}, {extendedHit, true, &cur, ordinary}, {extendedHit, true, nil, 3 * time.Second}, {extendedHit, false, nil, ordinary},
 			} {
 				if out, err := run(tc.p, &zero, tc.fresh, "", tc.resume, tc.limit, 0); err != nil || out.Batches != 0 {
 					t.Fatal("unexpected work", err)
 				}
 			}
 			probed = false
-			if out, err := run(hit, &zero, true, "", nil, ordinary, extra); err != nil || out.Batches != 0 {
+			if out, err := run(extendedHit, &zero, true, "", nil, ordinary, extra); err != nil || out.Batches != 0 {
 				t.Fatal("opt-out", err)
 			}
 			probed = true
 			exec("UPDATE events SET dt='2025-01-01 00:00:00' WHERE id<13")
-			shared := v
-			shared.ExtendFirstGroupSeek, shared.GroupDiscoveryTimeout = true, 10*time.Second
-			shared.UseRemainingGroupBudget, shared.UseRemainingDateIndexBudget = true, true
 			miss, full := plan(shared, 1), plan(normal, 1)
 			plain := plan(v, 1)
 			if !miss.previewDeadline.IsZero() || plain.Digest != miss.Digest || plain.ScanStats.Requests != miss.ScanStats.Requests || miss.firstRead != extra {
@@ -161,16 +179,16 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 				t.Fatal("empty suffix discarded earlier rows", miss.ScanStats, full.ScanStats)
 			}
 			exec("INSERT INTO events VALUES (2,'2023-02-29 00:00:00',0),(3,'2024-01-01 00:00:00',0),(15,'2025-01-01 00:00:00',0)")
-			out, err := run(hit, nil, true, "", nil, ordinary, extra)
+			out, err := run(extendedHit, nil, true, "", nil, ordinary, extra)
 			if !errors.Is(err, ErrTiDBISODate) || out.DurableCursor != nil || out.ConfirmedRows != 0 {
 				t.Fatal("invalid earlier row", err, out.ConfirmedRows)
 			}
 			exec("DELETE FROM events WHERE id=2")
-			out, err = run(hit, nil, true, "before_commit", nil, ordinary, extra)
+			out, err = run(extendedHit, nil, true, "before_commit", nil, ordinary, extra)
 			if err == nil || out.DurableCursor != nil || out.ConfirmedRows != 0 {
 				t.Fatal("revoked", err)
 			}
-			out, err = run(hit, nil, true, "", nil, ordinary, extra)
+			out, err = run(extendedHit, nil, true, "", nil, ordinary, extra)
 			if err != nil || out.ConfirmedRows != 3 || out.Reason != oak.ControlledExhausted {
 				t.Fatal("full execution", err, out.ConfirmedRows, out.Reason)
 			}

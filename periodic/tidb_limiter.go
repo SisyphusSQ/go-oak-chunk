@@ -43,6 +43,7 @@ func (s *TiDBScan) primaryReadBudget() time.Duration {
 type tidbLimiter struct {
 	config      TiDBScan
 	stats       TiDBScanStats
+	countProbe  *tidbCountProbe
 	start, next time.Time
 	statement   time.Duration
 	penalty     int

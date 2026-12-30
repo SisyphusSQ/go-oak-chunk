@@ -51,6 +51,10 @@ func tidbGroupOrderCheck(collation string) string {
 }
 
 func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool) (bool, error) {
+	return tidbCheckedGroupMetadata(ctx, q, p, index, allowDateIndex, nil)
+}
+
+func tidbCheckedGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool, dateOrder *sql.NullInt64) (bool, error) {
 	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
 		return false, nil
 	}
@@ -104,7 +108,7 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 			continue
 		}
 		if datePrefix {
-			ok, err := p.bindDatePrefix(ctx, q, idx)
+			ok, err := p.bindDatePrefix(ctx, q, idx, dateOrder)
 			if ok || err != nil {
 				return ok, err
 			}
@@ -139,7 +143,7 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 		return true, err
 	}
 	if leading != nil {
-		return p.bindDatePrefix(ctx, q, leading)
+		return p.bindDatePrefix(ctx, q, leading, dateOrder)
 	}
 	return false, nil
 }
@@ -396,6 +400,10 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	}
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
+	if preview.UnorderedFirstRangeCount || preview.UnorderedSingleGroupCount {
+		l.countProbe = &tidbCountProbe{stage: "bounds"}
+		p.countProbe = l.countProbe
+	}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
 	var candidate *TiDBPlan
 	var err error
@@ -411,6 +419,11 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	}
 	if err = preview.bounds(ctx, c, &p, l, verified, group); err != nil {
 		return p, err
+	}
+	if verified {
+		l.noteCountProbe("shape")
+	} else {
+		l.noteCountProbe("unverified")
 	}
 	if !preview.ProbeHighGroup {
 		candidate, err = p.groupCandidate(ctx, c, preview)
@@ -442,7 +455,9 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	}
 	// Keep only the local deadline of a verified, positive one-row
 	// preview. A persisted plan cannot donate unused time to execution.
-	if verified && preview.UseRemainingGroupBudget && p.probeHit && len(p.GroupColumns) == 2 && p.firstGroup.Valid {
+	groupHit := len(p.GroupColumns) == 2 && p.firstGroup.Valid
+	dateHit := p.UsesDateIndex() && preview.UseRemainingDateIndexBudget
+	if verified && preview.UseRemainingGroupBudget && p.probeHit && (groupHit || dateHit) {
 		p.previewDeadline, _ = ctx.Deadline()
 	}
 	p.Digest, err = p.digest()

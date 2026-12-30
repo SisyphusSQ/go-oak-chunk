@@ -15,15 +15,18 @@ import (
 var _ TiDBAPI = TiDBEngine{}
 
 type tidbRun struct {
-	engine       TiDBEngine
-	limiter      *tidbLimiter
-	scanRows     int
-	scanOnly     bool
-	dense        bool
-	successors   tidbSuccessorBudget
-	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
-	plan         TiDBPlan
-	beforeCommit func(context.Context, Batch) error
+	engine            TiDBEngine
+	limiter           *tidbLimiter
+	scanRows          int
+	scanOnly          bool
+	dense             bool
+	dateAhead         *tidbDateAhead
+	extendFirst       bool
+	combineDateChecks bool
+	successors        tidbSuccessorBudget
+	*mysqlRun         // common lifecycle, budget, batching and receipt handling only
+	plan              TiDBPlan
+	beforeCommit      func(context.Context, Batch) error
 }
 
 func tidbValidate(req TiDBRequest, h TiDBHooks) error {
@@ -74,7 +77,11 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 }
 
 func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
-	check, err := e.writer(ctx, q, s)
+	return e.checkPlan(ctx, q, s, expected, false)
+}
+
+func (e TiDBEngine) checkPlan(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan, combined bool) (TiDBPlan, error) {
+	check, err := e.writer(ctx, q, s, combined && expected.datePrefix())
 	if err != nil {
 		return TiDBPlan{}, err
 	}
@@ -88,7 +95,11 @@ func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expect
 		if cfg == nil || cfg.GroupIndex == "" || cfg.GroupIndex != "auto" && cfg.GroupIndex != expected.Index || expected.Fallback != "" {
 			return TiDBPlan{}, ErrPlan
 		}
-		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index, expected.UsesDateIndex())
+		var order *sql.NullInt64
+		if check.date != nil {
+			order = &check.date.order
+		}
+		ok, err := tidbCheckedGroupMetadata(ctx, q, &fresh, expected.Index, expected.UsesDateIndex(), order)
 		if err != nil {
 			return TiDBPlan{}, err
 		}
@@ -142,6 +153,7 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 	if err != nil {
 		return nil, err
 	}
+	var extendFirst bool
 	if req.Resume == nil && p.datePrefix() {
 		if !p.UsesDateIndex() {
 			p.highGroup = req.Plan.highGroup
@@ -158,8 +170,13 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 			p.probeHit = probed && req.NextNumber == 1 && req.Confirmed == 0 &&
 				req.Plan.probeHit && p.firstRead == 8*time.Second &&
 				p.Count.State == "at_least" && p.Count.Rows == 1
-			if req.ShareGroupPreviewBudget && p.probeHit && p.continued && len(p.GroupColumns) == 2 {
+			share, extend := req.ShareGroupPreviewBudget && len(p.GroupColumns) == 2, req.UseExtendedGroupReadTimeout
+			if p.UsesDateIndex() {
+				share, extend = req.UseExtendedDateIndexReadTimeout, req.UseExtendedDateIndexReadTimeout
+			}
+			if share && p.probeHit && p.continued {
 				p.previewDeadline = req.Plan.previewDeadline
+				extendFirst = extend && !p.previewDeadline.IsZero()
 			}
 		}
 	}
@@ -224,8 +241,14 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 			p.successorPage = n
 		}
 	}
-	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p,
-		successors: successors, beforeCommit: h.BeforeCommit}, nil
+	var ahead *tidbDateAhead
+	if req.UseDateReadAhead && p.continued {
+		ahead = &tidbDateAhead{}
+	}
+	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, dateAhead: ahead,
+		combineDateChecks: req.CombineDateChecks && p.continued && e.CompactChecks,
+		extendFirst:       extendFirst,
+		successors:        successors, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
@@ -358,7 +381,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 
 func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
 	out.Phase = "structure"
-	if _, err := r.engine.recheck(op, q, r.req.Writer, r.plan); err != nil {
+	if _, err := r.engine.checkPlan(op, q, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
 		return err
 	}
 	out.Phase = "guard"

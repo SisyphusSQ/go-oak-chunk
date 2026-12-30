@@ -47,7 +47,8 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		}
 		req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
 			Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh,
-			UseProbedGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, ShareGroupPreviewBudget: true}
+			UseProbedGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, ShareGroupPreviewBudget: true,
+			UseExtendedGroupReadTimeout: true, UseDateReadAhead: true}
 		if one {
 			n := int64(1)
 			req.Remaining.Rows = &n
@@ -60,6 +61,9 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		}
 		if r.(*tidbRun).plan.probeHit != (fresh && p.probeHit) || !r.(*tidbRun).plan.previewDeadline.IsZero() != (fresh && !p.previewDeadline.IsZero()) {
 			t.Fatal("wrong execution evidence")
+		}
+		if r.(*tidbRun).extendFirst != (fresh && !p.previewDeadline.IsZero()) {
+			t.Fatal("unexpected preview time sharing")
 		}
 		if d := r.(*tidbRun).plan.firstRead; fresh && d != 8*time.Second || !fresh && d != 0 {
 			t.Fatal("wrong fresh budget", d)
@@ -120,6 +124,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 			Plan:    p, Writer: writer, Window: Window{Unlimited: true}, NextNumber: 1, UseFreshGroupReadTimeout: true,
 			Remaining:                 Limits{BatchSize: 1, Rows: &zero, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second},
 			UseProbedGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, ShareGroupPreviewBudget: true,
+			UseExtendedGroupReadTimeout: true, UseDateReadAhead: true,
 		}
 		var want time.Duration
 		switch tc {
@@ -149,6 +154,9 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		r, err := engine.NewRun(ctx, c, req, newTiDBFixture(t).hooks)
 		if err != nil || r.(*tidbRun).plan.firstRead != want || r.(*tidbRun).plan.probeHit != (tc == "no_share" || tc == "no_continuation") || !r.(*tidbRun).plan.previewDeadline.IsZero() {
 			t.Fatal("fresh budget leaked", tc, err)
+		}
+		if r.(*tidbRun).extendFirst || (tc == "resume" || tc == "serialized" || tc == "short" || tc == "no_fresh" || tc == "no_continuation") && r.(*tidbRun).dateAhead != nil {
+			t.Fatal("fresh optimization leaked", tc)
 		}
 		if out, err := r.Run(ctx); err != nil || out.Batches != 0 {
 			t.Fatal("unexpected work", tc, err)

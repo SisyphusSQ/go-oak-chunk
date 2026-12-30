@@ -89,6 +89,32 @@ func groupSpec() Spec {
 	return Spec{Strategy: TiDBTuple, Target: Target{Resource: "fixture", ServerUUID: TiDBClusterIdentity, Schema: "test", Table: "events"}, TimeColumn: "dt", CutoffUTC: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), TiDBScan: &TiDBScan{GroupIndex: "auto", AllowPrimary: true, PageRows: 5000, RowsPerSec: 10000, RequestsPerSec: 50, MaxGroups: 16, ProbeTimeout: 5 * time.Second}}
 }
 
+// These two releases sort the implicit handle with TopN for a bounded
+// four-column lookup. They must reject this shape without an explicitly
+// permitted primary scan. Keep the ordered-index expectations on other
+// releases, including the 8.5.2 reference fixture.
+func checkLegacyGroupPlan(t *testing.T, c *sql.Conn, spec Spec, p TiDBPlan) bool {
+	t.Helper()
+	ctx := context.Background()
+	var version string
+	if err := c.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(version, "-TiDB-v6.5.0") && !strings.HasSuffix(version, "-TiDB-v7.1.5") {
+		return false
+	}
+	if p.Index != "PRIMARY" || p.Fallback != "index_plan" || len(p.GroupColumns) != 0 || !spec.TiDBScan.AllowPrimary {
+		t.Fatal("expected explicit plan fallback", p.Index, p.Fallback)
+	}
+	cfg := *spec.TiDBScan
+	cfg.AllowPrimary = false
+	spec.TiDBScan = &cfg
+	if _, err := (TiDBEngine{}).Plan(ctx, c, spec, CountRequest{Cap: 1, Timeout: 10 * time.Second}); !errors.Is(err, ErrPlan) {
+		t.Fatal("unexpected admission without a safe index", err)
+	}
+	return true
+}
+
 func TestTiDBGroupedLocal(t *testing.T) {
 	c, _ := isolatedTiDB(t)
 	ctx := context.Background()
@@ -115,7 +141,8 @@ func TestTiDBGroupedLocal(t *testing.T) {
 	}
 	execSQL("INSERT INTO events (dt,p1,rpage,business_key) VALUES ('2026-01-03',NULL,NULL,NULL),('2026-01-02','p','t','a'),(NULL,NULL,NULL,''),('2026-01-05','p','t','b'),('2026-01-05',NULL,NULL,NULL)")
 	p := preview(1)
-	if p.Index != "idx_1" || p.Count.State != "exact" || p.Count.Rows != 0 {
+	primaryOnly := checkLegacyGroupPlan(t, c, spec, p)
+	if (!primaryOnly && p.Index != "idx_1") || p.Count.State != "exact" || p.Count.Rows != 0 {
 		t.Fatal("expected exact grouped zero")
 	}
 	reqFor := func(p TiDBPlan) TiDBRequest {
@@ -141,14 +168,36 @@ func TestTiDBGroupedLocal(t *testing.T) {
 		}
 		return out
 	}
-	// A backfill inside HighKey after the zero observation is deferred to
-	// the fresh preview below. The bound plan still issues no candidate scan.
+	// The grouped zero defers a late backfill. A primary fallback instead
+	// scans the full fixed range and must see the change inside HighKey.
 	execSQL("UPDATE events SET dt='2025-12-01' WHERE id=5")
-	if out := run(reqFor(p)); out.Reason != oak.ControlledExhausted || out.Batches != 0 || stats.Requests != 0 {
-		t.Fatal(out, stats)
+	initial := run(reqFor(p))
+	if initial.Reason != oak.ControlledExhausted {
+		t.Fatal(initial)
+	}
+	if primaryOnly {
+		if initial.ConfirmedRows != 1 || stats.Rows != 5 || stats.Requests != 2 {
+			t.Fatal("primary fallback skipped a backfill", initial, stats)
+		}
+	} else if initial.Batches != 0 || stats.Requests != 0 {
+		t.Fatal(initial, stats)
 	}
 	execSQL("INSERT INTO events (dt,p1,rpage,business_key) VALUES ('2025-12-01',NULL,NULL,NULL),('2025-12-01',NULL,'',NULL),('2025-12-01','','',NULL),('2025-12-01T12:00','x','r',NULL),('2025-12-01',NULL,NULL,''),('2025-12-01','x',NULL,'a'),('2025-12-01','x','r','a'),('2025-12-01','x','r','a'),('2025-12-01','x','r','a ')")
 	p = preview(1)
+	if primaryOnly {
+		checkLegacyGroupPlan(t, c, spec, p)
+		if p.Count.State != "at_least" || p.Count.Rows != 1 {
+			t.Fatal("expected a capped primary count", p.Count)
+		}
+		if out := run(reqFor(p)); out.Reason != oak.ControlledExhausted || out.ConfirmedRows != 9 || f.receipts < 10 {
+			t.Fatal(out)
+		}
+		var left string
+		if err := c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&left); err != nil || left != "1,2,3,4" {
+			t.Fatal("wrong remaining rows", err, left)
+		}
+		return
+	}
 	if p.Index != "idx_1" || p.Count.State != "at_least" || p.Count.Rows != 1 {
 		t.Fatal("expected capped count")
 	}
@@ -303,6 +352,15 @@ func TestTiDBGroupedLocalSparse(t *testing.T) {
 	spec.TiDBScan.GroupIndex = "auto"
 	execSQL("INSERT INTO events VALUES (58501,'2025-01-01','p','r','15')")
 	sparse := preview()
+	if checkLegacyGroupPlan(t, c, spec, sparse) {
+		if sparse.Count.State != "at_least" || sparse.Count.Rows != 0 {
+			t.Fatal("fallback prefix cannot prove an empty range", sparse.Count)
+		}
+		if out, stats := execute(sparse); out.ConfirmedRows != 1 || stats.Rows != 58501 || stats.Requests != 24 {
+			t.Fatal("sparse primary fallback", out.ConfirmedRows, stats)
+		}
+		return
+	}
 	if sparse.Count.State != "at_least" || sparse.Count.Rows != 1 {
 		t.Fatal("sparse count")
 	}
@@ -381,8 +439,17 @@ func TestTiDBGroupedLocalResumeBounds(t *testing.T) {
 	spec := groupSpec()
 	e := TiDBEngine{}
 	p, err := e.Plan(ctx, c, spec, CountRequest{Cap: 1, Timeout: 5 * time.Second})
-	if err != nil || p.Index != "idx_1" || p.Count.State != "at_least" || p.Count.Rows != 1 ||
-		p.ScanStats.Groups != int64(len(keys)-2) || string(p.HighKey[0]) != "100" {
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := 5
+	if checkLegacyGroupPlan(t, c, spec, p) {
+		slot = 0
+		want = append(want[1:], "100")
+	} else if p.Index != "idx_1" || p.ScanStats.Groups != int64(len(keys)-2) {
+		t.Fatal("unexpected grouped plan", p.Index, p.ScanStats)
+	}
+	if p.Count.State != "at_least" || p.Count.Rows != 1 || string(p.HighKey[0]) != "100" {
 		t.Fatal(err, p.Index, p.Fallback, p.Count, p.ScanStats)
 	}
 	f := newTiDBFixture(t)
@@ -390,7 +457,7 @@ func TestTiDBGroupedLocalResumeBounds(t *testing.T) {
 	ack := f.hooks.AfterCommit
 	f.hooks.AfterCommit = func(ctx context.Context, receipt Receipt) error {
 		if receipt.AffectedRows == 1 {
-			got = append(got, string(receipt.Batch.Next.Key[5]))
+			got = append(got, string(receipt.Batch.Next.Key[slot]))
 		}
 		return ack(ctx, receipt)
 	}
@@ -418,8 +485,9 @@ func TestTiDBGroupedLocalResumeBounds(t *testing.T) {
 	}
 	out := run(req)
 	if out.Reason != oak.ControlledBudgetReached || out.ConfirmedRows != 1 ||
-		out.DurableCursor == nil || string(out.DurableCursor.Key[0]) != "row/1" ||
-		string(out.DurableCursor.Key[5]) != string(p.HighKey[0]) {
+		out.DurableCursor == nil || len(out.DurableCursor.Key) != slot+1 ||
+		(slot == 5 && string(out.DurableCursor.Key[0]) != "row/1") ||
+		string(out.DurableCursor.Key[slot]) != want[0] {
 		t.Fatal(out)
 	}
 	req.Resume, req.Confirmed, req.NextNumber = out.DurableCursor, out.ConfirmedRows, out.DurableCursor.Number+1
@@ -455,5 +523,5 @@ func TestTiDBGroupedLocalResumeBounds(t *testing.T) {
 	if out.Reason != oak.ControlledExhausted || out.ConfirmedRows != int64(len(want)) || !slices.Equal(got, want) {
 		t.Fatal(out, got)
 	}
-	t.Logf("resumed from max handle with Cap=1 BatchSize=1, groups=%d confirmed=%d", p.ScanStats.Groups, out.ConfirmedRows)
+	t.Logf("resumed index=%s with Cap=1 BatchSize=1, groups=%d confirmed=%d", p.Index, p.ScanStats.Groups, out.ConfirmedRows)
 }

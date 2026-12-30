@@ -158,6 +158,55 @@ locked row still require date validation. Neither switch changes the
 write, commit or receipt protocol. Both default to false and are omitted
 from older plan encodings. Resume with the entire original plan.
 
+### Diagnosing an existence check
+
+`TiDBPlan.CountProbe()` returns the last admission stage observed when
+trying an optional unordered query and the peak client read latency at
+that stage. `bounds`, `unverified` and `shape` precede the session
+check. `concurrency`, `discovery`, `pressure` and `plan` identify later
+checks. `single` and `multi` indicate selection of the corresponding
+query, including when that read subsequently fails. An empty stage means
+there is no observation. This in-memory diagnostic includes no SQL or
+keys, is excluded from the serialized plan and cannot authorize a read.
+
+### Combining date metadata checks
+
+`TiDBRequest.CombineDateChecks` is disabled by default. On a fresh
+continued date-prefix scan with `TiDBEngine.CompactChecks`, the guard
+inside each transaction can fetch the table engine, handle kind, physical
+ID, privilege visibility, foreign key and trigger checks, and the session
+ordering probe in one SELECT. This takes four round trips instead of six
+on a server exposing `TIDB_PK_TYPE`. An unknown-column response still
+requires a complete check with the legacy sharding field.
+
+The separate session, column and index checks still run on the same
+connection for each batch. The guard rejects missing or inconsistent
+results before issuing DML. No result crosses a transaction boundary.
+Planning, resumption, row validation and controller authorization use
+their existing checks.
+
+### Dense date ties
+
+`TiDBRequest.UseDateReadAhead` defaults to false. It applies only to a
+fresh continued scan on a date index or a grouped date prefix. After a
+full batch at one date has a matching durable receipt, the next inclusive
+read can request two batches in one ordered query. The expanded LIMIT
+must pass the same plan checks. Both batches together must fit the page
+size, one second of both configured row rates and the remaining row
+allowance. The limiter charges for everything read, including discarded
+rows.
+
+Only a full extra batch at the same group and date as the previous lower
+bound can be reused. It expires two seconds from the start of that page
+read. Consumption requires an exact match on the current run, plan,
+cursor, batch number and confirmed rows. A pressure penalty, release,
+partial receipt, changed position or cancellation discards the tail.
+The tail is private to one serial run. It never proves exhaustion and
+never advances a checkpoint. The next SQL read still includes the tied
+date. Each batch requires its own admission, transaction, schema checks,
+row locks, date validation, commit checks and acknowledgement. A missing
+acknowledgement cannot authorize a second batch.
+
 ### Sizing the preview deadline
 
 An optional `TiDBScan.PrimaryReadTimeout` sets a per-query limit for the
@@ -422,6 +471,16 @@ consumed on the first attempt, even on a short parent deadline. A clean
 miss, an ordinary count, a serialized plan or a resume cannot use it.
 Row locks, writes, receipts and the overall run deadline are unchanged.
 
+For the same date-leading subset hit, opt in separately with
+`TiDBRequest.UseExtendedDateIndexReadTimeout` and a verified
+`TiDBPreview.UseRemainingDateIndexBudget` preview. With sufficient
+lease and parent headroom the first ordered read may use fourteen
+seconds when two preview seconds remain, or eighteen seconds when six
+remain. The combined deadline is still twelve seconds after the
+original ten-second preview deadline. A grouped-index option alone
+does not enable this. The full read starts at the beginning, including
+rows before the probe. No extra attempts are made.
+
 ## Offline regression
 
 Run `go test -race -count=1 ./periodic -run '^TestTiDB'` and `go vet ./periodic`. Tests use scripted connectors by default. To include an isolated local instance, set `GOC_TEST_TIDB_BINARY` to the absolute path of a local `tidb-server` executable. The local tests launch disposable unistore instances on loopback with private sockets and temporary data directories. They exercise real EXPLAIN plans, deep-page EXPLAIN ANALYZE, NULL handling, escaped and multibyte bounds, a serialized maximum-handle checkpoint resumed on a fresh connection, a 58,500-row sparse fixture and a Beijing day boundary. The stop test also opens an ephemeral loopback status port for the cluster views. It requires an active result while the writer is connected and a clean stop proof after disconnect with the default driver settings. Validate catalog visibility, optimizer output and distributed stop evidence separately on supported deployment versions before enabling a route.
@@ -599,8 +658,18 @@ original verified `UseRemainingGroupBudget` preview has at least two
 seconds left and the run allows it. This extended read also ends no
 later than twelve seconds after the original preview deadline. Planning,
 admission and pacing consume that time. The deadline is private to the
-in-memory plan. A date-leading index cannot use this extension. Both
-budget-sharing options default to off.
+in-memory plan. A date-leading index requires its own opt-in described
+above. The budget-sharing options default to off.
+
+`TiDBRequest.UseExtendedGroupReadTimeout` is also off by default. It
+requires the same verified group hit and `ShareGroupPreviewBudget`.
+When at least six seconds of the preview and eighteen seconds of the
+read context remain, the one ordered nonlocking read can use up to
+eighteen seconds. With less headroom the existing fourteen- or
+twelve-second rules still apply. The joint deadline remains twelve
+seconds after the original preview deadline. Reserve sufficient lease
+headroom before enabling this option. It adds no query, retry or time
+to the locked read, DELETE or COMMIT.
 
 For a grouped date prefix, `TiDBPlan.ProgressGroupHint` can retain a split
 after more than one page of confirmed work. Supply a verified plan and

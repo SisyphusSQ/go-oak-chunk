@@ -17,7 +17,17 @@ import (
 
 const tidbOOMConfig = `JSON_UNQUOTE(JSON_EXTRACT(@@tidb_config,'$."oom-action"'))`
 const tidbIdentitySQL = "SELECT IF(TIDB_VERSION() IS NOT NULL,'tidb-cluster',NULL),CURRENT_USER(),DATABASE(),CONNECTION_ID(),@@session.time_zone,VERSION(),@@autocommit,@@tidb_mem_quota_query"
-const tidbPhysicalSQL = "SELECT ENGINE,TIDB_PK_TYPE,TIDB_TABLE_ID FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
+const tidbTableFrom = " FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
+const tidbTableFields = "SELECT ENGINE,TIDB_PK_TYPE,TIDB_TABLE_ID"
+const tidbPhysicalSQL = tidbTableFields + tidbTableFrom
+const tidbDateCatalogSQL = tidbTableFields + "," + tidbSafetyExpressions + "," + tidbDateOrdering + tidbTableFrom
+
+// Created and consumed inside one guard on the same connection. The
+// physical table, safety predicates and ordering all have to pass.
+type tidbDateCatalog struct {
+	grantee string
+	order   sql.NullInt64
+}
 
 var tidbRelease = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-TiDB-v([4-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
@@ -26,13 +36,34 @@ func tidbServerError(err error, code uint16) bool {
 	return errors.As(err, &server) && server.Number == code
 }
 
-func tidbPhysical(ctx context.Context, q mysqlQuery, t Target) (id, kind string, err error) {
+func tidbPhysical(ctx context.Context, q mysqlQuery, t Target, date *tidbDateCatalog) (id, kind string, err error) {
 	var engine string
 	var n int64
-	err = q.QueryRowContext(ctx, tidbPhysicalSQL, t.Schema, t.Table).Scan(&engine, &kind, &n)
+	read := func(legacy bool, pk *string) error {
+		stmt := tidbPhysicalSQL
+		args := []any{t.Schema, t.Table}
+		fields := []any{&engine, pk, &n}
+		var visible, fk, trigger int
+		if date != nil {
+			stmt = tidbDateCatalogSQL
+			args = []any{date.grantee, t.Table, t.Schema, t.Schema, t.Table, t.Schema, t.Table}
+			fields = append(fields, &visible, &fk, &trigger, &date.order)
+		}
+		if legacy {
+			stmt = strings.Replace(stmt, "TIDB_PK_TYPE", "TIDB_ROW_ID_SHARDING_INFO", 1)
+		}
+		if err := q.QueryRowContext(ctx, stmt, args...).Scan(fields...); err != nil {
+			return err
+		}
+		if date != nil && (visible != 1 || fk != 0 || trigger != 0 || !date.order.Valid || date.order.Int64 != 1 && date.order.Int64 != 2) {
+			return ErrStructure
+		}
+		return nil
+	}
+	err = read(false, &kind)
 	if tidbServerError(err, 1054) {
 		var sharding string
-		err = q.QueryRowContext(ctx, strings.Replace(tidbPhysicalSQL, "TIDB_PK_TYPE", "TIDB_ROW_ID_SHARDING_INFO", 1), t.Schema, t.Table).Scan(&engine, &sharding, &n)
+		err = read(true, &sharding)
 		switch {
 		case sharding == "NOT_SHARDED(PK_IS_HANDLE)", strings.HasPrefix(sharding, "PK_AUTO_RANDOM_BITS="):
 			kind = "CLUSTERED"
@@ -57,11 +88,16 @@ type tidbTableCheck struct {
 	target        Target
 	kind, grantee string
 	groupSet      bool
+	date          *tidbDateCatalog
 }
 
 // The cluster route is bound by the controller; TiDB's MySQL protocol UUID
 // is not a globally unique cluster identifier.
 func (e TiDBEngine) identity(ctx context.Context, q mysqlQuery, t Target) (Session, tidbTableCheck, error) {
+	return e.checkedIdentity(ctx, q, t, false)
+}
+
+func (e TiDBEngine) checkedIdentity(ctx context.Context, q mysqlQuery, t Target, combined bool) (Session, tidbTableCheck, error) {
 	if strings.TrimSpace(t.Resource) == "" || t.ServerUUID != TiDBClusterIdentity || !sessionIdentifier.MatchString(t.Schema) || !sessionIdentifier.MatchString(t.Table) {
 		return Session{}, tidbTableCheck{}, ErrIdentity
 	}
@@ -96,12 +132,17 @@ func (e TiDBEngine) identity(ctx context.Context, q mysqlQuery, t Target) (Sessi
 	if err != nil || !strings.EqualFold(oom, "cancel") {
 		return Session{}, tidbTableCheck{}, sessionError(ctx, ErrIdentity)
 	}
-	id, kind, err := tidbPhysical(ctx, q, t)
+	grantee := "'" + user + "'@'" + host + "'"
+	var date *tidbDateCatalog
+	if combined && e.CompactChecks {
+		date = &tidbDateCatalog{grantee: grantee}
+	}
+	id, kind, err := tidbPhysical(ctx, q, t, date)
 	if err != nil {
 		return Session{}, tidbTableCheck{}, err
 	}
 	t.TableID, t.AccountDigest = id, digest
-	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{target: t, kind: kind, grantee: "'" + user + "'@'" + host + "'", groupSet: tidbGroupSetRelease(version)}, nil
+	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{target: t, kind: kind, grantee: grantee, date: date, groupSet: tidbGroupSetRelease(version)}, nil
 }
 
 // Acquire records a non-secret reference to an already-held platform lease.
@@ -119,11 +160,11 @@ func (e TiDBEngine) Acquire(ctx context.Context, c *sql.Conn, t Target, leaseRef
 	s.Worker = leaseRef
 	return s, nil
 }
-func (e TiDBEngine) writer(ctx context.Context, q mysqlQuery, s Session) (tidbTableCheck, error) {
+func (e TiDBEngine) writer(ctx context.Context, q mysqlQuery, s Session, combined bool) (tidbTableCheck, error) {
 	if s.ConnectionID == 0 || s.LockName != "" || strings.TrimSpace(s.Worker) == "" {
 		return tidbTableCheck{}, ErrIdentity
 	}
-	got, check, err := e.identity(ctx, q, s.Target)
+	got, check, err := e.checkedIdentity(ctx, q, s.Target, combined)
 	if err != nil {
 		return tidbTableCheck{}, err
 	}
@@ -141,7 +182,7 @@ func (e TiDBEngine) Release(ctx context.Context, c *sql.Conn, s Session) error {
 	}
 	op, cancel := context.WithTimeout(ctx, sessionTimeout)
 	defer cancel()
-	_, err := e.writer(op, c, s)
+	_, err := e.writer(op, c, s, false)
 	return err
 }
 

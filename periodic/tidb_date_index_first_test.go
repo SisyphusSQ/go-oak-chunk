@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,45 @@ func TestTiDBDateIndexFirstPage(t *testing.T) {
 	q = p.dateIndexQuery(pos, 1, 17)
 	if p.firstPageReadTimeout(pos) != 0 || !strings.Contains(q.stmt, "MAX_EXECUTION_TIME(3000)") {
 		t.Fatal("resumed page gained time")
+	}
+}
+
+func TestTiDBDateIndexSharesOnlyVerifiedPreviewTime(t *testing.T) {
+	p := dateFixture(t)
+	p.Index, p.Prefix = "by_time", []string{"ts", "n"}
+	p.GroupColumns = []TiDBGroupColumn{{Column: p.Time, Nullable: true}}
+	p.firstRead, p.continued, p.probeHit = 8*time.Second, true, true
+	pos := tidbPosition{ordinal: 1}
+	for _, tc := range []struct {
+		name               string
+		enabled            bool
+		left, parent, want int
+	}{
+		{"group option alone", false, 8, 20, 12},
+		{"expired", true, -1, 20, 12},
+		{"spent", true, 1, 20, 12},
+		{"partial", true, 3, 20, 14},
+		{"short parent", true, 8, 13, 12},
+		{"bounded", true, 8, 15, 14},
+		{"unused", true, 8, 20, 18},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &tidbRun{plan: p, extendFirst: tc.enabled}
+			r.plan.previewDeadline = time.Now().Add(time.Duration(tc.left) * time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tc.parent)*time.Second)
+			defer cancel()
+			got := r.groupReadPlan(ctx, pos)
+			if got.firstRead != time.Duration(tc.want)*time.Second || r.plan.probeHit {
+				t.Fatal("wrong first date read budget", got.firstRead)
+			}
+			query := got.dateIndexQuery(pos, 1, 17)
+			if !strings.Contains(query.stmt, "MAX_EXECUTION_TIME("+strconv.Itoa(tc.want*1000)+")") || !strings.Contains(query.stmt, "ORDER BY") || strings.Contains(query.stmt, " >= ?") {
+				t.Fatal("first page changed its range or order", query.stmt)
+			}
+			if next := r.groupReadPlan(ctx, pos); next.firstRead != 8*time.Second {
+				t.Fatal("repeated the extended read")
+			}
+		})
 	}
 }
 

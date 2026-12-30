@@ -1,6 +1,31 @@
 package periodic
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+type tidbCountProbe struct {
+	stage string
+	peak  time.Duration
+}
+
+// CountProbe reports the last eligibility stage of an optional existence
+// query and the peak client read latency at that decision. It excludes
+// any subsequent full scan. An empty stage means no observation. This is
+// diagnostic only, including on a failed preview, and never survives JSON.
+func (p TiDBPlan) CountProbe() (stage string, peak time.Duration) {
+	if p.countProbe == nil {
+		return "", 0
+	}
+	return p.countProbe.stage, p.countProbe.peak
+}
+
+func (l *tidbLimiter) noteCountProbe(stage string) {
+	if l != nil && l.countProbe != nil {
+		l.countProbe.stage, l.countProbe.peak = stage, l.stats.MaxLatency
+	}
+}
 
 // The count starts at the true beginning. A saved cursor, a partial
 // group gap or an earlier subset probe cannot authorize this read.
@@ -36,7 +61,12 @@ func (l *tidbLimiter) checkScanConcurrency(ctx context.Context, q mysqlQuery) (b
 		}
 		return 0, nil
 	})
-	return err == nil && concurrency >= 1 && concurrency <= 15 && l.countScanReady(), err
+	if err != nil || concurrency < 1 || concurrency > 15 {
+		l.noteCountProbe("concurrency")
+		return false, err
+	}
+	l.noteCountProbe("discovery")
+	return l.countScanReady(), nil
 }
 
 // The ordered plan has already been checked. Keep it when parallelism
@@ -59,8 +89,12 @@ func (p TiDBPlan) singleCountQuery(ctx context.Context, q mysqlQuery, l *tidbLim
 		check = p.datePageQuery(pos, 1, high[0], false)
 	}
 	err = check.explainScan(ctx, q, l, p, true, tidbOrderNone)
+	l.noteCountProbe("plan")
 	if err == errTiDBIndexPlan || err == nil && !l.countScanReady() {
 		return ordered, nil
+	}
+	if err == nil {
+		l.noteCountProbe("single")
 	}
 	return check, err
 }
@@ -68,5 +102,9 @@ func (p TiDBPlan) singleCountQuery(ctx context.Context, q mysqlQuery, l *tidbLim
 // A slow discovery, settings read or plan check keeps the ordinary
 // ordered query. The scan limiter continues to charge every request.
 func (l *tidbLimiter) countScanReady() bool {
-	return l != nil && l.penalty == 1 && l.stats.Timeouts == 0 && l.stats.MaxLatency < tidbSlowScan
+	ready := l != nil && l.penalty == 1 && l.stats.Timeouts == 0 && l.stats.MaxLatency < tidbSlowScan
+	if !ready {
+		l.noteCountProbe("pressure")
+	}
+	return ready
 }
