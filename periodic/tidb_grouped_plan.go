@@ -215,73 +215,78 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	}
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	var groups []tidbPosition
-	var previous *tidbPosition
+	groups, done, err := p.previewGroupSet(probe, q, l, capRows, &preview)
+	if done || err != nil {
+		return err
+	}
 	var witness *tidbPosition
-	for {
-		pos, err := p.nextGroup(probe, q, l, previous, &preview, witness)
-		if err != nil {
-			return err
-		}
-		if pos == nil {
-			break
-		}
-		groups = append(groups, *pos)
-		reverse := preview.ReverseProgressTail && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget
-		if reverse && preview.ProbeFirstDate && pos.ordinal == 1 && !pos.lastPreview && preview.FirstGroup != nil &&
-			!preview.FirstGroup.dateOnly && !preview.FirstGroup.progress && len(p.GroupColumns) == 2 {
-			// Move the same narrow date probe ahead of the tail, at most
-			// once. A miss still requires the unrestricted first page.
-			if date := preview.FirstGroup.probeDate(*p, *pos, capRows); date.Valid {
-				preview.ProbeFirstDate = false
-				first := *pos
-				first.probeDate = date
-				page, err := p.previewDateSubset(probe, q, l, first)
-				if err != nil {
-					return err
-				}
-				if len(page) == 1 {
-					hit, err := p.decodePosition(page[0])
-					if err != nil {
-						return err
-					}
-					witness = &hit
-				}
-			}
-		}
-		// After a hit we need cardinality only. Keep the ascending prefix
-		// through the witness for countProgress and its page plan checks.
-		if reverse && witness != nil && witness.id != nil && witness.ordinal == pos.ordinal {
-			complete, err := p.reverseProgressTail(probe, q, l, *witness, preview.FirstGroupReadTimeout)
+	if len(groups) == 0 {
+		var previous *tidbPosition
+		for {
+			pos, err := p.nextGroup(probe, q, l, previous, &preview, witness)
 			if err != nil {
 				return err
 			}
-			if complete {
+			if pos == nil {
 				break
 			}
-		}
-		if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
-			preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
-			preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
-			if later := preview.FirstGroup.later; reverse && preview.ProbeLaterGroup && !pos.lastPreview &&
-				p.simpleGroup(later).Valid && p.groupOrder(later) > p.groupOrder(pos.fields[0]) {
-				fresh, hit, err := p.discoverLaterGroup(probe, q, l, *pos, later, preview.FirstGroupReadTimeout)
+			groups = append(groups, *pos)
+			reverse := preview.ReverseProgressTail && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget
+			if reverse && preview.ProbeFirstDate && pos.ordinal == 1 && !pos.lastPreview && preview.FirstGroup != nil &&
+				!preview.FirstGroup.dateOnly && !preview.FirstGroup.progress && len(p.GroupColumns) == 2 {
+				// Move the same narrow date probe ahead of the tail, at most
+				// once. A miss still requires the unrestricted first page.
+				if date := preview.FirstGroup.probeDate(*p, *pos, capRows); date.Valid {
+					preview.ProbeFirstDate = false
+					first := *pos
+					first.probeDate = date
+					page, err := p.previewDateSubset(probe, q, l, first)
+					if err != nil {
+						return err
+					}
+					if len(page) == 1 {
+						hit, err := p.decodePosition(page[0])
+						if err != nil {
+							return err
+						}
+						witness = &hit
+					}
+				}
+			}
+			// After a hit we need cardinality only. Keep the ascending prefix
+			// through the witness for countProgress and its page plan checks.
+			if reverse && witness != nil && witness.id != nil && witness.ordinal == pos.ordinal {
+				complete, err := p.reverseProgressTail(probe, q, l, *witness, preview.FirstGroupReadTimeout)
 				if err != nil {
 					return err
 				}
-				if fresh != nil {
-					groups, witness = fresh, hit
-					if hit != nil {
-						p.rememberSuccessors(fresh)
-					}
+				if complete {
 					break
 				}
 			}
-			witness = &tidbPosition{}
-		}
-		previous = pos
-		if pos.lastPreview {
-			break
+			if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
+				preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
+				preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
+				if later := preview.FirstGroup.later; reverse && preview.ProbeLaterGroup && !pos.lastPreview &&
+					p.simpleGroup(later).Valid && p.groupOrder(later) > p.groupOrder(pos.fields[0]) {
+					fresh, hit, err := p.discoverLaterGroup(probe, q, l, *pos, later, preview.FirstGroupReadTimeout)
+					if err != nil {
+						return err
+					}
+					if fresh != nil {
+						groups, witness = fresh, hit
+						if hit != nil {
+							p.rememberSuccessors(fresh)
+						}
+						break
+					}
+				}
+				witness = &tidbPosition{}
+			}
+			previous = pos
+			if pos.lastPreview {
+				break
+			}
 		}
 	}
 	if probe.Err() != nil {
@@ -304,8 +309,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		}
 		if preview.ProbeFirstDate {
 			pos.probeDate = preview.FirstGroup.probeDate(*p, pos, capRows)
-			if len(groups) == 1 && capRows == 1 && preview.UnorderedSingleGroupCount && preview.UseRemainingGroupBudget {
-				pos.unorderedCount = preview.FirstGroup.canCountUnordered(*p, pos)
+			if len(groups) == 1 && capRows == 1 && preview.UseRemainingGroupBudget {
+				pos.unorderedCount = preview.UnorderedSingleGroupCount && preview.FirstGroup.canCountUnordered(*p, pos) ||
+					preview.UnorderedFirstRangeCount && p.canCountFirstRange(pos, dateIndex)
 			}
 		}
 		for {
@@ -424,6 +430,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	}
 	if err == nil {
 		preview.UseRemainingGroupBudget = verified && preview.UseRemainingGroupBudget
+		preview.UnorderedFirstRangeCount = verified && preview.UnorderedFirstRangeCount
 		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)
 	}
 	if err != nil || ctx.Err() != nil {

@@ -14,17 +14,18 @@ import (
 // exhausted group. Its ordinal also fences newly appearing groups on resume.
 // Component tags distinguish SQL NULL from an empty string in every encoding.
 type tidbPosition struct {
-	ordinal        int
-	lastPreview    bool              // only for this discovery, never encoded in a checkpoint
-	emptyPreview   bool              // the first date ruled out the entire group in this seek
-	probeDate      sql.NullString    // positive-only preview probe, never encoded
-	fullPreview    time.Duration     // only the unsplit preview page, never encoded
-	unorderedCount bool              // one fresh existence check only, never encoded
-	seekSplit      sql.NullString    // upper bound of one open gap, never encoded
-	seekBudget     time.Duration     // one strict execution seek, never encoded
-	pageBudget     time.Duration     // one witnessed successor page, never encoded
-	fields         [4]sql.NullString // group, date, first suffix, second suffix
-	id             []byte
+	ordinal            int
+	lastPreview        bool              // only for this discovery, never encoded in a checkpoint
+	emptyPreview       bool              // the first date ruled out the entire group in this seek
+	probeDate          sql.NullString    // positive-only preview probe, never encoded
+	fullPreview        time.Duration     // only the unsplit preview page, never encoded
+	unorderedCount     bool              // one fresh existence check only, never encoded
+	checkedConcurrency bool              // same pinned preview, never encoded
+	seekSplit          sql.NullString    // upper bound of one open gap, never encoded
+	seekBudget         time.Duration     // one strict execution seek, never encoded
+	pageBudget         time.Duration     // one witnessed successor page, never encoded
+	fields             [4]sql.NullString // group, date, first suffix, second suffix
+	id                 []byte
 }
 
 func (pos tidbPosition) cursor() Cursor {
@@ -566,7 +567,7 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 			return page, err
 		}
 	}
-	if preview && pos.unorderedCount && l.countScanReady() && !probe.Valid && limit == 1 && pos.id == nil && pos.ordinal == 1 && pos.lastPreview {
+	if preview && pos.unorderedCount && l.countScanReady() && !probe.Valid && limit == 1 && pos.id == nil && pos.ordinal == 1 && (pos.lastPreview || p.UsesDateIndex()) {
 		query, err = p.singleCountQuery(ctx, q, l, pos, query)
 		if err != nil {
 			return nil, err

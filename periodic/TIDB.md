@@ -357,6 +357,43 @@ proves a lower bound of one. The returned row never becomes a resume
 point. Execution starts with the ordinary ordered page, under the same
 limits, and revalidates locked rows before deletion.
 
+### One full existence check after a planning timeout
+
+`TiDBPreview.UnorderedFirstRangeCount` is disabled by default. Only set
+it after the caller verifies an earlier timeout during planning with no
+target writes. The SDK still requires a fresh ISO proof for the physical
+table and shape, no extra filters, a single integer handle, count cap one,
+`ProbeHighGroup`, `ProbeFirstDate` and `UseRemainingGroupBudget`. A
+date-leading index additionally requires `ProbeDateIndex` and
+`UseRemainingDateIndexBudget`. A grouped index requires fresh proof of
+a single group. A date subset, a continuation or a partial result cannot
+select the alternative read.
+
+`UnorderedGroupSetCount` is a second, independent opt-in requiring
+`UnorderedFirstRangeCount`. It applies only to TiDB 7.1.5 and 8.5.2.
+With a simple high group and no first-group hint, descending ordered
+index seeks enumerate the current group keys. Each seek has a strictly
+smaller upper bound. A nullable key also requires an empty NULL seek.
+Only a final empty interval and presence of the high group establish
+coverage. Invalid or incomplete discovery never supplies a partial list.
+One group uses the single-range path. For two through eight groups the
+SDK verifies each ordered entry plan and the exact list of disjoint
+index ranges for a single covering `IN (...) LIMIT 1` read. The original
+index, strict date cutoff and inclusive handle ceiling remain in force.
+
+Both options share the regular ten-second preview budget, request
+limiter, pressure checks and existing 1–15 scan concurrency guard. A
+plan mismatch or pressure signal keeps ordered queries. Errors and
+cancellation do not authorize an empty result. A hit must validate the
+group, date, handle and ordered continuation plan. It never selects the
+execution start position. The executor rediscovers groups in order,
+reads from the beginning and revalidates locked rows. Neither option
+changes session settings, DML, checkpoints or recovery rules.
+
+Removing an ordering constraint can increase CPU even on a miss.
+Benchmark full misses and early hits separately. Include discovery,
+EXPLAIN, the concurrency query and storage CPU in deployment decisions.
+
 ### Previewing a date-leading index
 
 For an admitted date-leading index, set `AllowDateIndex`, `ProbeHighGroup`,

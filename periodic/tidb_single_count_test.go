@@ -11,7 +11,20 @@ import (
 )
 
 func TestTiDBUnorderedCount(t *testing.T) {
+	testTiDBUnorderedCount(t, "endpoint")
+}
+
+func TestTiDBFirstRangeCount(t *testing.T) {
+	for _, path := range []string{"date", "singleton"} {
+		t.Run(path, func(t *testing.T) { testTiDBUnorderedCount(t, path) })
+	}
+}
+
+func testTiDBUnorderedCount(t *testing.T, path string) {
 	for _, mode := range []string{"empty", "late", "disabled", "receipt", "shape", "ceiling-group", "config", "excess", "bad-plan", "reverse", "lookup", "mismatch", "bad-entry", "bad-next", "explain", "cancel", "timeout", "above", "dirty", "double", "pressure", "slow", "slow check", "slow config"} {
+		if path != "endpoint" && (mode == "receipt" || mode == "shape" || mode == "ceiling-group") {
+			continue // only the endpoint protocol uses a saved hint
+		}
 		t.Run(mode, func(t *testing.T) {
 			p, first, receipt := progressFixture(t)
 			p.ScanStats.Groups = 1
@@ -35,6 +48,16 @@ func TestTiDBUnorderedCount(t *testing.T) {
 				h.shape += "-"
 			case "ceiling-group":
 				p.firstGroup.String = "previous"
+			}
+			plain := path == "date"
+			if path != "endpoint" {
+				v.FirstGroup, p.firstGroup.Valid, p.dateOnly = nil, false, false
+				v.ProbeDateIndex, v.UseRemainingDateIndexBudget = true, true
+				v.UnorderedSingleGroupCount, v.UnorderedFirstRangeCount = false, mode != "disabled"
+			}
+			if plain {
+				p.Prefix, p.GroupColumns = []string{"ts"}, p.GroupColumns[1:]
+				p.highGroup.Valid = false
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -74,7 +97,10 @@ func TestTiDBUnorderedCount(t *testing.T) {
 					page := strings.Contains(s, "`id` <= ?")
 					alt := page && !strings.Contains(s, " ORDER BY ")
 					next := strings.Contains(s, "`ts` >= ?")
-					if alt && (!strings.HasSuffix(s, "WHERE `g` = ? AND `ts` < ? AND `id` <= ? LIMIT ?") || len(args) != 4 || args[0].Value != "middle" || args[1].Value != "2026-01-02" || args[2].Value != int64(9) || args[3].Value != int64(1)) {
+					if alt && plain && (!strings.HasSuffix(s, "WHERE `ts` < ? AND `id` <= ? LIMIT ?") || len(args) != 3 || args[0].Value != "2026-01-02" || args[1].Value != int64(9) || args[2].Value != int64(1)) {
+						t.Fatal("changed date predicate", s, args)
+					}
+					if alt && !plain && (!strings.HasSuffix(s, "WHERE `g` = ? AND `ts` < ? AND `id` <= ? LIMIT ?") || len(args) != 4 || args[0].Value != "middle" || args[1].Value != "2026-01-02" || args[2].Value != int64(9) || args[3].Value != int64(1)) {
 						t.Fatal("changed predicate", s, args)
 					}
 					if strings.HasPrefix(s, "EXPLAIN ") {
@@ -84,6 +110,10 @@ func TestTiDBUnorderedCount(t *testing.T) {
 							bound = `["middle" -inf,"middle" "2026-01-02")`
 							if next {
 								bound = `["middle" "2025-02-01","middle" "2026-01-02")`
+							}
+							if plain {
+								access = "table:" + p.Spec.Target.Table + ", index:by_time(ts)"
+								bound = strings.ReplaceAll(bound, `"middle" `, "")
 							}
 							switch {
 							case alt:
@@ -183,10 +213,58 @@ func TestTiDBUnorderedCount(t *testing.T) {
 		})
 	}
 }
+
 func TestTiDBUnorderedCountRequiresBudget(t *testing.T) {
-	for _, v := range []TiDBPreview{{UnorderedSingleGroupCount: true, ProbeFirstDate: true}, {UnorderedSingleGroupCount: true}} {
+	for _, v := range []TiDBPreview{
+		{UnorderedSingleGroupCount: true, ProbeFirstDate: true}, {UnorderedSingleGroupCount: true},
+		{UnorderedFirstRangeCount: true, ProbeHighGroup: true, ProbeFirstDate: true},
+		{UnorderedFirstRangeCount: true},
+	} {
 		if _, err := (TiDBEngine{}).PlanWithPreview(context.Background(), nil, Spec{}, CountRequest{}, v); !errors.Is(err, ErrBudget) {
 			t.Fatal("admission", err)
+		}
+	}
+}
+
+func TestTiDBFirstRangeRequiresFullPosition(t *testing.T) {
+	p, first, _ := progressFixture(t)
+	p.highGroup = first.fields[0]
+	p.Count = Count{}
+	full := tidbPosition{ordinal: 1, lastPreview: true, fullPreview: time.Second}
+	full.fields[0] = first.fields[0]
+	if !p.canCountFirstRange(full, false) {
+		t.Fatal("full position")
+	}
+	for _, mode := range []string{"probe", "cursor", "group", "later", "gap", "date", "empty", "budget", "hit", "filter", "count", "ceiling"} {
+		a, pos := p, full
+		switch mode {
+		case "probe":
+			pos.probeDate = first.fields[0]
+		case "cursor":
+			pos.id = []byte("4")
+		case "group":
+			pos.fields[0].Valid = false
+		case "later":
+			pos.ordinal = 2
+		case "gap":
+			pos.lastPreview = false
+		case "date":
+			pos.fields[1] = first.fields[0]
+		case "empty":
+			pos.emptyPreview = true
+		case "budget":
+			pos.fullPreview = 0
+		case "hit":
+			a.probeHit = true
+		case "filter":
+			a.Spec.Filters = []Filter{{}}
+		case "count":
+			a.Count.Rows = 1
+		case "ceiling":
+			a.highGroup.String += "-other"
+		}
+		if a.canCountFirstRange(pos, false) {
+			t.Fatal(mode)
 		}
 	}
 }

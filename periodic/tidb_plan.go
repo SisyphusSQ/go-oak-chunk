@@ -267,6 +267,7 @@ func (e TiDBEngine) plan(ctx context.Context, c *sql.Conn, s Spec, count CountRe
 		return TiDBPlan{}, err
 	}
 	if base.Spec.TiDBScan != nil {
+		preview.UnorderedGroupSetCount = preview.UnorderedGroupSetCount && check.groupSet
 		return planTiDBScan(op, c, base, count, preview, verified)
 	}
 	p := TiDBPlan{Plan: base}
