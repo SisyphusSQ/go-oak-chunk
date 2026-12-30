@@ -18,20 +18,20 @@ import (
 // No driver registration or socket. Exercise real database/sql transaction,
 // cancellation and serialization boundaries using a scripted connector.
 type tidbFixture struct {
-	highID                                                      string
-	scanLimits                                                  []int64
-	t                                                           *testing.T
-	conn                                                        *sql.Conn
-	req                                                         TiDBRequest
-	hooks                                                       TiDBHooks
-	events                                                      []string
-	iso, hidden, single                                         bool
-	version, timeType, fault, zone                              string
-	connection                                                  int64
-	trx                                                         bool
-	high, reads, writes, receipts, commits, rollbacks, warnings int
-	pages, locked                                               [][][]driver.Value
-	effects                                                     int64
+	highID                                                                string
+	scanLimits                                                            []int64
+	t                                                                     *testing.T
+	conn                                                                  *sql.Conn
+	req                                                                   TiDBRequest
+	hooks                                                                 TiDBHooks
+	events                                                                []string
+	iso, hidden, single                                                   bool
+	version, timeType, fault, zone                                        string
+	connection                                                            int64
+	trx                                                                   bool
+	high, reads, prepared, writes, receipts, commits, rollbacks, warnings int
+	pages, locked                                                         [][][]driver.Value
+	effects                                                               int64
 }
 
 var tidbTestTarget = Target{Resource: "fixture", ServerUUID: TiDBClusterIdentity, Schema: "app", Table: "events"}
@@ -63,6 +63,7 @@ func newTiDBFixture(t *testing.T) *tidbFixture {
 	f.hooks = TiDBHooks{
 		BeforeBatch: func(_ context.Context, b Batch) error {
 			f.events = append(f.events, "prepare")
+			f.prepared++
 			b.Next.Key[0][0] = 'x'
 			return nil
 		},
@@ -100,7 +101,7 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 	switch {
 	case q == tidbIdentitySQL:
 		id := f.connection
-		if (f.trx && f.fault == "identity") || (f.fault == "changed" && f.warnings == 2) {
+		if (f.prepared > 0 && f.fault == "identity") || (f.fault == "changed" && f.warnings == 2) {
 			id++
 		}
 		zone := f.zone
@@ -122,13 +123,13 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 			kind = "NONCLUSTERED"
 		}
 		id := int64(31)
-		if f.trx && f.fault == "table" {
+		if f.prepared > 0 && f.fault == "table" {
 			id++
 		}
 		return mysqlRows("engine,pk,id", []driver.Value{"InnoDB", kind, id}), nil
 	case q == tidbSafetySQL:
 		fk := int64(0)
-		if f.trx && f.fault == "foreign" {
+		if f.prepared > 0 && f.fault == "foreign" {
 			fk++
 		}
 		return mysqlRows("visible,fk,trigger", []driver.Value{int64(1), fk, int64(0)}), nil
@@ -146,7 +147,7 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 			precision = 6
 		}
 		tagType := "int"
-		if f.trx && f.fault == "filter" {
+		if f.prepared > 0 && f.fault == "filter" {
 			tagType = "varchar(10)"
 		}
 		data := [][]driver.Value{{"ts", kind, collation, int64(128), precision, "", "YES", nil, nil}, {"tag", tagType, "", int64(0), int64(0), "", "NO", nil, nil}}
@@ -157,7 +158,7 @@ func (f *tidbFixture) query(q string, a []driver.NamedValue) (driver.Rows, error
 			data = append(data, []driver.Value{"id", "bigint", "", int64(0), int64(0), "", "NO", int64(1), nil})
 		} else if !f.hidden {
 			keyCollation := "utf8mb4_general_ci"
-			if f.trx && f.fault == "pk" {
+			if f.prepared > 0 && f.fault == "pk" {
 				keyCollation = "utf8mb4_bin"
 			}
 			data = append(data, []driver.Value{"name", "varchar(16)", keyCollation, int64(64), int64(0), "", "NO", int64(1), nil}, []driver.Value{"id", "bigint unsigned", "", int64(0), int64(0), "", "NO", int64(2), nil})

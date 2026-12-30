@@ -537,6 +537,10 @@ func (s tidbGroupQuery) explainScan(ctx context.Context, q mysqlQuery, l *tidbLi
 }
 
 func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
+	return p.groupPageWithCache(ctx, q, l, pos, limit, preview, nil)
+}
+
+func (p *TiDBPlan) groupPageWithCache(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool, cache *tidbExplainCache) ([]Cursor, error) {
 	if !preview && p.firstRead > tidbProbedGroupReadLimit {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, p.previewDeadline.Add(tidbProbedGroupReadLimit))
@@ -546,10 +550,29 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 	pos.probeDate = sql.NullString{}
 	query, err := p.groupQuery(pos, limit)
 	if err != nil {
+		cache.reset()
 		return nil, err
 	}
-	if err = query.explain(ctx, q, l, *p); err != nil {
-		return nil, err
+	explainKey := tidbExplainKey{
+		stmt:         query.stmt,
+		limit:        limit,
+		shape:        p.Shape,
+		index:        p.Index,
+		digest:       p.Digest,
+		groupOrdinal: pos.ordinal,
+		groupValid:   pos.fields[0].Valid,
+		groupValue:   pos.fields[0].String,
+		exact:        p.UsesDateIndex(),
+		mode:         tidbOrderForward,
+	}
+	if preview || !cache.matches(explainKey) {
+		if err = query.explain(ctx, q, l, *p); err != nil {
+			cache.reset()
+			return nil, err
+		}
+		if !preview {
+			cache.store(explainKey)
+		}
 	}
 	if preview && pos.emptyPreview && pos.id == nil {
 		return nil, nil
@@ -571,7 +594,11 @@ func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, 
 			return nil, err
 		}
 	}
-	return p.readGroupPage(ctx, q, l, pos, limit, preview, query)
+	page, err := p.readGroupPage(ctx, q, l, pos, limit, preview, query)
+	if err != nil {
+		cache.reset()
+	}
+	return page, err
 }
 
 func (p TiDBPlan) previewDateSubset(ctx context.Context, q mysqlQuery, l *tidbLimiter, tail tidbPosition) ([]Cursor, error) {
@@ -699,6 +726,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		pos = &current
 	}
 	if pos == nil || pos.id == nil {
+		r.explainCache.reset()
 		next, err := r.seekNextGroup(ctx, after, pos)
 		if err != nil {
 			return nil, err
@@ -714,7 +742,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 	if p.probeHit {
 		p = r.groupReadPlan(ctx, *pos)
 	}
-	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false)
+	page, err := p.groupPageWithCache(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false, &r.explainCache)
 	if err != nil || len(page) > 0 {
 		return page, err
 	}
@@ -725,6 +753,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		return nil, err
 	}
 	// Group exhaustion advances only via an authorized zero-row receipt.
+	r.explainCache.reset()
 	r.scanOnly = true
 	ended := tidbPosition{ordinal: pos.ordinal}
 	ended.fields[0] = pos.fields[0]
