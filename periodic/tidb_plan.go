@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-const tidbSafetySQL = `SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='SELECT'),
+const tidbSafetySQL = "SELECT " + tidbSafetyExpressions
+const tidbSafetyExpressions = `EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE BINARY GRANTEE=BINARY ? AND PRIVILEGE_TYPE='SELECT'),
 EXISTS(SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE REFERENCED_TABLE_NAME=?
  AND (UNIQUE_CONSTRAINT_SCHEMA=? OR UNIQUE_CONSTRAINT_SCHEMA IS NULL OR UNIQUE_CONSTRAINT_SCHEMA='')
  AND (DELETE_RULE IS NULL OR DELETE_RULE NOT IN ('RESTRICT','NO ACTION'))),
@@ -103,13 +104,13 @@ func (e TiDBEngine) shape(ctx context.Context, q mysqlQuery, s Spec, check tidbT
 	}
 	kind := check.kind
 	if !e.CompactChecks {
-		id, pk, err := tidbPhysical(ctx, q, t)
+		id, pk, err := tidbPhysical(ctx, q, t, nil)
 		if err != nil || id != t.TableID || pk != kind {
 			return Plan{}, sessionError(ctx, ErrIdentity)
 		}
 	}
 	var visible, fk, trigger int
-	if q.QueryRowContext(ctx, tidbSafetySQL, check.grantee, t.Table, t.Schema, t.Schema, t.Table).Scan(&visible, &fk, &trigger) != nil || visible != 1 || fk != 0 || trigger != 0 {
+	if check.date == nil && (q.QueryRowContext(ctx, tidbSafetySQL, check.grantee, t.Table, t.Schema, t.Schema, t.Table).Scan(&visible, &fk, &trigger) != nil || visible != 1 || fk != 0 || trigger != 0) {
 		return Plan{}, sessionError(ctx, ErrStructure)
 	}
 	clustered := kind == "CLUSTERED"

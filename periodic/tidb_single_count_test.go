@@ -3,6 +3,7 @@ package periodic
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -171,6 +172,8 @@ func testTiDBUnorderedCount(t *testing.T, path string) {
 					return mysqlRows("ts,id", row), nil
 				}})
 			l = newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
+			l.countProbe = &tidbCountProbe{stage: "shape"}
+			p.countProbe = l.countProbe
 			if mode == "pressure" {
 				l.penalty = 8
 			}
@@ -178,6 +181,26 @@ func testTiDBUnorderedCount(t *testing.T, path string) {
 				l.stats.MaxLatency = tidbSlowScan
 			}
 			err := p.countGroups(ctx, c, l, 1, v)
+			stage, peak := p.CountProbe()
+			want := ""
+			switch mode {
+			case "pressure", "slow", "slow check", "slow config":
+				want = "pressure"
+			case "excess", "config":
+				want = "concurrency"
+			case "bad-plan", "reverse", "lookup", "mismatch", "explain":
+				want = "plan"
+			case "empty", "late", "timeout", "cancel", "double", "dirty", "above":
+				want = "single"
+			}
+			if want != "" && stage != want || strings.HasPrefix(mode, "slow") && peak < tidbSlowScan {
+				t.Fatalf("decision %s peak %v, expected %s", stage, peak, want)
+			}
+			raw, marshalErr := json.Marshal(p)
+			var saved TiDBPlan
+			if marshalErr != nil || json.Unmarshal(raw, &saved) != nil || saved.countProbe != nil {
+				t.Fatal("transient probe escaped")
+			}
 			check := func(config, explain, ordinary, alternate int, state string, failed bool) {
 				t.Helper()
 				if settings != config || plans != explain || ordered != ordinary || unordered != alternate || p.probeHit || p.Count.State != state || failed != (err != nil) {

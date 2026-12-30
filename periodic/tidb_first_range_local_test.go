@@ -51,6 +51,11 @@ func TestTiDBFirstRangeLocal(t *testing.T) {
 				if a.ScanStats == nil || b.ScanStats == nil || int(b.ScanStats.Requests)-int(a.ScanStats.Requests) != extra {
 					t.Fatal("requests", extra, a.ScanStats, b.ScanStats)
 				}
+				stage, peak := b.CountProbe()
+				plain, _ := a.CountProbe()
+				if plain != "" || peak <= 0 || extra == 2 && stage != "single" || extra == 1 && stage != "concurrency" || opts.VerifyISO == nil && stage != "unverified" {
+					t.Fatalf("unexpected probe observations: %q %q %v", plain, stage, peak)
+				}
 				return b
 			}
 			exec("SET SESSION tidb_distsql_scan_concurrency=16")

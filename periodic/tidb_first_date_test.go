@@ -260,7 +260,7 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 	base.firstRead, base.probeHit = 8*time.Second, true
 	start := tidbPosition{ordinal: 1}
 	start.fields[0] = base.firstGroup
-	for _, tc := range []string{"hit", "shared", "near deadline", "short run", "not opted in", "earlier_group", "null", "short", "continuation", "later", "off", "cancel", "invalid", "timeout"} {
+	for _, tc := range []string{"hit", "shared", "extended", "short preview", "limited run", "near deadline", "short run", "not opted in", "earlier_group", "null", "short", "continuation", "later", "off", "cancel", "invalid", "timeout"} {
 		t.Run(tc, func(t *testing.T) {
 			r := &tidbRun{plan: base}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -273,6 +273,20 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 				r.plan.previewDeadline = time.Now().Add(4 * time.Second)
 			}
 			switch tc {
+			case "extended":
+				r.extendFirst = true
+				r.plan.previewDeadline = time.Now().Add(7 * time.Second)
+				want, hint = 18*time.Second, "MAX_EXECUTION_TIME(18000)"
+			case "short preview":
+				r.extendFirst = true
+				want, hint = 14*time.Second, "MAX_EXECUTION_TIME(14000)"
+			case "limited run":
+				r.extendFirst = true
+				r.plan.previewDeadline = time.Now().Add(7 * time.Second)
+				shorter, stop := context.WithTimeout(ctx, 16*time.Second)
+				defer stop()
+				ctx = shorter
+				want, hint = 14*time.Second, "MAX_EXECUTION_TIME(14000)"
 			case "shared":
 				want, hint = 14*time.Second, "MAX_EXECUTION_TIME(14000)"
 			case "near deadline":
@@ -304,7 +318,7 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 			if r.groupReadPlan(ctx, start).firstRead != 8*time.Second || r.plan.probeHit {
 				t.Fatal("allowance reused on a second attempt")
 			}
-			hit := tc == "hit" || tc == "shared" || tc == "near deadline" || tc == "short run" || tc == "not opted in"
+			hit := tc == "hit" || tc == "shared" || tc == "near deadline" || tc == "short run" || tc == "not opted in" || r.extendFirst
 			if !hit && tc != "invalid" && tc != "timeout" && tc != "cancel" {
 				if p.firstRead != 8*time.Second {
 					t.Fatal("unexpected extension")

@@ -150,6 +150,7 @@ func (p *TiDBPlan) countGroupSet(ctx context.Context, q mysqlQuery, l *tidbLimit
 	if err != nil || len(high) != 1 {
 		return false, ErrCandidate
 	}
+	l.noteCountProbe("plan")
 	var ranges []string
 	var args []any
 	for i, pos := range groups {
@@ -193,6 +194,7 @@ func (p *TiDBPlan) countGroupSet(ctx context.Context, q mysqlQuery, l *tidbLimit
 	if !l.countScanReady() {
 		return false, nil
 	}
+	l.noteCountProbe("multi")
 	hit, err := p.readGroupSet(ctx, q, l, query, groups, first.fullPreview)
 	if err != nil {
 		return false, err

@@ -9,22 +9,9 @@ import (
 	"time"
 )
 
-// A date prefix does not depend on the types or the order of equal-date
-// suffixes. Bind all of them to detect a different access path on resume.
-func (p *TiDBPlan) bindDatePrefix(ctx context.Context, q mysqlQuery, idx *tidbGroupIndex) (bool, error) {
-	names := make([]string, 0, len(idx.columns))
-	for _, col := range idx.columns {
-		if slices.Contains(names, col.Name) {
-			return false, nil
-		}
-		names = append(names, col.Name)
-	}
-	if idx.columns[0].Collation != "utf8mb4_bin" || !idx.leading && idx.columns[1].Collation != "utf8mb4_bin" {
-		return false, nil
-	}
-	// Older TiDB clusters can compare binary VARCHARs byte for byte.
-	// Require the session to demonstrate one complete, known ordering.
-	const probe = `SELECT CASE WHEN
+// Older TiDB clusters can compare binary VARCHARs byte for byte.
+// Require the session to demonstrate one complete, known ordering.
+const tidbDateOrdering = `CASE WHEN
         @@character_set_client='utf8mb4' AND @@character_set_connection='utf8mb4'
         AND (@@character_set_results IS NULL OR @@character_set_results IN ('utf8mb4','binary'))
         AND COLLATION(_utf8mb4'a' COLLATE utf8mb4_bin)='utf8mb4_bin'
@@ -38,8 +25,24 @@ func (p *TiDBPlan) bindDatePrefix(ctx context.Context, q mysqlQuery, idx *tidbGr
         AND _utf8mb4'a ' COLLATE utf8mb4_bin < _utf8mb4'a  '
         AND _utf8mb4'a  ' COLLATE utf8mb4_bin < _utf8mb4'a!' THEN 2
         ELSE 0 END ELSE 0 END`
+
+// A date prefix does not depend on the types or the order of equal-date
+// suffixes. Bind all of them to detect a different access path on resume.
+func (p *TiDBPlan) bindDatePrefix(ctx context.Context, q mysqlQuery, idx *tidbGroupIndex, checkedOrder *sql.NullInt64) (bool, error) {
+	names := make([]string, 0, len(idx.columns))
+	for _, col := range idx.columns {
+		if slices.Contains(names, col.Name) {
+			return false, nil
+		}
+		names = append(names, col.Name)
+	}
+	if idx.columns[0].Collation != "utf8mb4_bin" || !idx.leading && idx.columns[1].Collation != "utf8mb4_bin" {
+		return false, nil
+	}
 	var order sql.NullInt64
-	if q.QueryRowContext(ctx, probe).Scan(&order) != nil {
+	if checkedOrder != nil {
+		order = *checkedOrder
+	} else if q.QueryRowContext(ctx, "SELECT "+tidbDateOrdering).Scan(&order) != nil {
 		return false, sessionError(ctx, ErrStructure)
 	}
 	if !order.Valid || (order.Int64 != 1 && order.Int64 != 2) {

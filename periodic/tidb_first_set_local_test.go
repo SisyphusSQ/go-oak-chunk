@@ -61,6 +61,10 @@ func TestTiDBFirstGroupSetLocal(t *testing.T) {
 					continue
 				}
 				a, b := plan(normal, 0, i), plan(v, 0, i)
+				stage, _ := b.CountProbe()
+				if (stage == "multi") != (enabled && i <= 8) {
+					t.Fatalf("unexpected stage %q for %d groups", stage, i)
+				}
 				extra := b.ScanStats.Requests - a.ScanStats.Requests
 				if a.Digest != b.Digest || (!enabled && extra != 0) || (enabled && i <= 8 && extra != 3) {
 					t.Fatalf("empty, groups=%d, enabled=%v requests=%d/%d empty=%d/%d", i, enabled, a.ScanStats.Requests, b.ScanStats.Requests, a.ScanStats.EmptyPages, b.ScanStats.EmptyPages)

@@ -24,6 +24,7 @@ type TiDBPlan struct {
 	GroupColumns    []TiDBGroupColumn `json:",omitempty"`
 	Fallback        string            `json:",omitempty"`
 	ScanStats       *TiDBScanStats    `json:",omitempty"`
+	countProbe      *tidbCountProbe   // local diagnostic only, never persisted or used as evidence
 	highGroup       sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
 	firstGroup      sql.NullString    // transient split point, never a lower bound on the new scan
 	successorSplits []sql.NullString  // fresh boundaries for strict execution seeks, never serialized
@@ -77,6 +78,13 @@ type TiDBScanStats struct {
 }
 
 type TiDBRequest struct {
+	// CombineDateChecks combines the physical, safety and ordering reads
+	// within each continued date page's guard. Requires CompactChecks.
+	CombineDateChecks bool `json:",omitempty"`
+	// UseDateReadAhead permits one extra read-only batch at a dense
+	// inclusive date boundary on a fresh continued scan. Never extends
+	// a transaction, cursor, row limit or deadline. Defaults to false.
+	UseDateReadAhead bool `json:",omitempty"`
 	// UseFreshGroupReadTimeout opts the initial nonlocking date page into
 	// the in-memory preview's read budget. Requires a 5s statement limit.
 	// A resume, a serialized plan or a shorter limit never inherits it.
@@ -91,10 +99,18 @@ type TiDBRequest struct {
 	// Requires UseProbedGroupReadTimeout and UseContinuedGroupReadTimeout.
 	// The caller must reserve lease headroom for a fourteen-second read.
 	ShareGroupPreviewBudget bool
+	// UseExtendedGroupReadTimeout lets the same ordered page borrow six
+	// seconds instead of two. Requires ShareGroupPreviewBudget, a fresh
+	// preview and lease headroom for eighteen seconds. Defaults to false.
+	UseExtendedGroupReadTimeout bool `json:",omitempty"`
 	// UseProbedDateIndexReadTimeout separately permits a single 12s
 	// nonlocking read from the start of a date-leading index after a
 	// qualified subset hit. Requires UseContinuedDateIndexReadTimeout.
 	UseProbedDateIndexReadTimeout bool
+	// UseExtendedDateIndexReadTimeout shares unused time from a verified
+	// UseRemainingDateIndexBudget preview with that one full read. Requires
+	// UseProbedDateIndexReadTimeout and lease headroom for eighteen seconds.
+	UseExtendedDateIndexReadTimeout bool `json:",omitempty"`
 	// UseContinuedGroupReadTimeout lets nonlocking group/date continuation
 	// pages use the existing five-second statement limit on a fresh run.
 	// Requires UseFreshGroupReadTimeout. It never retries an interruption.

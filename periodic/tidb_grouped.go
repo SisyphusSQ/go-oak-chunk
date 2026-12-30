@@ -678,13 +678,19 @@ func (r *tidbRun) groupReadPlan(ctx context.Context, pos tidbPosition) TiDBPlan 
 	}
 	if p.probeHit && pos.ordinal == 1 && pos.id == nil && match && (!bounded || time.Until(end) >= budget) {
 		p.firstRead = budget
-		// A fresh group can only borrow time while the original preview
-		// would still have at least two seconds left. Charge planning and
-		// pacing against the joint deadline in groupPage.
-		const extra = 2 * time.Second
-		if !p.UsesDateIndex() && p.continued && time.Until(p.previewDeadline) >= extra &&
-			(!bounded || time.Until(end) >= budget+extra) {
-			p.firstRead = budget + extra
+		// Only spend unused preview time. Both options share the same
+		// hard deadline in groupPage, including EXPLAIN and pacing.
+		if p.continued && (!p.UsesDateIndex() || r.extendFirst) {
+			left := time.Until(p.previewDeadline)
+			if bounded {
+				left = min(left, time.Until(end)-budget)
+			}
+			switch {
+			case r.extendFirst && left >= 6*time.Second:
+				p.firstRead = budget + 6*time.Second
+			case left >= 2*time.Second:
+				p.firstRead = budget + 2*time.Second
+			}
 		}
 	}
 	return p
@@ -724,7 +730,7 @@ func (r *tidbRun) readGroup(ctx context.Context, after *Cursor, limit int) ([]Cu
 		defer cancel()
 		defer func() { r.successors.charge(time.Since(start)) }()
 	}
-	page, err := p.groupPage(ctx, r.conn, r.limiter, *pos, min(limit, p.Spec.TiDBScan.PageRows), false)
+	page, err := r.orderedGroupPage(ctx, p, *pos, after, min(limit, p.Spec.TiDBScan.PageRows))
 	if err != nil || len(page) > 0 {
 		return page, err
 	}
