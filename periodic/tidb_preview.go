@@ -77,6 +77,10 @@ type TiDBPreview struct {
 	// the remainder of a ten-second, one-row preview after verified ISO
 	// reuse. Discovery, narrow probes and execution keep their limits.
 	UseRemainingGroupBudget bool
+	// UseRemainingDateIndexBudget separately opts the first full ordered
+	// date-leading index count into the same remaining preview budget.
+	// Requires ProbeDateIndex and UseRemainingGroupBudget.
+	UseRemainingDateIndexBudget bool
 	// UnorderedSingleGroupCount lets one complete existence check use
 	// the existing session scan concurrency (1..15) without ordering. It
 	// needs a verified SingleGroupEndHint for the current cutoff, a
@@ -120,6 +124,9 @@ type TiDBISOCheck struct {
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
 	if preview.UseRemainingGroupBudget && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second ||
 		preview.GroupDiscoveryTimeout != 10*time.Second || count.Cap != 1 || count.Timeout != 10*time.Second) {
+		return TiDBPlan{}, ErrBudget
+	}
+	if preview.UseRemainingDateIndexBudget && (!preview.ProbeDateIndex || !preview.UseRemainingGroupBudget) {
 		return TiDBPlan{}, ErrBudget
 	}
 	if preview.UnorderedSingleGroupCount && (!preview.UseRemainingGroupBudget || !preview.ProbeFirstDate) {

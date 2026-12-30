@@ -120,6 +120,70 @@ func TestTiDBProgressLocal(t *testing.T) {
 		}
 		p = later
 	}
+	// The complete reverse discovery can split a fresh strict seek, never
+	// skip the open gap. Check a lost zero-row receipt, a new group and a
+	// vanished boundary before restoring the original fixture.
+	if len(p.successorSplits) < 2 || int64(len(p.successorSplits)) != p.ScanStats.Groups {
+		t.Fatal("missing discovery boundaries")
+	}
+	fresh := req
+	fresh.Plan, fresh.Binding.ApprovedDigest = p, p.Digest
+	fresh.UseSuccessorReadBudget, fresh.UseProbedGroupReadTimeout = true, true
+	for _, mode := range []string{"default", "lost", "dirty", "earlier", "vanished"} {
+		fresh.Binding.RunID = "split-" + mode
+		fresh.UseSuccessorSplits = mode != "default"
+		f = newTiDBFixture(t)
+		if mode == "lost" {
+			exec("INSERT INTO events VALUES (8,'min','2025-02-29',0)")
+			f.hooks.AfterCommit = func(context.Context, Receipt) error { return errors.New("lost empty receipt") }
+		} else if mode == "earlier" {
+			exec("UPDATE events SET dt='2025-02-28' WHERE id=8")
+		} else if mode == "vanished" {
+			exec("INSERT INTO events VALUES (9,'other','2025-02-28',0)")
+		}
+		run, err = e.NewRun(ctx, c, fresh, f.hooks)
+		if err != nil {
+			t.Fatal("fresh run", err)
+		}
+		current := run.(*tidbRun)
+		if (len(current.plan.successorSplits) != 0) != fresh.UseSuccessorSplits {
+			t.Fatal("unexpected split activation", mode)
+		}
+		if mode == "default" {
+			continue
+		}
+		if mode == "earlier" {
+			pos := tidbPosition{ordinal: 1, seekSplit: p.successorSplits[1]}
+			pos.fields[0] = p.successorSplits[0]
+			query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), &pos, false, "8000", false, false)
+			if err != nil || !seed.prefixOnly || query.lower != "(\"middle\",\"next\")" {
+				t.Fatal("unbounded successor gap", err)
+			}
+		}
+		result, err := run.Run(ctx)
+		switch mode {
+		case "lost":
+			if !errors.Is(err, ErrReceipt) || result.ConfirmedRows != 0 || result.DurableCursor != nil {
+				t.Fatal("advanced on missing acknowledgement", err)
+			}
+		case "dirty":
+			if !errors.Is(err, ErrTiDBISODate) || result.ConfirmedRows != 0 || f.receipts != 1 {
+				t.Fatal("missed an intervening group", err)
+			}
+		default:
+			want := int64(2)
+			if mode == "vanished" {
+				want = 1
+			}
+			if err != nil || result.ConfirmedRows != want || result.Reason != oak.ControlledExhausted {
+				t.Fatal("incomplete strict scan", mode, err, result.ConfirmedRows)
+			}
+			var keep string
+			if e := c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&keep); e != nil || keep != "17,20" {
+				t.Fatal("wrong retained set", mode, e)
+			}
+		}
+	}
 	exec("DELETE FROM events WHERE id=16")
 	if absent := preview(opts); absent.Count.Rows != 0 || absent.Count.State != "exact" || absent.probeHit {
 		t.Fatal("missing group was treated as a hit")
@@ -159,7 +223,7 @@ func TestTiDBProgressLocal(t *testing.T) {
 	exec("DELETE FROM events WHERE id IN (10,11)")
 	var decoded TiDBPlan
 	raw, err := json.Marshal(p)
-	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid {
+	if err != nil || json.Unmarshal(raw, &decoded) != nil || decoded.probeHit || decoded.firstGroup.Valid || len(decoded.successorSplits) != 0 {
 		t.Fatal("exposed discovery evidence", err)
 	}
 	query, seed, err := p.groupSeek(ctx, c, newTiDBLimiter(cfg, 5*time.Second, nil), nil, false, "8000", true, false)

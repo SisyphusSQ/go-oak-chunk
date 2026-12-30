@@ -20,17 +20,19 @@ type TiDBEngine struct {
 // handle ceiling, not the last receipt. A nil ceiling means an empty table.
 type TiDBPlan struct {
 	Plan
-	HighKey      [][]byte
-	GroupColumns []TiDBGroupColumn `json:",omitempty"`
-	Fallback     string            `json:",omitempty"`
-	ScanStats    *TiDBScanStats    `json:",omitempty"`
-	highGroup    sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
-	firstGroup   sql.NullString    // transient split point, never a lower bound on the new scan
-	dateOnly     bool              // keep the ordinary group seek for a single-group date hint
-	continued    bool              // fresh grouped continuation only, never serialized
-	firstRead    time.Duration     // initial fresh page only, never restored from a checkpoint
-	probeHit     bool              // a positive subset read left the full group prefix untested
-	noPad        bool              // derived on every metadata check, bound into Shape
+	HighKey         [][]byte
+	GroupColumns    []TiDBGroupColumn `json:",omitempty"`
+	Fallback        string            `json:",omitempty"`
+	ScanStats       *TiDBScanStats    `json:",omitempty"`
+	highGroup       sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
+	firstGroup      sql.NullString    // transient split point, never a lower bound on the new scan
+	successorSplits []sql.NullString  // fresh boundaries for strict execution seeks, never serialized
+	dateOnly        bool              // keep the ordinary group seek for a single-group date hint
+	continued       bool              // fresh grouped continuation only, never serialized
+	firstRead       time.Duration     // initial fresh page only, never restored from a checkpoint
+	probeHit        bool              // a positive subset read left the full group prefix untested
+	previewDeadline time.Time         // original deadline of a verified group probe, never serialized
+	noPad           bool              // derived on every metadata check, bound into Shape
 }
 
 // TiDBScan opts a single integer ISO handle into paced, bounded reads.
@@ -83,6 +85,11 @@ type TiDBRequest struct {
 	// first group (a date probe or an eligible successor seek).
 	// Requires UseFreshGroupReadTimeout. Never changes the scan bounds.
 	UseProbedGroupReadTimeout bool
+	// ShareGroupPreviewBudget lets the same first ordered group read
+	// borrow two unused seconds from a verified ten-second preview.
+	// Requires UseProbedGroupReadTimeout and UseContinuedGroupReadTimeout.
+	// The caller must reserve lease headroom for a fourteen-second read.
+	ShareGroupPreviewBudget bool
 	// UseProbedDateIndexReadTimeout separately permits a single 12s
 	// nonlocking read from the start of a date-leading index after a
 	// qualified subset hit. Requires UseContinuedDateIndexReadTimeout.
@@ -95,6 +102,10 @@ type TiDBRequest struct {
 	// strict group seeks after durable zero-row pages on a fresh run.
 	// Requires UseContinuedGroupReadTimeout. No retries or range changes.
 	UseSuccessorReadBudget bool
+	// UseSuccessorSplits bounds a strict seek by a freshly discovered
+	// group. Always visit intervening values first, then read the full
+	// group page. Requires UseSuccessorReadBudget and a later-group hit.
+	UseSuccessorSplits bool
 	// UseContinuedDateIndexReadTimeout separately opts a date-leading
 	// index into the same nonlocking continuation budget. The group
 	// option alone never changes a date-leading read.

@@ -2,8 +2,27 @@ package periodic
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
+
+// Keep only the complete, ordered discovery from this in-memory preview.
+// The first split may be absent. It is always scanned and acknowledged
+// before any boundary below can be used.
+func (p *TiDBPlan) rememberSuccessors(groups []tidbPosition) {
+	if len(groups) < 2 || p.Spec.TiDBScan == nil || len(groups) > p.Spec.TiDBScan.MaxGroups || groups[0].fields[0] != p.firstGroup {
+		return
+	}
+	bounds := make([]sql.NullString, len(groups))
+	for i, group := range groups {
+		v := p.simpleGroup(group.fields[0])
+		if !v.Valid || group.ordinal != i+1 || i > 0 && p.groupOrder(v) <= p.groupOrder(bounds[i-1]) {
+			return
+		}
+		bounds[i] = v
+	}
+	p.successorSplits = bounds
+}
 
 // The preview count only bounds the allowance, never the scan. A group
 // can appear or disappear before execution. Re-read each strict successor.
@@ -47,6 +66,9 @@ func (r *tidbRun) seekNextGroup(ctx context.Context, after *Cursor, pos *tidbPos
 	if d := r.successors.limit(ctx, after, pos); d > 0 && r.released == 0 {
 		prev := *pos
 		prev.seekBudget = d
+		if bounds := r.plan.successorSplits; pos.ordinal < len(bounds) && bounds[pos.ordinal-1] == pos.fields[0] {
+			prev.seekSplit = bounds[pos.ordinal]
+		}
 		// Include pacing and EXPLAIN when charging a slow lookup. The
 		// original run deadline and limiter still fence every request.
 		start := time.Now()

@@ -271,6 +271,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 				}
 				if fresh != nil {
 					groups, witness = fresh, hit
+					if hit != nil {
+						p.rememberSuccessors(fresh)
+					}
 					break
 				}
 			}
@@ -293,7 +296,8 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		// A full group can cross a large deleted prefix even when no rows
 		// remain. Spend only unused preview time on the unrestricted
 		// read. A narrow probe or a later group never gets this allowance.
-		if preview.UseRemainingGroupBudget && capRows == 1 && pos.ordinal == 1 && !pos.emptyPreview && len(p.GroupColumns) == 2 {
+		dateIndex := preview.UseRemainingDateIndexBudget && preview.ProbeDateIndex && p.UsesDateIndex()
+		if preview.UseRemainingGroupBudget && capRows == 1 && pos.ordinal == 1 && !pos.emptyPreview && (len(p.GroupColumns) == 2 || dateIndex) {
 			if end, ok := ctx.Deadline(); ok {
 				pos.fullPreview = min(10*time.Second, time.Until(end).Truncate(time.Millisecond))
 			}
@@ -425,6 +429,11 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 			err = sessionError(ctx, ErrCount)
 		}
 		return p, err
+	}
+	// Keep only the local deadline of a verified, positive one-row
+	// preview. A persisted plan cannot donate unused time to execution.
+	if verified && preview.UseRemainingGroupBudget && p.probeHit && len(p.GroupColumns) == 2 && p.firstGroup.Valid {
+		p.previewDeadline, _ = ctx.Deadline()
 	}
 	p.Digest, err = p.digest()
 	return p, err

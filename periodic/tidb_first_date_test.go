@@ -260,13 +260,31 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 	base.firstRead, base.probeHit = 8*time.Second, true
 	start := tidbPosition{ordinal: 1}
 	start.fields[0] = base.firstGroup
-	for _, tc := range []string{"hit", "earlier_group", "null", "short", "continuation", "later", "off", "cancel", "invalid", "timeout"} {
+	for _, tc := range []string{"hit", "shared", "near deadline", "short run", "not opted in", "earlier_group", "null", "short", "continuation", "later", "off", "cancel", "invalid", "timeout"} {
 		t.Run(tc, func(t *testing.T) {
 			r := &tidbRun{plan: base}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			pos := start
+			want := 12 * time.Second
+			hint := "MAX_EXECUTION_TIME(12000)"
+			if tc != "hit" {
+				r.plan.continued = true
+				r.plan.previewDeadline = time.Now().Add(4 * time.Second)
+			}
 			switch tc {
+			case "shared":
+				want, hint = 14*time.Second, "MAX_EXECUTION_TIME(14000)"
+			case "near deadline":
+				r.plan.previewDeadline = time.Now().Add(1500 * time.Millisecond)
+			case "short run":
+				shorter, stop := context.WithTimeout(ctx, 13*time.Second)
+				defer stop()
+				ctx = shorter
+			case "not opted in":
+				r.plan.continued = false
+			case "invalid", "timeout", "cancel":
+				want, hint = 14*time.Second, "MAX_EXECUTION_TIME(14000)"
 			case "earlier_group":
 				pos.fields[0].String = "early"
 			case "null":
@@ -286,7 +304,8 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 			if r.groupReadPlan(ctx, start).firstRead != 8*time.Second || r.plan.probeHit {
 				t.Fatal("allowance reused on a second attempt")
 			}
-			if tc != "hit" && tc != "invalid" && tc != "timeout" && tc != "cancel" {
+			hit := tc == "hit" || tc == "shared" || tc == "near deadline" || tc == "short run" || tc == "not opted in"
+			if !hit && tc != "invalid" && tc != "timeout" && tc != "cancel" {
 				if p.firstRead != 8*time.Second {
 					t.Fatal("unexpected extension")
 				}
@@ -297,13 +316,13 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 				observeSQL: func(op context.Context, q string) {
 					end, ok := op.Deadline()
 					left := time.Until(end)
-					if !ok || strings.HasPrefix(q, "EXPLAIN ") && left > 5*time.Second || strings.HasPrefix(q, "SELECT ") && (left > 12*time.Second || left < 11500*time.Millisecond) {
-						t.Fatal("statement budget", left)
+					if !ok || strings.HasPrefix(q, "EXPLAIN ") && left > 5*time.Second || strings.HasPrefix(q, "SELECT ") && (left > want || left < want-500*time.Millisecond) {
+						t.Error("statement budget", left)
 					}
 				},
 				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
-					if !strings.Contains(q, "MAX_EXECUTION_TIME(12000)") || strings.Contains(q, ">=") || len(a) != 4 || a[0].Value != "middle" || a[1].Value != "2026-01-02" || a[2].Value != int64(9) || a[3].Value != int64(1) {
-						t.Fatal("changed initial bounds", q)
+					if !strings.Contains(q, hint) || strings.Contains(q, ">=") || len(a) != 4 || a[0].Value != "middle" || a[1].Value != "2026-01-02" || a[2].Value != int64(9) || a[3].Value != int64(1) {
+						t.Error("changed initial bounds", q)
 					}
 					if strings.HasPrefix(q, "EXPLAIN ") {
 						access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
@@ -324,7 +343,7 @@ func TestTiDBProbedGroupRead(t *testing.T) {
 			})
 			l := newTiDBLimiter(base.Spec.TiDBScan, 5*time.Second, nil)
 			page, err := p.groupPage(ctx, c, l, pos, 1, false)
-			if reads != 1 || l.stats.Requests != 2 || (tc == "hit") != (err == nil) || tc == "hit" && len(page) != 1 || tc == "invalid" && !errors.Is(err, ErrTiDBISODate) || tc == "cancel" && !errors.Is(err, context.Canceled) {
+			if reads != 1 || l.stats.Requests != 2 || hit != (err == nil) || hit && len(page) != 1 || tc == "invalid" && !errors.Is(err, ErrTiDBISODate) || tc == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatal("full prefix result", err, reads, l.stats.Requests)
 			}
 		})

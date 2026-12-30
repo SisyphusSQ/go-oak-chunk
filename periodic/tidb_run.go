@@ -158,6 +158,9 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 			p.probeHit = probed && req.NextNumber == 1 && req.Confirmed == 0 &&
 				req.Plan.probeHit && p.firstRead == 8*time.Second &&
 				p.Count.State == "at_least" && p.Count.Rows == 1
+			if req.ShareGroupPreviewBudget && p.probeHit && p.continued && len(p.GroupColumns) == 2 {
+				p.previewDeadline = req.Plan.previewDeadline
+			}
 		}
 	}
 	if len(p.PK)*req.Remaining.BatchSize+1100 > 65535 {
@@ -214,8 +217,12 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
 	}
 	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
+	successors := req.successorBudget(p)
+	if req.UseSuccessorSplits && p.probeHit && successors.groups > 1 && len(req.Plan.successorSplits) == successors.groups {
+		p.successorSplits = req.Plan.successorSplits
+	}
 	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p,
-		successors: req.successorBudget(p), beforeCommit: h.BeforeCommit}, nil
+		successors: successors, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
