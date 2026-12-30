@@ -182,14 +182,19 @@ func tidbExplain(ctx context.Context, q mysqlQuery, stmt string, args []any) boo
 	return rows.Err() == nil && rows.Close() == nil && limits > 0 && scans == 1
 }
 
-func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor, error) {
+func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) (page []Cursor, err error) {
+	defer func() {
+		if err != nil {
+			r.invalidateRuntimeCaches()
+		}
+	}()
 	p := r.plan
 	if r.limiter != nil && after == nil && (p.HighKey == nil || len(p.GroupColumns) > 0 && p.Count.State == "exact" && p.Count.Rows == 0) {
 		// A controller can hold a prepared runner before calling Run.
 		// Revalidate identity and shape before relying on a preview alone.
 		op, cancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 		defer cancel()
-		_, err := r.engine.recheck(op, r.conn, r.req.Writer, p)
+		_, err = r.engine.recheck(op, r.conn, r.req.Writer, p)
 		return nil, err
 	}
 	if p.HighKey == nil || after != nil && slices.EqualFunc(after.Key, p.HighKey, bytes.Equal) {
@@ -215,15 +220,25 @@ func (r *tidbRun) read(ctx context.Context, after *Cursor, limit int) ([]Cursor,
 	if err != nil {
 		return nil, err
 	}
-	if err = r.limiter.do(ctx, true, func(op context.Context) (int, error) {
-		if !tidbExplain(op, r.conn, stmt, args) {
-			return 0, sessionError(op, ErrCandidate)
-		}
-		return 0, nil
-	}); err != nil {
-		return nil, err
+	explainKey := tidbExplainKey{
+		stmt:   stmt,
+		limit:  readLimit,
+		shape:  p.Shape,
+		index:  p.Index,
+		digest: p.Digest,
+		mode:   tidbOrderForward,
 	}
-	var page []Cursor
+	if !r.explainCache.matches(explainKey) {
+		if err = r.limiter.do(ctx, true, func(op context.Context) (int, error) {
+			if !tidbExplain(op, r.conn, stmt, args) {
+				return 0, sessionError(op, ErrCandidate)
+			}
+			return 0, nil
+		}); err != nil {
+			return nil, err
+		}
+		r.explainCache.store(explainKey)
+	}
 	err = r.limiter.do(ctx, false, func(op context.Context) (int, error) {
 		n := 0
 		var readErr error

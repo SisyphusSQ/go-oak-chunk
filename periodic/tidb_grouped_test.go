@@ -57,7 +57,7 @@ func (f *groupedFixture) query(q string, a []driver.NamedValue) (driver.Rows, er
 		case "no_pad":
 			result = int64(0)
 		case "probe_drift":
-			if f.trx {
+			if f.prepared > 0 {
 				result = int64(0)
 			}
 		}
@@ -85,7 +85,7 @@ func (f *groupedFixture) query(q string, a []driver.NamedValue) (driver.Rows, er
 			case "replaced":
 				row[1] = int64(8)
 			case "drift":
-				if f.trx {
+				if f.prepared > 0 {
 					row[1] = int64(8)
 				}
 			}

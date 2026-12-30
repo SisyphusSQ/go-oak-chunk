@@ -14,16 +14,98 @@ import (
 
 var _ TiDBAPI = TiDBEngine{}
 
+const (
+	tidbRecheckInterval = 30 * time.Second
+	tidbRecheckBatches  = 50
+)
+
+type tidbExplainKey struct {
+	stmt         string
+	limit        int
+	shape        string
+	index        string
+	digest       string
+	groupOrdinal int
+	groupValid   bool
+	groupValue   string
+	exact        bool
+	mode         tidbScanOrder
+}
+
+type tidbExplainCache struct {
+	valid bool
+	key   tidbExplainKey
+}
+
+func (c *tidbExplainCache) matches(key tidbExplainKey) bool {
+	return c != nil && c.valid && c.key == key
+}
+
+func (c *tidbExplainCache) store(key tidbExplainKey) {
+	if c == nil {
+		return
+	}
+	c.key = key
+	c.valid = true
+}
+
+func (c *tidbExplainCache) reset() {
+	if c == nil {
+		return
+	}
+	c.valid = false
+	c.key = tidbExplainKey{}
+}
+
 type tidbRun struct {
-	engine       TiDBEngine
-	limiter      *tidbLimiter
-	scanRows     int
-	scanOnly     bool
-	dense        bool
-	successors   tidbSuccessorBudget
-	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
-	plan         TiDBPlan
-	beforeCommit func(context.Context, Batch) error
+	engine              TiDBEngine
+	limiter             *tidbLimiter
+	scanRows            int
+	scanOnly            bool
+	dense               bool
+	successors          tidbSuccessorBudget
+	explainCache        tidbExplainCache
+	recheckedAt         time.Time
+	batchesSinceRecheck int
+	nowFn               func() time.Time
+	*mysqlRun           // common lifecycle, budget, batching and receipt handling only
+	plan                TiDBPlan
+	beforeCommit        func(context.Context, Batch) error
+}
+
+func (r *tidbRun) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *tidbRun) needsRecheck() bool {
+	if r.recheckedAt.IsZero() || r.batchesSinceRecheck >= tidbRecheckBatches {
+		return true
+	}
+	elapsed := r.now().Sub(r.recheckedAt)
+	return elapsed < 0 || elapsed >= tidbRecheckInterval
+}
+
+func (r *tidbRun) invalidateRuntimeCaches() {
+	r.explainCache.reset()
+	r.recheckedAt = time.Time{}
+	r.batchesSinceRecheck = 0
+}
+
+func (r *tidbRun) ensureRecheck(op context.Context, out *Result) error {
+	if !r.needsRecheck() {
+		return nil
+	}
+	out.Phase = "structure"
+	if _, err := r.engine.recheck(op, r.conn, r.req.Writer, r.plan); err != nil {
+		r.invalidateRuntimeCaches()
+		return err
+	}
+	r.recheckedAt = r.now()
+	r.batchesSinceRecheck = 0
+	return nil
 }
 
 func tidbValidate(req TiDBRequest, h TiDBHooks) error {
@@ -242,11 +324,22 @@ func (r *tidbRun) Run(ctx context.Context) (Result, error) {
 // A single transaction per batch. The controller must reconcile failed
 // registration and any uncertain result. No error authorizes local replay.
 func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result) (failure error) {
+	defer func() {
+		if failure != nil {
+			r.invalidateRuntimeCaches()
+		}
+	}()
 	op, writeCtx, cancel := statementContexts(ctx, r.req.Remaining.Statement)
 	defer cancel()
+	// Run session, catalog, privilege, FK, trigger and index rechecks outside
+	// any FOR UPDATE transaction, reusing a verified check within the bounded
+	// 30s / 50-batch window while always checking the first batch and retries.
+	if err := r.ensureRecheck(op, out); err != nil {
+		return err
+	}
 	if r.scanOnly {
 		// The sole key is a scan boundary, never a DELETE candidate.
-		if err := r.guardPage(op, r.conn, b, out); err != nil {
+		if err := r.guardPage(op, b, out); err != nil {
 			return err
 		}
 		if err := r.finishGuard(op, b); err != nil {
@@ -303,7 +396,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		}
 		return err
 	}
-	if err = r.guardPage(op, tx, b, out); err != nil {
+	if err = r.guardPage(op, b, out); err != nil {
 		return err
 	}
 	var n int64
@@ -353,11 +446,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	return nil
 }
 
-func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
-	out.Phase = "structure"
-	if _, err := r.engine.recheck(op, q, r.req.Writer, r.plan); err != nil {
-		return err
-	}
+func (r *tidbRun) guardPage(op context.Context, b Batch, out *Result) error {
 	out.Phase = "guard"
 	if err := r.checkTime(op); err != nil {
 		return err
@@ -389,6 +478,7 @@ func (r *tidbRun) finishGuard(op context.Context, b Batch) error {
 }
 
 func (r *tidbRun) recordPage(b Batch, out *Result, n int64) {
+	r.batchesSinceRecheck++
 	out.CommittedRows += n
 	out.Batches++
 	out.Ack = Unconfirmed

@@ -297,7 +297,7 @@ func TestTiDBGroupedLocalSparse(t *testing.T) {
 	if primary.Count.State != "at_least" || primary.Count.Rows != 0 {
 		t.Fatal("prefix was treated as exhaustive")
 	}
-	if out, stats := execute(primary); out.Batches != 12 || stats.Rows != 58500 || stats.Requests != 24 || out.ConfirmedRows != 0 {
+	if out, stats := execute(primary); out.Batches != 12 || stats.Rows != 58500 || stats.Requests != 14 || out.ConfirmedRows != 0 {
 		t.Fatal("wrong paced scan cost")
 	}
 	spec.TiDBScan.GroupIndex = "auto"

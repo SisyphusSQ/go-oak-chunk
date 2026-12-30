@@ -195,9 +195,9 @@ func TestTiDBCompactWriteFences(t *testing.T) {
 						physical++
 						if f.trx {
 							underLock++
-							if fault == "rebuild" {
-								return mysqlRows("engine,pk,id", []driver.Value{"InnoDB", "CLUSTERED", int64(32)}), nil
-							}
+						}
+						if f.prepared > 0 && fault == "rebuild" {
+							return mysqlRows("engine,pk,id", []driver.Value{"InnoDB", "CLUSTERED", int64(32)}), nil
 						}
 					}
 					return orig(q, a)
@@ -213,8 +213,9 @@ func TestTiDBCompactWriteFences(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, err := r.Run(ctx)
-			// Malformed locked data aborts before the statement guard.
-			if identities != physical || physical < 1 || fault != "invalid_lock" && (physical < 2 || underLock == 0) {
+			// Recheck must run outside FOR UPDATE row locks (underLock == 0) while
+			// still running once in NewRun and once before the first batch write.
+			if identities != physical || physical < 2 || underLock != 0 {
 				t.Fatalf("session=%d physical=%d transaction=%d", identities, physical, underLock)
 			}
 			switch fault {
