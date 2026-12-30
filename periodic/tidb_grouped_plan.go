@@ -149,6 +149,12 @@ func tidbCheckedGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, in
 }
 
 func (p TiDBPlan) digest() (string, error) {
+	if p.DateWindow != nil {
+		if !p.DateWindow.valid(p) {
+			return "", ErrPlan
+		}
+		return planHash(p.Version, p.Spec, p.Shape, p.HighKey, p.Index, p.Prefix, p.GroupColumns, p.Fallback, p.Count.State, p.Count.Rows, "history-v1", *p.DateWindow)
+	}
 	if p.Spec.TiDBScan == nil {
 		return planHash(p.Version, p.Spec, p.Shape, p.HighKey)
 	}
@@ -193,7 +199,7 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 				return err
 			}
 		}
-		if !cfg.AllowPrimary {
+		if !cfg.AllowPrimary || preview.History != nil {
 			return ErrPlan
 		}
 	}
@@ -219,6 +225,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	}
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	rotate := preview.History != nil && capRows == 1 && p.datePrefix() && len(p.GroupColumns) == 2 && !p.UsesDateIndex() && tidbISO(p.Plan) && len(p.Spec.Filters) == 0
 	groups, done, err := p.previewGroupSet(probe, q, l, capRows, &preview)
 	if done || err != nil {
 		return err
@@ -297,6 +304,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		return probe.Err()
 	}
 	cancel()
+	if rotate && len(groups) == 1 {
+		return p.countDateWindow(ctx, q, l, groups[0], *preview.History)
+	}
 	if witness != nil && witness.id != nil {
 		return p.countProgress(ctx, q, l, groups, *witness)
 	}
@@ -400,7 +410,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 	}
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
-	if preview.UnorderedFirstRangeCount || preview.UnorderedSingleGroupCount {
+	if preview.UnorderedFirstRangeCount || preview.UnorderedSingleGroupCount || preview.History != nil {
 		l.countProbe = &tidbCountProbe{stage: "bounds"}
 		p.countProbe = l.countProbe
 	}

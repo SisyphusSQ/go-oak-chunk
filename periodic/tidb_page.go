@@ -315,6 +315,7 @@ func tidbIn(p Plan, page []Cursor) (string, []any, error) {
 type tidbScope struct {
 	clause string
 	args   []any
+	window *TiDBDateWindow
 }
 
 func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
@@ -337,7 +338,7 @@ func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
 		return keys, tidbScope{}, nil
 	}
 	pred, args := groupComparison(p.Prefix[0], group, false)
-	return keys, tidbScope{" AND " + pred, args}, nil
+	return keys, tidbScope{clause: " AND " + pred, args: args, window: p.DateWindow}, nil
 }
 
 // TiDB can reuse the preceding hidden handle for a single-key read
@@ -409,7 +410,7 @@ func tidbLockWithDiag(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, sc
 			if err != nil {
 				return nil, BatchDiagnostic{Phase: "lock", Kind: "candidate", Before: before, Elapsed: time.Since(started)}, 0, err
 			}
-			if !ok {
+			if !ok || scope.window != nil && !scope.window.contains(date.String) {
 				continue
 			}
 		}
