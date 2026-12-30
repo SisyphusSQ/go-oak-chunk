@@ -189,9 +189,10 @@ their existing checks.
 
 For recurring ISO cleanup, set `TiDBPreview.History` to an initially empty
 `TiDBHistory` with cap one and grouped date prefixes enabled. The option
-disables primary fallback. Only one discovered group, no extra filters
-and a group/date prefix select a window. Other eligible index shapes
-keep their regular counting and execution paths.
+disables primary fallback. Only a single discovered group with a group/date
+prefix, or a date-leading index with `AllowDateIndex`, and no extra filters
+select a window. Other eligible index shapes keep their regular counting and
+execution paths.
 
 The hot range covers the newest expired day. The cold range works back
 from an absolute exclusive date, 14 days at a time for the first year,

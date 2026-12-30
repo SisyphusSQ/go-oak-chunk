@@ -12,7 +12,7 @@ import (
 // TiDBPreview is scoped to a fresh PlanWithPreview call. Nothing here is a
 // checkpoint, a delete predicate or a replacement for the locked row checks.
 type TiDBPreview struct {
-	// History opts a recurring, single-group ISO date task into bounded windows.
+	// History opts a recurring, single-group or date-leading ISO date task into bounded windows.
 	History *TiDBHistory `json:"-"`
 	// PrefixRows has the semantics of PlanWithISOPrefix. Zero uses Plan.
 	PrefixRows int
