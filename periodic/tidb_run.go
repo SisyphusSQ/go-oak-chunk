@@ -123,6 +123,10 @@ func (e TiDBEngine) checkPlan(ctx context.Context, q mysqlQuery, s Session, expe
 		}
 	}
 	fresh.HighKey, fresh.Count = high, expected.Count
+	if expected.DateWindow != nil {
+		window := *expected.DateWindow
+		fresh.DateWindow = &window
+	}
 	fresh.Digest, err = fresh.digest()
 	if err != nil || !matchesPlan(fresh.Plan, expected.Plan) {
 		return TiDBPlan{}, ErrPlan

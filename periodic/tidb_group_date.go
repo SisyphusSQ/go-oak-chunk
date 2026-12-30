@@ -160,6 +160,9 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any, ordered b
 	g := p.groupLiteral(pos.fields[0])
 	floor := "-inf"
 	start := pos.probeDate
+	if w := p.DateWindow; w != nil {
+		start = sql.NullString{String: w.Start, Valid: w.Start != ""}
+	}
 	if pos.id != nil {
 		start = pos.fields[1]
 	}
@@ -169,6 +172,9 @@ func (p TiDBPlan) datePageQuery(pos tidbPosition, limit int, high any, ordered b
 		floor = strconv.Quote(start.String)
 	}
 	cutoff := tidbCutoff(p.Plan)
+	if w := p.DateWindow; w != nil {
+		cutoff = w.Before
+	}
 	pred += " AND " + date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
 	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred

@@ -115,6 +115,9 @@ func (p TiDBPlan) decodePosition(c Cursor) (tidbPosition, error) {
 	if cmp, ok := tidbCompare(p.Plan, [][]byte{pos.id}, p.HighKey); !ok || cmp > 0 {
 		return pos, ErrCursor
 	}
+	if p.DateWindow != nil && !p.DateWindow.contains(pos.fields[1].String) {
+		return pos, ErrCursor
+	}
 	if valid, err := tidbEligibleDate(pos.fields[1], p.Plan); err != nil || !valid {
 		return pos, ErrCursor
 	}
@@ -230,7 +233,7 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		}
 	}
 	query := tidbGroupQuery{start + pred + order, args, lower}
-	return query, tidbProbeSeed{}, query.explain(ctx, q, l, p)
+	return query, tidbProbeSeed{}, query.explainRange(ctx, q, l, p, false)
 }
 
 func (p TiDBPlan) nextGroup(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, preview *TiDBPreview, witness *tidbPosition) (*tidbPosition, error) {
@@ -455,7 +458,7 @@ func (p TiDBPlan) groupQuery(pos tidbPosition, limit int) (tidbGroupQuery, error
 }
 
 func (s tidbGroupQuery) explain(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan) error {
-	return s.explainRange(ctx, q, l, p, p.UsesDateIndex())
+	return s.explainRange(ctx, q, l, p, p.UsesDateIndex() || p.DateWindow != nil)
 }
 
 func (s tidbGroupQuery) explainRange(ctx context.Context, q mysqlQuery, l *tidbLimiter, p TiDBPlan, exact bool) error {

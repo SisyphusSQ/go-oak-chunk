@@ -185,6 +185,33 @@ results before issuing DML. No result crosses a transaction boundary.
 Planning, resumption, row validation and controller authorization use
 their existing checks.
 
+### Rotating old date ranges
+
+For recurring ISO cleanup, set `TiDBPreview.History` to an initially empty
+`TiDBHistory` with cap one and grouped date prefixes enabled. The option
+disables primary fallback. Only one discovered group, no extra filters
+and a group/date prefix select a window. Other eligible index shapes
+keep their regular counting and execution paths.
+
+The hot range covers the newest expired day. The cold range works back
+from an absolute exclusive date, 14 days at a time for the first year,
+then widening at increasing ages. After ten years a final open-ended
+range includes all older dates. A cold miss moves the next frontier.
+A cold hit keeps it until a new read finds it empty. A hot hit gives
+the cold range priority next time. After a timeout the controller can
+set `Narrow` to retry a day at the same frontier. Every sweep wraps,
+so late inserts behind a receipt or a completed range are revisited.
+This requires continuing successful schedules. Sustained backlog and
+read failures can delay another sweep.
+
+A positive plan binds `DateWindow` into its digest. Preserve the full
+plan for takeover and finish these checkpoints before downgrading.
+A `window_empty` count has no executable writer and says nothing about
+unvisited dates. Publish `DateWindow.Next` only on successful settlement
+under the same task, table and rule. Discard failed previews and use
+the original checkpoint on resume. Never report global exhaustion
+from a windowed plan.
+
 ### Dense date ties
 
 `TiDBRequest.UseDateReadAhead` defaults to false. It applies only to a
@@ -196,8 +223,12 @@ size, one second of both configured row rates and the remaining row
 allowance. The limiter charges for everything read, including discarded
 rows.
 
-Only a full extra batch at the same group and date as the previous lower
-bound can be reused. It expires two seconds from the start of that page
+With a date window the expanded read may instead include up to eight
+whole batches, capped at 5,000 rows, the page size, a second of scan
+rate, two seconds of write rate and the remaining allowance.
+
+Only full extra batches at the same group and date as the previous lower
+bound can be reused. The buffer expires two seconds from the start of that page
 read. Consumption requires an exact match on the current run, plan,
 cursor, batch number and confirmed rows. A pressure penalty, release,
 partial receipt, changed position or cancellation discards the tail.

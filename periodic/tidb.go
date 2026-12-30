@@ -19,6 +19,7 @@ type TiDBEngine struct {
 // TiDBPlan must be persisted intact. HighKey is an inclusive, immutable
 // handle ceiling, not the last receipt. A nil ceiling means an empty table.
 type TiDBPlan struct {
+	DateWindow *TiDBDateWindow `json:",omitempty"`
 	Plan
 	HighKey         [][]byte
 	GroupColumns    []TiDBGroupColumn `json:",omitempty"`
@@ -81,7 +82,7 @@ type TiDBRequest struct {
 	// CombineDateChecks combines the physical, safety and ordering reads
 	// within each continued date page's guard. Requires CompactChecks.
 	CombineDateChecks bool `json:",omitempty"`
-	// UseDateReadAhead permits one extra read-only batch at a dense
+	// UseDateReadAhead permits bounded read-only batches at a dense
 	// inclusive date boundary on a fresh continued scan. Never extends
 	// a transaction, cursor, row limit or deadline. Defaults to false.
 	UseDateReadAhead bool `json:",omitempty"`

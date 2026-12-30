@@ -12,6 +12,8 @@ import (
 // TiDBPreview is scoped to a fresh PlanWithPreview call. Nothing here is a
 // checkpoint, a delete predicate or a replacement for the locked row checks.
 type TiDBPreview struct {
+	// History opts a recurring, single-group ISO date task into bounded windows.
+	History *TiDBHistory `json:"-"`
 	// PrefixRows has the semantics of PlanWithISOPrefix. Zero uses Plan.
 	PrefixRows int
 	// HighReadTimeout opts into a bounded read of the current ceiling (max
@@ -133,6 +135,9 @@ type TiDBISOCheck struct {
 }
 
 func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, count CountRequest, preview TiDBPreview) (TiDBPlan, error) {
+	if preview.History != nil && (s.TiDBScan == nil || s.TiDBScan.GroupIndex == "" || !s.TiDBScan.GroupDatePrefix || count.Cap != 1) {
+		return TiDBPlan{}, ErrPlan
+	}
 	if preview.UseRemainingGroupBudget && (!preview.ExtendFirstGroupSeek || preview.FirstGroupReadTimeout != 8*time.Second ||
 		preview.GroupDiscoveryTimeout != 10*time.Second || count.Cap != 1 || count.Timeout != 10*time.Second) {
 		return TiDBPlan{}, ErrBudget
