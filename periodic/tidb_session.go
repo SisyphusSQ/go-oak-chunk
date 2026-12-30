@@ -56,6 +56,7 @@ func tidbPhysical(ctx context.Context, q mysqlQuery, t Target) (id, kind string,
 type tidbTableCheck struct {
 	target        Target
 	kind, grantee string
+	groupSet      bool
 }
 
 // The cluster route is bound by the controller; TiDB's MySQL protocol UUID
@@ -100,7 +101,7 @@ func (e TiDBEngine) identity(ctx context.Context, q mysqlQuery, t Target) (Sessi
 		return Session{}, tidbTableCheck{}, err
 	}
 	t.TableID, t.AccountDigest = id, digest
-	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{target: t, kind: kind, grantee: "'" + user + "'@'" + host + "'"}, nil
+	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{target: t, kind: kind, grantee: "'" + user + "'@'" + host + "'", groupSet: tidbGroupSetRelease(version)}, nil
 }
 
 // Acquire records a non-secret reference to an already-held platform lease.

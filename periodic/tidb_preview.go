@@ -87,6 +87,17 @@ type TiDBPreview struct {
 	// freshly proven singleton and an exact covering plan. It cannot
 	// change writes, execution order, saved cursors or session settings.
 	UnorderedSingleGroupCount bool
+	// UnorderedFirstRangeCount is an opt-in for callers that have verified
+	// a previous planning timeout without writes. After a fresh ISO proof,
+	// one unrestricted LIMIT 1 existence check may use the session's
+	// existing scan concurrency (1..15). Only a date-leading index or a
+	// single group proven in this preview qualifies. There is no ordering
+	// change for discovery, cursor reads, locking, or execution.
+	UnorderedFirstRangeCount bool
+	// UnorderedGroupSetCount allows one union of 2..8 freshly
+	// enumerated group ranges on validated TiDB releases. Requires
+	// UnorderedFirstRangeCount. Only the existence check loses order.
+	UnorderedGroupSetCount bool
 	// HighKeyHint is an optional canonical decimal lower bound for a
 	// verified, single-integer ISO high seek. It never becomes a ceiling
 	// by itself. An empty suffix requires a fresh unrestricted read;
@@ -130,6 +141,12 @@ func (e TiDBEngine) PlanWithPreview(ctx context.Context, c *sql.Conn, s Spec, co
 		return TiDBPlan{}, ErrBudget
 	}
 	if preview.UnorderedSingleGroupCount && (!preview.UseRemainingGroupBudget || !preview.ProbeFirstDate) {
+		return TiDBPlan{}, ErrBudget
+	}
+	if preview.UnorderedFirstRangeCount && (!preview.UseRemainingGroupBudget || !preview.ProbeFirstDate || !preview.ProbeHighGroup) {
+		return TiDBPlan{}, ErrBudget
+	}
+	if preview.UnorderedGroupSetCount && !preview.UnorderedFirstRangeCount {
 		return TiDBPlan{}, ErrBudget
 	}
 	if preview.ProbeLaterGroup && !preview.ReverseProgressTail {

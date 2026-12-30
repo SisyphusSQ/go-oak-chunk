@@ -93,6 +93,10 @@ func (p TiDBPlan) groupLiteral(value sql.NullString) string {
 // the snapshot but is not part of the requested secondary order. Reread
 // ties after each confirmed page, regardless of any suffix column types.
 func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGroupQuery {
+	return p.dateIndexPage(pos, limit, high, true)
+}
+
+func (p TiDBPlan) dateIndexPage(pos tidbPosition, limit int, high any, ordered bool) tidbGroupQuery {
 	date, id := quoted(p.Time.Name), quoted(p.PK[0].Name)
 	floor, pred := "-inf", ""
 	var args []any
@@ -108,7 +112,11 @@ func (p TiDBPlan) dateIndexQuery(pos tidbPosition, limit int, high any) tidbGrou
 	cutoff := tidbCutoff(p.Plan)
 	pred += date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
-	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + " ORDER BY " + date + " LIMIT ?"
+	order := ""
+	if ordered {
+		order = " ORDER BY " + date
+	}
+	stmt := p.datePageSelect(pos) + date + ", " + id + " FROM " + p.groupSource() + " WHERE " + pred + order + " LIMIT ?"
 	return tidbGroupQuery{stmt, args, "[" + floor + "," + strconv.Quote(cutoff) + ")"}
 }
 
