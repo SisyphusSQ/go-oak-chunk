@@ -865,6 +865,32 @@ func TestWriterGetInfoFromTable_QualifiesExecuteTable(t *testing.T) {
 	}
 }
 
+func TestWriterGetInfoFromTable_ChunkSizeZeroPreservesBounds(t *testing.T) {
+	for _, query := range []string{
+		"DELETE FROM t1 WHERE id > 0 ORDER BY id DESC LIMIT 1;",
+		"UPDATE t1 SET c = c + 1 WHERE id > 0 ORDER BY id DESC LIMIT 1;",
+	} {
+		db, _ := newGetInfoTestDB(t, getInfoPlan{version: "5.7.44"})
+		w := newWriterGetInfoForTest(db)
+		w.ExecuteSQL = query
+		if err := w.getInfoFromTable(&conf.Config{ExecuteQuery: query}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(w.ExecuteSQL, " ORDER BY `id` DESC LIMIT 1") {
+			t.Fatalf("lost single-statement bounds: %s", w.ExecuteSQL)
+		}
+	}
+}
+
+func TestWriterGetInfoFromTable_ChunkSizeZeroRequiresWhere(t *testing.T) {
+	db, _ := newGetInfoTestDB(t, getInfoPlan{version: "5.7.44"})
+	w := newWriterGetInfoForTest(db)
+	w.ExecuteSQL = "DELETE FROM t1"
+	if err := w.getInfoFromTable(&conf.Config{ExecuteQuery: w.ExecuteSQL}); err == nil || !strings.Contains(err.Error(), "WHERE") {
+		t.Fatalf("expected missing WHERE to fail, got %v", err)
+	}
+}
+
 func TestWriterGetInfoFromTable_FreezeNowUsesDatabaseTime(t *testing.T) {
 	db, state := newGetInfoTestDB(t, getInfoPlan{
 		version:      "8.0.36",

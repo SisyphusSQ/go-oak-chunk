@@ -18,6 +18,11 @@ import (
 
 type executorDBPlan struct {
 	blockBeginUntilCancel bool
+	firstExecErr          error
+	execErr               error
+	commitErr             error
+	execStarted           chan struct{}
+	rowsAffected          int64
 }
 
 type executorTxState struct {
@@ -31,6 +36,7 @@ type executorDriverState struct {
 	plan executorDBPlan
 
 	beginCalls int
+	executed   []string
 	txs        []*executorTxState
 	beginCh    chan struct{}
 }
@@ -60,6 +66,27 @@ func (c *executorFakeConn) Prepare(_ string) (driver.Stmt, error) {
 
 func (c *executorFakeConn) Close() error {
 	return nil
+}
+
+func (c *executorFakeConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.executed = append(c.state.executed, query)
+	if len(args) != 0 {
+		return nil, fmt.Errorf("unexpected bound arguments: %v", args)
+	}
+	if started := c.state.plan.execStarted; started != nil {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if len(c.state.executed) == 1 && c.state.plan.firstExecErr != nil {
+		return nil, c.state.plan.firstExecErr
+	}
+	if c.state.plan.execErr != nil {
+		return nil, c.state.plan.execErr
+	}
+	return driver.RowsAffected(c.state.plan.rowsAffected), nil
 }
 
 func (c *executorFakeConn) Begin() (driver.Tx, error) {
@@ -98,7 +125,7 @@ func (tx *executorFakeTx) Commit() error {
 	tx.state.mu.Lock()
 	tx.txState.commitCalls++
 	tx.state.mu.Unlock()
-	return nil
+	return tx.state.plan.commitErr
 }
 
 func (tx *executorFakeTx) Rollback() error {
@@ -140,7 +167,7 @@ func newExecutorForTest(db *sql.DB) *Executor {
 
 	w := &mysql.Writer{
 		MysqlClient:   db,
-		ExecuteSQL:    "DELETE FROM `t` WHERE ",
+		ExecuteSQL:    "DELETE FROM `t` WHERE (id > 0)",
 		ChunkSize:     0,
 		TxnSize:       10,
 		ProducerQueue: make(chan *mysql.Producer, 16),
@@ -154,6 +181,146 @@ func newExecutorForTest(db *sql.DB) *Executor {
 		rateLimiter:      task.NewRateLimiter(0, 0, 0, false),
 		writer:           w,
 		progressInterval: 20 * time.Millisecond,
+	}
+}
+
+func TestExecutor_ChunkSizeZero(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		rows int64
+	}{
+		{"DELETE FROM `t` WHERE (id > 0)", 20},
+		{"UPDATE `t` SET c = c + 1 WHERE (id > 0)", 3},
+		{"DELETE FROM `t` WHERE (id < 0)", 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			db, state := newExecutorTestDB(t, executorDBPlan{rowsAffected: tc.rows})
+			e := newExecutorForTest(db)
+			e.config.ExecuteQuery = tc.sql
+			e.writer.ExecuteSQL = tc.sql
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := e.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if len(state.executed) != 1 || state.executed[0] != tc.sql {
+				t.Fatalf("executed %q, want exactly one %q", state.executed, tc.sql)
+			}
+			if len(state.txs) != 1 || state.txs[0].commitCalls != 1 || state.txs[0].rollbackCalls != 0 {
+				t.Fatal("expected one transaction with one commit and no rollback")
+			}
+			if got := e.GetStatus(); !got.IsFinished || got.RowAffects != tc.rows {
+				t.Fatalf("status = %+v, want finished with %d affected rows", got, tc.rows)
+			}
+		})
+	}
+}
+
+func TestExecutor_ChunkSizeZeroExecError(t *testing.T) {
+	want := errors.New("DML rejected")
+	db, state := newExecutorTestDB(t, executorDBPlan{execErr: want})
+	e := newExecutorForTest(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.Run(ctx); !errors.Is(err, want) {
+		t.Fatalf("Run error = %v, want %v", err, want)
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if len(state.executed) != 1 || len(state.txs) != 1 || state.txs[0].commitCalls != 0 || state.txs[0].rollbackCalls != 1 {
+		t.Fatal("expected one failed execution and rollback without retry")
+	}
+}
+
+func TestExecutor_ChunkSizeZeroRetryAndCommit(t *testing.T) {
+	transient := errors.New("connection reset by peer")
+	for _, tc := range []struct {
+		name      string
+		firstErr  error
+		commitErr error
+		attempts  int
+	}{
+		{"retry succeeds", transient, nil, 2},
+		{"commit unknown", nil, transient, 1},
+		{"retry commit unknown", transient, transient, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, state := newExecutorTestDB(t, executorDBPlan{
+				firstExecErr: tc.firstErr, commitErr: tc.commitErr, rowsAffected: 4,
+			})
+			e := newExecutorForTest(db)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := e.Run(ctx); !errors.Is(err, tc.commitErr) {
+				t.Fatalf("Run error = %v, want %v", err, tc.commitErr)
+			}
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if len(state.txs) != tc.attempts || len(state.executed) != tc.attempts {
+				t.Fatalf("transactions=%d executions=%d, want %d each", len(state.txs), len(state.executed), tc.attempts)
+			}
+			if tc.firstErr != nil && state.txs[0].rollbackCalls != 1 {
+				t.Fatal("first attempt was not rolled back")
+			}
+			if state.txs[tc.attempts-1].commitCalls != 1 {
+				t.Fatal("expected a single commit attempt")
+			}
+			wantRows := int64(4)
+			if tc.commitErr != nil {
+				wantRows = 0
+			}
+			if got := e.GetStatus(); got.IsFinished != (tc.commitErr == nil) || got.RowAffects != wantRows {
+				t.Fatalf("unexpected status after commit: %+v", got)
+			}
+		})
+	}
+}
+
+func TestExecutor_ChunkSizeZeroCancelDuringExec(t *testing.T) {
+	started := make(chan struct{})
+	db, _ := newExecutorTestDB(t, executorDBPlan{execStarted: started})
+	e := newExecutorForTest(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	select {
+	case <-started:
+		e.Stop()
+	case <-ctx.Done():
+		t.Fatal("execution did not start")
+	}
+	if err := <-done; !errors.Is(err, task.ErrExecutionStopped) {
+		t.Fatalf("cancel during execution: %v", err)
+	}
+	if got := e.GetStatus(); got.IsFinished || got.RowAffects != 0 {
+		t.Fatalf("canceled statement reported success: %+v", got)
+	}
+}
+
+func TestExecutor_RangeDryRun(t *testing.T) {
+	for _, size := range []int64{0, 1000} {
+		t.Run(fmt.Sprintf("chunk-size=%d", size), func(t *testing.T) {
+			db, state := newExecutorTestDB(t, executorDBPlan{})
+			e := newExecutorForTest(db)
+			e.config.ChunkSize, e.writer.ChunkSize = size, size
+			WithDryRun(true)(e)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := e.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if state.beginCalls != 0 || len(state.executed) != 0 {
+				t.Fatalf("dry-run began %d transactions and executed %q", state.beginCalls, state.executed)
+			}
+			if got := e.GetStatus(); !got.IsFinished || got.RowAffects != 0 {
+				t.Fatalf("dry-run status = %+v", got)
+			}
+		})
 	}
 }
 
