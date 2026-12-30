@@ -201,6 +201,85 @@ func (f *groupedFixture) preview() error {
 	return nil
 }
 
+func TestTiDBPrimaryPreviewReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, hint string
+		parent, want       time.Duration
+	}{
+		{"legacy", "{}", "3000", 10 * time.Second, 3 * time.Second},
+		{"opt_in", `{"PrimaryReadTimeout":5000000000}`, "5000", 10 * time.Second, 5 * time.Second},
+		{"short_parent", `{"PrimaryReadTimeout":5000000000}`, "5000", time.Second, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGroupedFixture(t)
+			f.fault = "no_pad"
+			f.pages = [][][]driver.Value{{{"1", "2026-01-02"}}}
+			if err := json.Unmarshal([]byte(tc.config), f.spec.TiDBScan); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			if err := f.conn.Raw(func(raw any) error {
+				raw.(*mysqlScript).observeSQL = func(ctx context.Context, q string) {
+					if !strings.HasPrefix(q, "SELECT /*+") || !(strings.Contains(q, "AS sample") || strings.Contains(q, "`id`, `ts` FROM")) {
+						return
+					}
+					reads++
+					end, ok := ctx.Deadline()
+					left := time.Until(end)
+					if !ok || left > tc.want || left < tc.want-500*time.Millisecond || !strings.Contains(q, "MAX_EXECUTION_TIME("+tc.hint+")") {
+						t.Errorf("read %d has wrong limit %v, expected %v and %sms", reads, left, tc.want, tc.hint)
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p, err := (TiDBEngine{}).PlanWithISOPrefix(context.Background(), f.conn, f.spec, CountRequest{Cap: 1, Timeout: tc.parent}, 256)
+			if err != nil || reads != 2 || p.Index != "PRIMARY" || p.Count.State != "at_least" || f.writes != 0 {
+				t.Fatalf("reads=%d index=%s state=%s writes=%d err=%v", reads, p.Index, p.Count.State, f.writes, err)
+			}
+		})
+	}
+}
+
+func TestTiDBPrimaryReadBudgetFences(t *testing.T) {
+	for _, d := range []time.Duration{-time.Second, time.Microsecond, 5*time.Second + time.Millisecond} {
+		s := groupSpec()
+		s.TiDBScan.PrimaryReadTimeout = d
+		if tidbValidSpec(s) {
+			t.Fatalf("accepted %v", d)
+		}
+	}
+	f := newGroupedFixture(t)
+	cfg := f.spec.TiDBScan
+	raw, err := json.Marshal(cfg)
+	if err != nil || strings.Contains(string(raw), "PrimaryReadTimeout") {
+		t.Fatalf("changed legacy scan encoding: %v", err)
+	}
+	f.fault = "no_pad"
+	f.pages = [][][]driver.Value{{{"1", "2026-01-02"}}}
+	cfg.PrimaryReadTimeout = 5 * time.Second
+	if err := f.preview(); err != nil {
+		t.Fatal(err)
+	}
+	run := f.runner().(*tidbRun)
+	if run.limiter.statement != time.Second || run.req.Remaining.Statement != time.Second {
+		t.Fatal("read budget changed a shorter statement limit")
+	}
+	f.req.Plan.Spec.TiDBScan.PrimaryReadTimeout = time.Second
+	if _, err := (TiDBEngine{}).NewRun(context.Background(), f.conn, f.req, f.hooks); !errors.Is(err, ErrPlan) {
+		t.Fatalf("reused plan after read budget changed: %v", err)
+	}
+	f = newGroupedFixture(t)
+	f.spec.TiDBScan.PrimaryReadTimeout = 500 * time.Millisecond
+	if err := f.preview(); err != nil {
+		t.Fatal(err)
+	}
+	if run := f.runner().(*tidbRun); run.limiter.statement != time.Second || len(run.plan.GroupColumns) == 0 {
+		t.Fatal("primary read budget affected grouped execution")
+	}
+}
+
 func TestTiDBGroupedAdmission(t *testing.T) {
 	for _, fault := range []string{"no_pad", "probe_null", "probe_error", "closed", "coarse", "prefix", "invisible", "order", "sequence", "collation", "nullable", "sort", "topn", "no_limit", "table", "full", "unordered", "wrong_index", "catalog", "query", "invalid_date", "probe_timeout"} {
 		t.Run(fault, func(t *testing.T) {

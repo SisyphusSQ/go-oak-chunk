@@ -9,16 +9,31 @@ import (
 
 // TiDBEngine uses physical row handles and a controller-owned platform lease.
 // It never acquires MySQL advisory locks or dials a replacement connection.
-type TiDBEngine struct{}
+type TiDBEngine struct {
+	// CompactChecks reads physical table identity once per validation and
+	// checks the memory policy in the same query as the session variables.
+	// Each planning, lock, write and stop observation still starts afresh.
+	CompactChecks bool
+}
 
 // TiDBPlan must be persisted intact. HighKey is an inclusive, immutable
 // handle ceiling, not the last receipt. A nil ceiling means an empty table.
 type TiDBPlan struct {
 	Plan
-	HighKey      [][]byte
-	GroupColumns []TiDBGroupColumn `json:",omitempty"`
-	Fallback     string            `json:",omitempty"`
-	ScanStats    *TiDBScanStats    `json:",omitempty"`
+	HighKey         [][]byte
+	GroupColumns    []TiDBGroupColumn `json:",omitempty"`
+	Fallback        string            `json:",omitempty"`
+	ScanStats       *TiDBScanStats    `json:",omitempty"`
+	highGroup       sql.NullString    // transient probe hint, never a cursor or a plan field on the wire
+	firstGroup      sql.NullString    // transient split point, never a lower bound on the new scan
+	successorSplits []sql.NullString  // fresh boundaries for strict execution seeks, never serialized
+	successorPage   int               // witnessed later group in this preview, never serialized
+	dateOnly        bool              // keep the ordinary group seek for a single-group date hint
+	continued       bool              // fresh grouped continuation only, never serialized
+	firstRead       time.Duration     // initial fresh page only, never restored from a checkpoint
+	probeHit        bool              // a positive subset read left the full group prefix untested
+	previewDeadline time.Time         // original deadline of a verified group probe, never serialized
+	noPad           bool              // derived on every metadata check, bound into Shape
 }
 
 // TiDBScan opts a single integer ISO handle into paced, bounded reads.
@@ -30,6 +45,23 @@ type TiDBScan struct {
 	ProbeTimeout                         time.Duration
 	AllowPrimary                         bool
 	RowsPerSec, RequestsPerSec, PageRows int
+	// PrimaryReadTimeout applies only to nonlocking ISO samples and
+	// primary data pages, including the preview prefix. Zero retains the
+	// original plan encoding and 3s query hint. Maximum 5s.
+	PrimaryReadTimeout time.Duration `json:",omitempty"`
+	// GroupDatePrefix opts into an inclusive group/date index cursor.
+	// Equal dates are scanned again after the preceding durable receipt.
+	GroupDatePrefix bool `json:",omitempty"`
+	// SampleFromHigh reads the eight highest handles instead of the eight
+	// lowest when checking ISO values. Candidate validation is unchanged.
+	SampleFromHigh bool `json:",omitempty"`
+	// GroupReadTimeout applies to nonlocking group discovery only, inside
+	// the existing probe or run budget. Zero keeps the 3s query hint.
+	GroupReadTimeout time.Duration `json:",omitempty"`
+	// FirstPageReadTimeout only bounds the initial nonlocking date page
+	// within each group. Zero keeps the three-second SQL hint and the
+	// regular statement budget. No effect on locking reads or writes.
+	FirstPageReadTimeout time.Duration `json:",omitempty"`
 }
 
 type TiDBGroupColumn struct {
@@ -45,6 +77,44 @@ type TiDBScanStats struct {
 }
 
 type TiDBRequest struct {
+	// UseFreshGroupReadTimeout opts the initial nonlocking date page into
+	// the in-memory preview's read budget. Requires a 5s statement limit.
+	// A resume, a serialized plan or a shorter limit never inherits it.
+	UseFreshGroupReadTimeout bool
+	// UseProbedGroupReadTimeout permits a single 12s nonlocking read when
+	// a fresh 8s preview proved a lower bound without reading the full
+	// first group (a date probe or an eligible successor seek).
+	// Requires UseFreshGroupReadTimeout. Never changes the scan bounds.
+	UseProbedGroupReadTimeout bool
+	// ShareGroupPreviewBudget lets the same first ordered group read
+	// borrow two unused seconds from a verified ten-second preview.
+	// Requires UseProbedGroupReadTimeout and UseContinuedGroupReadTimeout.
+	// The caller must reserve lease headroom for a fourteen-second read.
+	ShareGroupPreviewBudget bool
+	// UseProbedDateIndexReadTimeout separately permits a single 12s
+	// nonlocking read from the start of a date-leading index after a
+	// qualified subset hit. Requires UseContinuedDateIndexReadTimeout.
+	UseProbedDateIndexReadTimeout bool
+	// UseContinuedGroupReadTimeout lets nonlocking group/date continuation
+	// pages use the existing five-second statement limit on a fresh run.
+	// Requires UseFreshGroupReadTimeout. It never retries an interruption.
+	UseContinuedGroupReadTimeout bool
+	// UseSuccessorReadBudget shares up to three extra seconds across
+	// strict group seeks after durable zero-row pages on a fresh run.
+	// Requires UseContinuedGroupReadTimeout. No retries or range changes.
+	UseSuccessorReadBudget bool
+	// UseSuccessorSplits bounds a strict seek by a freshly discovered
+	// group. Always visit intervening values first, then read the full
+	// group page. Requires UseSuccessorReadBudget and a later-group hit.
+	UseSuccessorSplits bool
+	// ShareSuccessorPageBudget lets one freshly witnessed group's first
+	// ordered page spend the unused portion of UseSuccessorReadBudget.
+	// Requires UseSuccessorSplits and consecutive acknowledged empty groups.
+	ShareSuccessorPageBudget bool
+	// UseContinuedDateIndexReadTimeout separately opts a date-leading
+	// index into the same nonlocking continuation budget. The group
+	// option alone never changes a date-leading read.
+	UseContinuedDateIndexReadTimeout bool
 	// ISOScanRows opts single integer clustered keys into bounded date prefiltering.
 	// Zero preserves locked-page scanning. Empty pages require the same durable
 	// zero-row acknowledgement but have NoWrite effect and no target transaction.
@@ -70,6 +140,22 @@ type TiDBHooks struct {
 	// without registering a second intent. A refusal causes rollback.
 	BeforeCommit func(context.Context, Batch) error
 	AfterCommit  func(context.Context, Receipt) error
+	// ReleaseLockWait optionally opts TiDB serial runs into bounded backoff
+	// and batch-size reduction after a confirmed rollback (or pre-guard lock
+	// rollback) on a direct transient server error (1205/1213/3024/9007/8022/8028).
+	// When diag.Registered is true, the callback MUST durably close the
+	// BeforeStatement intent without advancing any cursor before returning nil.
+	// Any error or panic stops the run with ErrReceipt.
+	ReleaseLockWait func(context.Context, Batch, BatchDiagnostic) error
+	// ReleaseTerminalLockWait optionally settles (without retrying) the final
+	// rolled-back batch when lock-wait retries are exhausted.
+	ReleaseTerminalLockWait func(context.Context, Batch, BatchDiagnostic) error
+	// ReleaseGuardTimeout opts into one fresh selection after a local
+	// deadline at the post-DELETE fence and an acknowledged ROLLBACK.
+	// BeforeCommit must be a read-only fence. Persist the release of the
+	// exact registered intent, without advancing the cursor, before
+	// returning nil. Any error or panic stops recovery with ErrReceipt.
+	ReleaseGuardTimeout func(context.Context, Batch, BatchDiagnostic) error
 }
 
 type TiDBAPI interface {

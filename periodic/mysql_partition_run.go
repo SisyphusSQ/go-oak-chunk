@@ -13,14 +13,18 @@ import (
 )
 
 type mysqlPartitionRun struct {
-	conn    *sql.Conn
-	req     MySQLPartitionRequest
-	hooks   MySQLHooks
-	started atomic.Bool
-	mu      sync.Mutex
-	stopped bool
-	cancel  context.CancelFunc
-	done    chan struct{}
+	conn          *sql.Conn
+	req           MySQLPartitionRequest
+	hooks         MySQLHooks
+	lockWait      *serialLockWaitState
+	released      int
+	lastDiag      BatchDiagnostic
+	lastDirectErr uint16
+	started       atomic.Bool
+	mu            sync.Mutex
+	stopped       bool
+	cancel        context.CancelFunc
+	done          chan struct{}
 }
 
 func validatePartitionRequest(req MySQLPartitionRequest) error {
@@ -111,7 +115,28 @@ func (MySQLPartitionEngine) NewRun(ctx context.Context, conn *sql.Conn, req MySQ
 	if err := op.Err(); err != nil {
 		return nil, err
 	}
-	return &mysqlPartitionRun{conn: conn, req: req, hooks: h, done: make(chan struct{})}, nil
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+		lw = newSerialLockWaitState(isMySQLRetryableError)
+	}
+	return &mysqlPartitionRun{conn: conn, req: req, hooks: h, lockWait: lw, done: make(chan struct{})}, nil
+}
+
+// SerialLockWaitStatsV1 reports completed lock-wait retries and circuit-breaker
+// limit flags (consecutive, total). Read only after Wait.
+func (r *mysqlPartitionRun) SerialLockWaitStatsV1() (int, bool, bool) {
+	select {
+	case <-r.done:
+		if r.lockWait != nil {
+			return r.lockWait.total, r.lockWait.consecutiveHit, r.lockWait.totalHit
+		}
+	default:
+	}
+	return 0, false, false
+}
+
+func (r *mysqlPartitionRun) nextBatchNumber(out Result) int {
+	return r.req.NextNumber + out.Batches + r.released
 }
 
 func (r *mysqlPartitionRun) Stop() {
@@ -174,6 +199,7 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 			CommittedRows: req.Confirmed,
 			ConfirmedRows: req.Confirmed,
 			DurableCursor: latest,
+			NextNumber:    req.NextNumber,
 		},
 		Cursors: cursors,
 	}
@@ -199,6 +225,7 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 				out.Reason, err = oak.ControlledFailed, errors.New("periodic: callback or execution panic")
 			}
 		}
+		out.NextNumber = r.nextBatchNumber(out.Result)
 		close(r.done)
 	}()
 	if parent.Err() != nil {
@@ -213,6 +240,9 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 	for _, part := range req.Plan.Partitions {
 		for {
 			limit := req.Remaining.BatchSize
+			if r.lockWait != nil {
+				limit = r.lockWait.limit(part, limit)
+			}
 			if rows := req.Remaining.Rows; rows != nil {
 				left := *rows - (out.CommittedRows - req.Confirmed)
 				if left == 0 {
@@ -226,9 +256,10 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 				return out, err
 			}
 			started := time.Now()
-			out.Last, out.LastReceipt = nil, nil
+			out.Last, out.LastReceipt, out.Diagnostic = nil, nil, nil
 			out.Effect, out.Ack, out.Phase = NoWrite, NotDue, "select"
-			if out.CommittedRows > math.MaxInt64-int64(limit) || out.Batches >= math.MaxInt-req.NextNumber {
+			r.lastDiag, r.lastDirectErr = BatchDiagnostic{}, 0
+			if out.CommittedRows > math.MaxInt64-int64(limit) || out.Batches+r.released >= math.MaxInt-req.NextNumber {
 				out.Result, err = failed(out.Result, ErrBudget)
 				return out, err
 			}
@@ -264,12 +295,19 @@ func (r *mysqlPartitionRun) Run(parent context.Context) (out MySQLPartitionResul
 				return out, err
 			}
 			if err = r.write(ctx, part, page, batch, &out.Result); err != nil {
-				out.Result, err = failed(out.Result, err)
-				return out, err
+				if recovered, stopErr := r.handleSerialLockWait(ctx, readCtx, part, batch, &out.Result, err); recovered {
+					continue
+				} else {
+					out.Result, err = failed(out.Result, stopErr)
+					return out, err
+				}
 			}
 			if err = r.receipt(ctx, part, &out); err != nil {
 				out.Result, err = failed(out.Result, err)
 				return out, err
+			}
+			if r.lockWait != nil {
+				r.lockWait.recordCommit(part, req.Remaining.BatchSize)
 			}
 			if rows := req.Remaining.Rows; rows != nil && out.CommittedRows-req.Confirmed == *rows {
 				out.Reason = oak.ControlledBudgetReached
@@ -298,7 +336,7 @@ func (r *mysqlPartitionRun) read(ctx context.Context, part string, after *Cursor
 
 func (r *mysqlPartitionRun) batch(part string, page []Cursor, limit int, out Result) (Batch, error) {
 	req := r.req
-	b := oak.ControlledBatch{Number: req.NextNumber + out.Batches, Limit: limit, CommittedRows: out.CommittedRows}
+	b := oak.ControlledBatch{Number: r.nextBatchNumber(out), Limit: limit, CommittedRows: out.CommittedRows}
 	next := copyCursor(page[len(page)-1])
 	next.Partition = part
 	next.Version, next.RunID, next.Digest = req.Plan.Version, req.Binding.RunID, req.Plan.Digest
@@ -308,6 +346,61 @@ func (r *mysqlPartitionRun) batch(part string, page []Cursor, limit int, out Res
 		return Batch{}, err
 	}
 	return Batch{ControlledBatch: b, Binding: req.Binding, Writer: req.Writer, CandidateDigest: digest, Next: next}, nil
+}
+
+func (r *mysqlPartitionRun) isRecoverableLockWait(ctx context.Context, out Result, cause error) bool {
+	if r.lockWait == nil || r.lastDirectErr == 0 || !r.lockWait.isRetryable(r.lastDirectErr) ||
+		ctx.Err() != nil || out.Diagnostic == nil ||
+		out.Diagnostic.Kind != "server" || out.Diagnostic.ErrorNumber != r.lastDirectErr ||
+		errors.Is(cause, ErrRollback) || errors.Is(cause, ErrCommitUnknown) {
+		return false
+	}
+	if out.Phase == "execute" && out.Effect == RolledBack && out.Ack == NotDue && out.Diagnostic.Registered {
+		return true
+	}
+	if out.Phase == "lock" && out.Effect == NoWrite && out.Ack == NotDue && !out.Diagnostic.Registered {
+		return true
+	}
+	return false
+}
+
+func (r *mysqlPartitionRun) handleSerialLockWait(ctx, readCtx context.Context, part string, b Batch, out *Result, cause error) (bool, error) {
+	if !r.isRecoverableLockWait(ctx, *out, cause) {
+		return false, cause
+	}
+	diag := *out.Diagnostic
+	canRetry := r.hooks.ReleaseLockWait != nil && r.lockWait.canRetry() && r.checkTime(ctx) == nil && readCtx.Err() == nil
+	if canRetry {
+		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, r.hooks.ReleaseLockWait, b, diag); err != nil {
+			out.Ack = Unconfirmed
+			return false, err
+		}
+		if diag.Registered {
+			r.released++
+		}
+		delay := r.lockWait.recordWait(part, b.Limit)
+		out.Ack = Durable
+		if waitErr := waitSerialBackoff(ctx, readCtx, delay, r.checkTime); waitErr != nil {
+			out.Phase = "backoff"
+			out.Diagnostic = nil
+			return false, waitErr
+		}
+		out.Diagnostic = nil
+		return true, nil
+	}
+	r.lockWait.markExhausted()
+	if r.hooks.ReleaseTerminalLockWait != nil {
+		if err := invokeSerialReleaseHook(ctx, r.req.Remaining.Receipt, r.hooks.ReleaseTerminalLockWait, b, diag); err != nil {
+			out.Ack = Unconfirmed
+			return false, err
+		}
+		if diag.Registered {
+			r.released++
+		}
+		out.Ack = Durable
+		return false, cause
+	}
+	return false, cause
 }
 
 func (r *mysqlPartitionRun) prepare(ctx context.Context, b Batch, out *Result) error {
@@ -340,9 +433,11 @@ func (r *mysqlPartitionRun) write(ctx context.Context, part string, page []Curso
 	if err != nil {
 		return sessionError(op, ErrWrite)
 	}
+	txStart := time.Now()
 	defer func() {
 		if out.Effect == NoWrite {
 			if rb := tx.Rollback(); rb != nil {
+				r.lastDirectErr = 0
 				failure = errors.Join(failure, ErrRollback)
 			}
 		} else if out.Effect == Unknown && failure == nil {
@@ -366,7 +461,14 @@ func (r *mysqlPartitionRun) write(ctx context.Context, part string, page []Curso
 		return ErrStructure
 	}
 	out.Phase = "lock"
-	if err = lockPartitionPage(op, tx, fresh, part, page); err != nil {
+	lockDiag, directErr, err := lockPartitionPageWithDiag(op, tx, fresh, part, page, txStart)
+	if err != nil {
+		if lockDiag.Phase != "" {
+			r.lastDiag = lockDiag
+			r.lastDirectErr = directErr
+			d := lockDiag
+			out.Diagnostic = &d
+		}
 		return err
 	}
 	if err = r.checkTime(op); err != nil {
@@ -384,23 +486,40 @@ func (r *mysqlPartitionRun) write(ctx context.Context, part string, page []Curso
 		return err
 	}
 	out.Effect, out.Phase = Unknown, "execute"
-	n, err := deletePartitionPage(writeCtx, tx, fresh, part, page, r.req.Window)
-	if err == nil && fresh.Spec.RequireFullBatch && n != int64(len(page)) {
+	n, delDiag, directErr, err := deletePartitionPageWithDiag(writeCtx, tx, fresh, part, page, r.req.Window, txStart)
+	if err != nil {
+		if delDiag.Phase != "" {
+			r.lastDiag = delDiag
+			r.lastDirectErr = directErr
+		}
+	} else if fresh.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
 		err = ErrPartialBatch
-	}
-	if err == nil {
-		err = r.checkTime(op)
+		r.lastDiag = BatchDiagnostic{Phase: "rows_affected", Kind: "partial_batch", Registered: true, Before: delDiag.Before, Elapsed: delDiag.Elapsed}
+		r.lastDirectErr = 0
+	} else if err = r.checkTime(op); err != nil {
+		r.lastDiag = classifyBatchDiagnostic("execute", err, op, true, delDiag.Before, delDiag.Elapsed)
+		r.lastDirectErr = 0
 	}
 	if err != nil {
+		if r.lastDiag.Phase != "" {
+			d := r.lastDiag
+			out.Diagnostic = &d
+		}
 		if tx.Rollback() != nil {
+			r.lastDirectErr = 0
 			return errors.Join(ErrCommitUnknown, ErrRollback)
 		}
 		out.Effect = RolledBack
 		return err
 	}
 	out.Phase = "commit"
+	commitStart := time.Now()
 	if err = tx.Commit(); err != nil {
+		diag := classifyBatchDiagnostic("commit", err, op, true, commitStart.Sub(txStart), time.Since(commitStart))
+		r.lastDiag = diag
+		r.lastDirectErr = 0
+		out.Diagnostic = &diag
 		return ErrCommitUnknown
 	}
 	out.CommittedRows += n

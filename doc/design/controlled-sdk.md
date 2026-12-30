@@ -134,6 +134,16 @@ statement timeout versus guard denial, confirmed rollback versus unknown commit,
 bound SQL, signed/unsigned ids, synchronous guard/receipt errors, replay
 rejection, Stop/Wait and sanitized panic handling. Real MySQL acceptance is separate.
 
+### MySQL 周期清理的有界扫描
+
+调用方在已获批准的 `periodic.MySQLPrimary` 任务上显式设置 `Spec.BoundedScan = true`，用 `PrimaryEngine.PlanForScan` 得到计划。若还需要有上限的候选计数，可改用 `PrimaryEngine.Plan`。执行时使用同一份计划和摘要调用 `NewPacedRun`，设置扫描行数、时长和速率，以及独立的删除预算。未开启该选项的任务保留原有整型 `id` 扫描和游标格式。
+
+- 目标需有单列主键。支持整数、最多 512 字节的 `CHAR`、`VARCHAR`、`BINARY` 或 `VARBINARY`。字符列限 ASCII、UTF-8 系列字符集。
+- 对非空日期时间列，优先使用完整、可见、升序的 BTREE 二级索引。时间列前允许 1 至 3 个非空且可编码的前缀列，后面可显式带主键。所有过滤列都需被覆盖。多个索引符合时，先选前缀列较少的，再按索引名排序。其余情况按主键分页。通过 `Plan.Index` 和 `Plan.ScanOrder` 查看实际选择。
+- 例如 `(tenant_id, created_at)` 的 InnoDB 叶子含隐式主键 `id`，按 `(tenant_id, created_at, id)` 升序读取，不要求指定租户。时间和附加条件在页内判断，未命中也计入扫描量。一个周期可能读完整个索引。每页检查执行计划，遇到无法保证有界读取的计划时停止。
+- 每轮固定含端点的高水位，续扫从上次位置之后开始，比较由 MySQL 按列排序规则执行。扫描期间插到已扫范围内或移入这一范围的记录留待下一轮检查。删除按主键再次校验清理条件，`RequireFullBatch` 开启时，数量不符会回滚本批。
+- `mysql.bounded.v1` 的 `High` 和 `After` 是不透明字符串。应在受信任的存储中原样保存完整游标和回执，避免写进日志。用 `ValidBoundedPosition` 检测损坏，恢复时仍需核对运行标识、计划和提交结果。禁止导入数字游标、在同一轮切换索引，或自动重放结果未知的批次。
+
 ### OceanBase 写入前的身份校验
 
 `OBResult.StructureStage` 区分首次路由读取失败（`ob_route_read`）、后端与会话不一致（`ob_backend_mismatch`）、代理变化（`ob_proxy_changed`）、直连后端变化（`ob_backend_changed`）、同一轮并发写入复用后端（`ob_backend_duplicate`）以及登记后事务路由读取失败或变化（`ob_tx_route_read`、`ob_tx_route_changed`）。旧版的 `ob_writer_mismatch` 仍可能出现在历史记录中。路由读取仅保留驱动错误编号。以上失败均拒绝本批写入，不能据此判断其他批次是否提交。

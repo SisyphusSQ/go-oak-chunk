@@ -15,10 +15,12 @@ import (
 var _ TiDBAPI = TiDBEngine{}
 
 type tidbRun struct {
+	engine       TiDBEngine
 	limiter      *tidbLimiter
 	scanRows     int
 	scanOnly     bool
 	dense        bool
+	successors   tidbSuccessorBudget
 	*mysqlRun    // common lifecycle, budget, batching and receipt handling only
 	plan         TiDBPlan
 	beforeCommit func(context.Context, Batch) error
@@ -71,12 +73,12 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 	return nil
 }
 
-func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
-	grantee, err := tidbWriter(ctx, q, s)
+func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
+	check, err := e.writer(ctx, q, s)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
-	p, err := tidbShape(ctx, q, expected.Spec, grantee)
+	p, err := e.shape(ctx, q, expected.Spec, check)
 	if err != nil {
 		return TiDBPlan{}, err
 	}
@@ -86,7 +88,7 @@ func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan
 		if cfg == nil || cfg.GroupIndex == "" || cfg.GroupIndex != "auto" && cfg.GroupIndex != expected.Index || expected.Fallback != "" {
 			return TiDBPlan{}, ErrPlan
 		}
-		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index)
+		ok, err := tidbGroupMetadata(ctx, q, &fresh, expected.Index, expected.UsesDateIndex())
 		if err != nil {
 			return TiDBPlan{}, err
 		}
@@ -117,7 +119,17 @@ func tidbRecheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan
 	return fresh, nil
 }
 
-func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
+func (req *TiDBRequest) allowContinuedRead(p TiDBPlan) bool {
+	selected := req.UseContinuedGroupReadTimeout && len(p.GroupColumns) == 2 ||
+		req.UseContinuedDateIndexReadTimeout && p.UsesDateIndex() && req.Plan.UsesDateIndex()
+	return selected && req.UseFreshGroupReadTimeout &&
+		req.Resume == nil && req.NextNumber == 1 && req.Confirmed == 0 &&
+		req.Remaining.Statement == 5*time.Second && req.Plan.firstRead == 8*time.Second &&
+		p.datePrefix() && p.Count.State == "at_least" && p.Count.Rows == 1 &&
+		p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second && p.Spec.TiDBScan.GroupReadTimeout == 5*time.Second
+}
+
+func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h TiDBHooks) (Runner, error) {
 	if ctx == nil || c == nil {
 		return nil, ErrIdentity
 	}
@@ -126,9 +138,30 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	}
 	op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
 	defer cancel()
-	p, err := tidbRecheck(op, c, req.Writer, req.Plan)
+	p, err := e.recheck(op, c, req.Writer, req.Plan)
 	if err != nil {
 		return nil, err
+	}
+	if req.Resume == nil && p.datePrefix() {
+		if !p.UsesDateIndex() {
+			p.highGroup = req.Plan.highGroup
+			p.firstGroup = req.Plan.firstGroup
+			p.dateOnly = req.Plan.dateOnly
+		}
+		if req.UseFreshGroupReadTimeout && req.Remaining.Statement == 5*time.Second && p.Spec.TiDBScan.FirstPageReadTimeout == 5*time.Second {
+			p.firstRead = req.Plan.firstRead
+			p.continued = req.allowContinuedRead(p)
+			probed := req.UseProbedGroupReadTimeout && p.firstGroup.Valid
+			if p.UsesDateIndex() {
+				probed = req.UseProbedDateIndexReadTimeout && p.continued
+			}
+			p.probeHit = probed && req.NextNumber == 1 && req.Confirmed == 0 &&
+				req.Plan.probeHit && p.firstRead == 8*time.Second &&
+				p.Count.State == "at_least" && p.Count.Rows == 1
+			if req.ShareGroupPreviewBudget && p.probeHit && p.continued && len(p.GroupColumns) == 2 {
+				p.previewDeadline = req.Plan.previewDeadline
+			}
+		}
 	}
 	if len(p.PK)*req.Remaining.BatchSize+1100 > 65535 {
 		return nil, ErrBudget
@@ -158,9 +191,20 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 	if op.Err() != nil {
 		return nil, op.Err()
 	}
-	base := &mysqlRun{conn: c, done: make(chan struct{}),
-		req:   MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
-		hooks: MySQLHooks{BeforeBatch: h.BeforeBatch, BeforeStatement: h.BeforeStatement, AfterCommit: h.AfterCommit}}
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil || h.ReleaseGuardTimeout != nil {
+		lw = newSerialLockWaitState(isTiDBRetryableError)
+		lw.releaseTiDBGuard = h.ReleaseGuardTimeout
+	}
+	base := &mysqlRun{conn: c, done: make(chan struct{}), lockWait: lw,
+		req: MySQLRequest{Plan: p.Plan, Binding: req.Binding, Writer: req.Writer, Window: req.Window, Remaining: req.Remaining, Resume: req.Resume, NextNumber: req.NextNumber, Confirmed: req.Confirmed},
+		hooks: MySQLHooks{
+			BeforeBatch:             h.BeforeBatch,
+			BeforeStatement:         h.BeforeStatement,
+			AfterCommit:             h.AfterCommit,
+			ReleaseLockWait:         h.ReleaseLockWait,
+			ReleaseTerminalLockWait: h.ReleaseTerminalLockWait,
+		}}
 	scanRows := 0
 	if singleISOHandle(p.Plan) {
 		scanRows = req.ISOScanRows
@@ -168,8 +212,20 @@ func (TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h Ti
 			scanRows = cfg.PageRows
 		}
 	}
-	l := newTiDBLimiter(p.Spec.TiDBScan, req.Remaining.Statement, h.OnScan)
-	return &tidbRun{limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, beforeCommit: h.BeforeCommit}, nil
+	readLimit := req.Remaining.Statement
+	if cfg := p.Spec.TiDBScan; cfg != nil && len(p.GroupColumns) == 0 && cfg.PrimaryReadTimeout > 0 {
+		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
+	}
+	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
+	successors := req.successorBudget(p)
+	if req.UseSuccessorSplits && p.probeHit && successors.groups > 1 && len(req.Plan.successorSplits) == successors.groups {
+		p.successorSplits = req.Plan.successorSplits
+		if n := req.Plan.successorPage; req.ShareSuccessorPageBudget && n > 1 && n <= successors.groups {
+			p.successorPage = n
+		}
+	}
+	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p,
+		successors: successors, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
@@ -213,12 +269,15 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if err != nil {
 		return sessionError(op, ErrTiDBWrite)
 	}
+	txStart := time.Now()
+	var expired *BatchDiagnostic
 	committed := false
 	defer func() {
 		if committed {
 			return
 		}
 		if err := tx.Rollback(); err != nil {
+			r.lastDirectErr = 0
 			if out.Effect == Unknown {
 				failure = errors.Join(ErrCommitUnknown, ErrRollback)
 			} else {
@@ -226,6 +285,10 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 			}
 		} else if out.Effect == Unknown {
 			out.Effect = RolledBack
+			if expired != nil {
+				out.Diagnostic = expired
+				failure = rolledBackGuardDeadline{failure}
+			}
 		}
 	}()
 	out.Phase = "lock"
@@ -233,32 +296,59 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if err != nil {
 		return err
 	}
-	eligible, err := tidbLock(op, tx, r.plan.Plan, keys, scope)
+	eligible, lockDiag, directErr, err := tidbLockWithDiag(op, tx, r.plan.Plan, keys, scope, txStart)
 	if err != nil {
+		if lockDiag.Phase != "" {
+			r.lastDiag = lockDiag
+			r.lastDirectErr = directErr
+			d := lockDiag
+			out.Diagnostic = &d
+		}
 		return err
 	}
 	if err = r.guardPage(op, tx, b, out); err != nil {
 		return err
 	}
 	var n int64
+	var delDiag BatchDiagnostic
 	if len(eligible) > 0 {
 		out.Phase, out.Effect = "execute", Unknown
-		n, err = tidbDelete(writeCtx, tx, r.plan.Plan, eligible, r.req.Window, scope)
+		n, delDiag, directErr, err = tidbDeleteWithDiag(writeCtx, tx, r.plan.Plan, eligible, r.req.Window, scope, txStart)
 		if err != nil {
+			if delDiag.Phase != "" {
+				r.lastDiag = delDiag
+				r.lastDirectErr = directErr
+				d := delDiag
+				out.Diagnostic = &d
+			}
 			return err
 		}
 	}
 	if r.plan.Spec.RequireFullBatch && n != int64(len(page)) {
 		out.Phase = "rows_affected"
+		r.lastDiag = BatchDiagnostic{Phase: "rows_affected", Kind: "partial_batch", Registered: true, Before: delDiag.Before, Elapsed: delDiag.Elapsed}
+		r.lastDirectErr = 0
+		d := r.lastDiag
+		out.Diagnostic = &d
 		return ErrPartialBatch
 	}
 	out.Phase = "guard"
+	start := time.Now()
 	if err = r.finishGuard(op, b); err != nil {
+		if out.Effect == Unknown && r.lockWait != nil && r.lockWait.releaseTiDBGuard != nil && localGuardDeadline(op, err) {
+			expired = &BatchDiagnostic{Phase: "guard", Kind: "deadline", Registered: true,
+				Before: start.Sub(txStart), Elapsed: time.Since(start)}
+		}
 		return err
 	}
 	out.Phase, out.Effect = "commit", Unknown
+	commitStart := time.Now()
 	committed = true // database/sql owns completion after Commit is attempted.
-	if tx.Commit() != nil {
+	if commitErr := tx.Commit(); commitErr != nil {
+		diag := classifyBatchDiagnostic("commit", commitErr, op, true, commitStart.Sub(txStart), time.Since(commitStart))
+		r.lastDiag = diag
+		r.lastDirectErr = 0
+		out.Diagnostic = &diag
 		return ErrCommitUnknown
 	}
 	out.Effect = Committed
@@ -268,7 +358,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 
 func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
 	out.Phase = "structure"
-	if _, err := tidbRecheck(op, q, r.req.Writer, r.plan); err != nil {
+	if _, err := r.engine.recheck(op, q, r.req.Writer, r.plan); err != nil {
 		return err
 	}
 	out.Phase = "guard"

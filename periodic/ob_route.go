@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // OBRoute is a correlation key, never a client incarnation. A zero proxy
@@ -134,14 +135,62 @@ func ReadOBRoute(ctx context.Context, q interface {
 	return OBRoute{}, ErrIdentity
 }
 
+// A deadline can pass before the timer publishes cancellation. Check the
+// absolute deadline between proof queries as well as at acceptance.
+func obProofContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if end, ok := ctx.Deadline(); ok && !time.Now().Before(end) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func obProofWarnings(ctx context.Context, q mysqlQuery, warnings *int) error {
+	if err := obProofContextErr(ctx); err != nil {
+		return err
+	}
+	return q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(warnings)
+}
+
 func readOBTxRoute(ctx context.Context, q *sql.Tx, stage string) (OBRoute, error) {
+	return observeOBTxRoute(ctx, q, stage, &obWriteTrace{})
+}
+
+func observeOBTxRoute(ctx context.Context, q *sql.Tx, stage string, s *obWriteTrace) (OBRoute, error) {
 	var route OBRoute
 	var proxy obNullUint64
 	var count, warnings int
-	if err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy); err != nil || count != 1 || route.Backend == 0 {
+	s.point = "route_read"
+	if err := obProofContextErr(ctx); err != nil {
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
-	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil || warnings != 0 {
+	start := time.Now()
+	err := q.QueryRowContext(ctx, obRouteSQL).Scan(&route.Backend, &count, &proxy)
+	s.routeRead = time.Since(start)
+	if err != nil || count != 1 || route.Backend == 0 {
+		if err == nil {
+			s.reason = "row_count"
+			if route.Backend == 0 && count == 1 {
+				s.reason = "backend_missing"
+			}
+		}
+		return OBRoute{}, obIdentityError(ctx, stage, err)
+	}
+	// A late reply belongs to the read, even when the warnings
+	// probe would also refuse to run on this expired context.
+	if err := obProofContextErr(ctx); err != nil {
+		return OBRoute{}, obIdentityError(ctx, stage, err)
+	}
+	s.point = "route_warnings"
+	start = time.Now()
+	err = obProofWarnings(ctx, q, &warnings)
+	s.warnings = time.Since(start)
+	if err != nil || warnings != 0 {
+		if err == nil {
+			s.reason = "warnings"
+		}
 		return OBRoute{}, obIdentityError(ctx, stage, err)
 	}
 	route.Proxy = uint64(proxy)
@@ -171,27 +220,36 @@ const (
 )
 
 type obTxBinding struct {
-	isolation sql.IsolationLevel
-	backend   uint64
-	txID      uint64
+	observed, expectedState bool
+	marker                  obMarkerProof
+	reason                  string
+	isolation               sql.IsolationLevel
+	backend                 uint64
+	txID                    uint64
 }
 
 // QueryRow would silently accept a second match (including a user variable
 // or a LIKE wildcard match). Require exactly one row and one result set.
 func obBindingRow(ctx context.Context, q mysqlQuery, query string, dest ...any) error {
+	if err := obProofContextErr(ctx); err != nil {
+		return err
+	}
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	if !rows.Next() {
+		if rows.Err() == nil {
+			return errOBBindingRows
+		}
 		return errors.Join(ErrIdentity, rows.Err())
 	}
 	if err = rows.Scan(dest...); err != nil {
 		return err
 	}
 	if rows.Next() || rows.NextResultSet() {
-		return ErrIdentity
+		return errOBBindingRows
 	}
 	return rows.Err()
 }
@@ -203,12 +261,19 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 		return b, err
 	}
 	var warnings int
-	if err := q.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&warnings); err != nil {
+	if err := obProofWarnings(ctx, q, &warnings); err != nil {
 		return b, err
 	}
-	if warnings != 0 || b.backend == 0 {
+	if warnings != 0 {
+		b.reason = "warnings"
 		return b, ErrIdentity
 	}
+	if b.backend == 0 {
+		b.reason = "backend_missing"
+		return b, ErrIdentity
+	}
+	b.observed = obProofContextErr(ctx) == nil
+	b.expectedState = (active && state == "ACTIVE") || (!active && state == "")
 	switch strings.ToUpper(name) {
 	case "READ-COMMITTED":
 		b.isolation = sql.LevelReadCommitted
@@ -217,42 +282,84 @@ func readOBBinding(ctx context.Context, q mysqlQuery, active bool) (obTxBinding,
 	case "SERIALIZABLE":
 		b.isolation = sql.LevelSerializable
 	default:
+		b.reason = "isolation_unsupported"
 		return b, ErrIdentity
 	}
 	want := "0"
 	if active {
-		if b.txID == 0 || state != "ACTIVE" {
+		if b.txID == 0 {
+			b.reason = "tx_missing"
+			return b, ErrIdentity
+		}
+		if state != "ACTIVE" {
+			b.reason = "inactive"
 			return b, ErrIdentity
 		}
 		want = "1"
 	} else if b.txID != 0 || state != "" {
+		b.reason = "not_idle"
 		return b, ErrIdentity
 	}
 
 	// ODP also lists user variables. Only the read-only session system variable is evidence.
-	var variable, value, source, modified, flags string
+	var variable, source, modified, flags string
+	var value sql.NullString
 	if err := obBindingRow(ctx, q, obTxMarkerSQL, &variable, &value, &source, &modified, &flags); err != nil {
 		return b, err
 	}
-	if variable != "ob_proxy_set_trx_executed" || value != want || source != "sys var" ||
-		strings.Join(strings.Fields(flags), " ") != "&& invisible && session_scope && readonly" {
+	flags = strings.Join(strings.Fields(flags), " ")
+	if b.observed && obProofContextErr(ctx) == nil {
+		b.marker = classifyOBMarker(variable, value, source, modified, flags)
+	}
+	if !value.Valid || value.String != want {
+		b.reason = "marker_value"
+		return b, ErrIdentity
+	}
+	if variable != "ob_proxy_set_trx_executed" || source != "sys var" ||
+		flags != "&& invisible && session_scope && readonly" {
+		b.reason = "marker_metadata"
 		return b, ErrIdentity
 	}
 	return b, nil
 }
 
 func obIdleIsolation(ctx context.Context, c *sql.Conn) (sql.IsolationLevel, error) {
-	b, err := readOBBinding(ctx, c, false)
+	return (&obJob{conn: c}).idleIsolation(ctx)
+}
+
+func (j *obJob) idleIsolation(ctx context.Context) (sql.IsolationLevel, error) {
+	b, err := readOBBinding(ctx, j.conn, false)
 	if err != nil {
-		return 0, obIdentityError(ctx, "ob_tx_binding", err)
+		j.proof.observe(b, 0, 0, sql.LevelDefault)
+		return 0, b.failure(ctx, "ob_tx_binding", err)
 	}
 	return b.isolation, nil
 }
 
 func (j *obJob) checkTxBinding(ctx context.Context, backend uint64, stage string) (uint64, error) {
 	b, err := readOBBinding(ctx, j.tx, true)
-	if err != nil || b.isolation != j.isolation || backend != 0 && b.backend != backend || j.txID != 0 && b.txID != j.txID {
-		return 0, obIdentityError(ctx, stage, err)
+	switch {
+	case err != nil:
+	case b.isolation != j.isolation:
+		b.reason = "isolation_changed"
+	case backend != 0 && b.backend != backend:
+		b.reason = "backend_changed"
+	case j.txID != 0 && b.txID != j.txID:
+		b.reason = "tx_changed"
+	}
+	if err != nil || b.reason != "" {
+		j.proof.observe(b, backend, j.txID, j.isolation)
+		switch {
+		case stage == "ob_tx_commit_route":
+			j.bindingPoint = "after_delete"
+		case j.guardEntered:
+			j.bindingPoint = "after_permit"
+		case backend == 0:
+			j.bindingPoint = "after_pin"
+		default:
+			j.bindingPoint = "after_safety"
+		}
+		return 0, b.failure(ctx, stage, err)
 	}
 	j.txID = b.txID
 	return b.backend, nil

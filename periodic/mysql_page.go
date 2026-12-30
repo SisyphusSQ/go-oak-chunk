@@ -508,25 +508,32 @@ func pageKeys(p Plan, page []Cursor) (string, []any, error) {
 }
 
 func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
+	_, _, err := lockPageWithDiag(ctx, tx, p, page, time.Now())
+	return err
+}
+
+func lockPageWithDiag(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, txStart time.Time) (BatchDiagnostic, uint16, error) {
 	clause, keys, err := pageKeys(p, page)
 	if err != nil {
-		return err
+		return BatchDiagnostic{}, 0, err
 	}
 	expected := make(map[string]bool, len(page))
 	for _, c := range page {
 		hash, err := planHash(c.Key)
 		if err != nil {
-			return ErrCandidate
+			return BatchDiagnostic{}, 0, ErrCandidate
 		}
 		expected[hash] = true
 	}
 	if len(expected) != len(page) {
-		return ErrCandidate
+		return BatchDiagnostic{}, 0, ErrCandidate
 	}
+	started := time.Now()
+	before := started.Sub(txStart)
 	query := "SELECT " + p.keyList() + " FROM " + pageTable(p) + " FORCE INDEX (" + quoted(p.Spec.keyIndex()) + ") WHERE " + clause + " LIMIT ? FOR UPDATE"
 	rows, err := tx.QueryContext(ctx, query, append(keys, len(page)+1)...)
 	if err != nil {
-		return ErrStructure
+		return classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), ErrStructure
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -542,26 +549,29 @@ func lockPage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor) error {
 			}
 		}
 		if rows.Scan(dest...) != nil {
-			return ErrStructure
+			return BatchDiagnostic{Phase: "lock", Kind: "structure", Before: before, Elapsed: time.Since(started)}, 0, ErrStructure
 		}
 		if clock >= 0 {
 			t, err := p.readClock(stamp)
 			if err != nil {
-				return ErrStructure
+				return BatchDiagnostic{Phase: "lock", Kind: "structure", Before: before, Elapsed: time.Since(started)}, 0, ErrStructure
 			}
 			rowKey[clock] = []byte(p.clockLiteral(t))
 		}
 		hash, err := planHash(rowKey)
 		if err != nil || !expected[hash] {
-			return ErrStructure
+			return BatchDiagnostic{Phase: "lock", Kind: "structure", Before: before, Elapsed: time.Since(started)}, 0, ErrStructure
 		}
 		delete(expected, hash)
 	}
 	// Concurrent removals are allowed. The caller accounts for actual effects.
-	if rows.Err() != nil || rows.Close() != nil {
-		return ErrStructure
+	if err := rows.Err(); err != nil {
+		return classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), ErrStructure
 	}
-	return nil
+	if err := rows.Close(); err != nil {
+		return classifyBatchDiagnostic("lock", err, ctx, false, before, time.Since(started)), directServerErrorNumber(err), ErrStructure
+	}
+	return BatchDiagnostic{Phase: "lock", Before: before, Elapsed: time.Since(started)}, 0, nil
 }
 
 // Server-side start check covers requests delayed in transport. Round both
@@ -571,31 +581,39 @@ func pageWindowBound(t time.Time) string {
 }
 
 func deletePage(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window) (int64, error) {
+	n, _, _, err := deletePageWithDiag(ctx, tx, p, page, w, time.Now())
+	return n, err
+}
+
+func deletePageWithDiag(ctx context.Context, tx *sql.Tx, p Plan, page []Cursor, w Window, txStart time.Time) (int64, BatchDiagnostic, uint16, error) {
 	clause, args, err := p.mysqlPredicate()
 	if err != nil {
-		return 0, err
+		return 0, BatchDiagnostic{}, 0, err
 	}
 	in, keys, err := pageKeys(p, page)
 	if err != nil {
-		return 0, err
+		return 0, BatchDiagnostic{}, 0, err
 	}
 	query := "DELETE FROM " + pageTable(p) + " WHERE " + clause + " AND " + in
 
 	args = append(args, keys...)
 	if !w.Unlimited {
 		if w.Start.IsZero() || !w.Start.Before(w.End) {
-			return 0, ErrWindow
+			return 0, BatchDiagnostic{}, 0, ErrWindow
 		}
 		query += " AND UTC_TIMESTAMP(6) >= ? AND UTC_TIMESTAMP(6) < ?"
 		args = append(args, pageWindowBound(w.Start), pageWindowBound(w.End))
 	}
+	started := time.Now()
+	before := started.Sub(txStart)
 	result, err := tx.ExecContext(ctx, query+" LIMIT ?", append(args, len(page))...)
+	elapsed := time.Since(started)
 	if err != nil {
-		return 0, ErrWrite
+		return 0, classifyBatchDiagnostic("execute", err, ctx, true, before, elapsed), directServerErrorNumber(err), ErrWrite
 	}
 	n, err := result.RowsAffected()
 	if err != nil || n < 0 || n > int64(len(page)) {
-		return 0, ErrWrite
+		return 0, BatchDiagnostic{Phase: "execute", Kind: "rows_affected", Registered: true, Before: before, Elapsed: elapsed}, 0, ErrWrite
 	}
-	return n, nil
+	return n, BatchDiagnostic{Phase: "execute", Registered: true, Before: before, Elapsed: elapsed}, 0, nil
 }

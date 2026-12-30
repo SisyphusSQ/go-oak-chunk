@@ -1,3 +1,7 @@
+### v3.11.31(20261221)
+
+- OB 独立分区提供可选的事务绑定与预算诊断、连续回执后收集就绪批次及 V1 有界恢复。旧调用者保留一次恢复。启用条件和回执约束见 [OB.md](periodic/OB.md#optional-independent-partition-capabilities-v1)。
+
 ### v3.11.6(20261218)
 
 #### fix

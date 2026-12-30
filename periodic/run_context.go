@@ -59,8 +59,9 @@ func runContexts(parent context.Context, window Window, duration *time.Duration)
 	return ctx, ctx, cancel
 }
 
-// Start both timers together. Registration, execution and the OBProxy route
-// check share the original statement budget, even across a soft stop.
+// Start both timers together. Registration, execution and commit admission
+// share the original statement budget. An opted-in OBProxy rollback proof
+// may finish later under the same hard parent.
 func statementContexts(ctx context.Context, budget time.Duration) (context.Context, context.Context, context.CancelFunc) {
 	parent, ok := ctx.Value(writeParentKey{}).(context.Context)
 	if !ok {

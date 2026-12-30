@@ -39,6 +39,19 @@ func primaryCheckpoint(p Plan, req PrimaryRequest) (PrimaryCursor, error) {
 		saved.Number == 0 && saved.Confirmed != 0 || int64(saved.Number) > saved.Scanned {
 		return PrimaryCursor{}, ErrCursor
 	}
+	if p.Spec.BoundedScan {
+		if saved.High == "" || saved.After == saved.High || saved.After == "" && saved.Number != 0 {
+			return PrimaryCursor{}, ErrCursor
+		}
+		for _, key := range []string{saved.High, saved.After} {
+			if key != "" {
+				if _, err := p.scanArgs(saved.High, key); err != nil {
+					return PrimaryCursor{}, ErrCursor
+				}
+			}
+		}
+		return saved, nil
+	}
 	if _, err := primaryKey(p, saved.High); err != nil {
 		return PrimaryCursor{}, ErrCursor
 	}
@@ -113,8 +126,12 @@ func (PrimaryEngine) newPrimaryRun(ctx context.Context, conn *sql.Conn, req Prim
 	if err := op.Err(); err != nil {
 		return nil, err
 	}
+	var lw *serialLockWaitState
+	if h.ReleaseLockWait != nil || h.ReleaseTerminalLockWait != nil {
+		lw = newSerialLockWaitState(isMySQLRetryableError)
+	}
 	r := &primaryRun{
-		mysqlRun: &mysqlRun{req: req.MySQLRequest, conn: conn, hooks: h.MySQLHooks, done: make(chan struct{})},
+		mysqlRun: &mysqlRun{req: req.MySQLRequest, conn: conn, hooks: h.MySQLHooks, lockWait: lw, done: make(chan struct{})},
 		scan:     req.Scan, cursor: c, save: h.Save, enforce: req.EnforceTotalBudget, yieldAt: req.YieldAt,
 	}
 	r.hooks.AfterCommit = func(ctx context.Context, receipt Receipt) error {
@@ -169,7 +186,7 @@ func (r *primaryRun) precheck(ctx context.Context) error {
 	defer cancel()
 	started := time.Now()
 	if r.cursor.High == "" {
-		high, err := primaryOne(op, r.conn, r.req.Plan, " ORDER BY `id` DESC LIMIT 1")
+		high, err := primaryHigh(op, r.conn, r.req.Plan)
 		if err != nil {
 			return err
 		}
@@ -286,7 +303,19 @@ func (r *primaryRun) writePrimary(ctx context.Context, page []Cursor, b Batch, o
 	}
 	err := r.writeChecked(context.WithValue(ctx, primaryEventKey{}, event), page, b, out, primaryInspect)
 	if err != nil && out.Effect != Unknown && !errors.Is(err, ErrRollback) {
-		return r.releaseIntent(ctx, event, err)
+		if r.willSettleRegisteredLockWait(ctx, *out, err) {
+			// Wait until ReleaseLockWait / ReleaseTerminalLockWait durably closes
+			// the BeforeStatement intent before clearing PrimaryIntent Pending=true.
+			r.afterLockRelease = func(releaseCtx context.Context) error {
+				return r.releaseIntent(releaseCtx, event, nil)
+			}
+			return err
+		}
+		relErr := r.releaseIntent(ctx, event, err)
+		if errors.Is(relErr, ErrPrimaryCheckpoint) {
+			r.lastDirectErr = 0
+		}
+		return relErr
 	}
 	return err
 }

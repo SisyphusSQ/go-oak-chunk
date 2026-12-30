@@ -176,7 +176,7 @@ func TestOBLockWaitBudget(t *testing.T) {
 	cancel()
 	j := obJob{part: "p1", guardEntered: true, effect: RolledBack, phase: "execute", err: ErrWrite, lockWait: true, deleteDiag: OBDeleteDiagnostic{Kind: "server", ErrorNumber: 1205}}
 	j.batch.Number, j.batch.Limit, j.batch.Next.Partition = 2, 600, "p1"
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); candidate == nil || terminal {
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); candidate == nil || terminal {
 		t.Fatal("missing candidate")
 	}
 	r.catalogCheckedAt = time.Now()
@@ -186,6 +186,9 @@ func TestOBLockWaitBudget(t *testing.T) {
 		r.lockWait.limit("p1", 600) != 300 || r.lockWait.limit("p1", 50) != 50 || r.lockWait.limit("p2", 600) != 600 {
 		t.Fatal("backoff, checks or per-partition page ceiling")
 	}
+	if fresh, status, reason := r.backendSafetyStatus(1); fresh || status != "miss" || reason != "lock_wait" {
+		t.Fatal(fresh, status, reason)
+	}
 	for i := 1; i <= 10; i++ {
 		if err = r.afterLockWait(context.Background(), []obJob{{part: "p1", effect: Committed}}); err != nil {
 			t.Fatal(err)
@@ -194,9 +197,13 @@ func TestOBLockWaitBudget(t *testing.T) {
 			t.Fatal("early growth")
 		}
 	}
-	r.lockWait.total = 8
-	if candidate, terminal := r.lockWaitCandidate([]obJob{j}); r.lockWait.limit("p1", 600) != 600 || candidate != nil || terminal {
-		t.Fatal("growth or total cap")
+	r.lockWait.total = 10
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); r.lockWait.limit("p1", 600) != 600 || candidate == nil || terminal {
+		t.Fatal("growth or unbounded total after progress")
+	}
+	r.lockWait.streak = 3
+	if candidate, terminal := r.lockWaitCandidate([]obJob{j}, false); candidate != nil || terminal {
+		t.Fatal("consecutive streak cap")
 	}
 }
 
