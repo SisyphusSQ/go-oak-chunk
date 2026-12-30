@@ -483,6 +483,13 @@ is set when building the page and its context shares the original
 deadline, including time already spent on discovery, EXPLAIN, pacing
 and any narrow date probe. The feature adds no requests or retries.
 
+For a date-leading index, set `TiDBPreview.UseRemainingDateIndexBudget`
+in addition to `ProbeDateIndex` and `UseRemainingGroupBudget`. This
+separate option covers the first full ordered existence check under
+the same verified preview conditions. A clean subset miss still requires
+that full read. Neither a timeout nor an invalid range proves an empty
+table. Cold samples, narrow probes and subsequent pages keep their limits.
+
 ### Strict successors after empty groups
 
 With a fresh grouped date plan, `TiDBRequest.UseSuccessorReadBudget`
@@ -495,7 +502,7 @@ a date-leading index or a shorter statement budget cannot opt in.
 
 Only consecutive acknowledged group ends with zero confirmed rows
 qualify. The preview group count caps the eligible ordinals, never the
-scan. Each lookup still reads the full strict range in order. Any time
+scan. These lookups normally cover the full strict range in order. Any time
 over five seconds, including pacing and EXPLAIN, is charged against the
 shared allowance. Only whole seconds can extend a query. No lookup
 gets more than eight seconds, or an extension beyond the run deadline.
@@ -504,6 +511,23 @@ the time allowed for a page, EXPLAIN, locking read, write or receipt.
 A timeout still leaves the count unavailable. Cold samples, date-only
 indexes, narrow probes, later groups, execution and resume keep their
 original budgets.
+
+A controller can also set `TiDBRequest.UseSuccessorSplits` to use
+fresh boundaries after a positive `ProbeLaterGroup` preview. This
+requires the strict successor budget and a complete, ascending list
+of simple group names from this in-memory plan. The names never
+enter a serialized plan or cursor. Only the observed predecessor with
+the same ordinal and a durable zero-row prefix can use a split.
+
+An ordered seek first checks the open interval between the current
+group and the suggested next group. An intervening value wins.
+Otherwise read the full page at the split, including its original
+date and handle bounds. A vanished split can consume an empty
+acknowledgement. Subsequent seeks still cover newly appearing groups.
+Only an unsuitable EXPLAIN before a read can fall back to an ordinary
+seek. A read error, unexpected result or missing acknowledgement ends
+the attempt. The group cap, shared time allowance and write checks
+stay unchanged. The option defaults to off.
 
 A successful date probe or successor probe leaves the cost of reading
 the whole first group unknown. A controller with enough lease headroom may set
@@ -518,6 +542,16 @@ or a repeated read after a lock conflict cannot use the allowance.
 The option adds no queries or retries. It does not extend the preview,
 EXPLAIN, lock, write, acknowledgement or run deadlines. Cancellation and
 the normal guard checks still apply. A timed-out read ends the attempt.
+
+With sufficient lease headroom, a controller can additionally enable
+`TiDBRequest.ShareGroupPreviewBudget` and `UseContinuedGroupReadTimeout`.
+The same single ordered group read may use fourteen seconds if the
+original verified `UseRemainingGroupBudget` preview has at least two
+seconds left and the run allows it. This extended read also ends no
+later than twelve seconds after the original preview deadline. Planning,
+admission and pacing consume that time. The deadline is private to the
+in-memory plan. A date-leading index cannot use this extension. Both
+budget-sharing options default to off.
 
 For a grouped date prefix, `TiDBPlan.ProgressGroupHint` can retain a split
 after more than one page of confirmed work. Supply a verified plan and

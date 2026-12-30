@@ -76,6 +76,142 @@ func TestTiDBSuccessorBudget(t *testing.T) {
 	}
 }
 
+func TestTiDBFreshSuccessorBoundaries(t *testing.T) {
+	base, _, _ := progressFixture(t)
+	for _, mode := range []string{"valid", "single", "missing first", "different first", "unordered", "ordinal", "unsafe name", "duplicate", "too many"} {
+		t.Run(mode, func(t *testing.T) {
+			p := base
+			cfg := *p.Spec.TiDBScan
+			cfg.MaxGroups = 3
+			p.Spec.TiDBScan = &cfg
+			groups := make([]tidbPosition, 3)
+			for i, name := range []string{"a", "b", "c"} {
+				groups[i].ordinal = i + 1
+				groups[i].fields[0] = sql.NullString{Valid: true, String: name}
+			}
+			p.firstGroup = groups[0].fields[0]
+			switch mode {
+			case "single":
+				groups = groups[:1]
+			case "missing first":
+				p.firstGroup = sql.NullString{}
+			case "different first":
+				p.firstGroup.String = "earlier"
+			case "unordered":
+				groups[2].fields[0].String = "aa"
+			case "ordinal":
+				groups[1].ordinal++
+			case "unsafe name":
+				groups[1].fields[0].String = "b,"
+			case "duplicate":
+				groups[1].fields[0].String = "a"
+			case "too many":
+				cfg.MaxGroups = 2
+			}
+			p.rememberSuccessors(groups)
+			if mode != "valid" {
+				if len(p.successorSplits) != 0 {
+					t.Fatal("kept invalid boundaries")
+				}
+				return
+			}
+			groups[1].fields[0].String = "changed"
+			if len(p.successorSplits) != 3 || p.successorSplits[1].String != "b" {
+				t.Fatal("aliased a boundary")
+			}
+		})
+	}
+}
+
+func TestTiDBSuccessorGap(t *testing.T) {
+	p, _, _ := progressFixture(t)
+	p.successorSplits = []sql.NullString{{String: "a", Valid: true}, {String: "c", Valid: true}, {String: "d", Valid: true}}
+	for _, mode := range []string{"empty", "inserted", "wrong order", "wrong bound", "explain error", "read timeout", "out of range", "equal split", "lower", "released", "changed predecessor", "positive", "short", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			prior := tidbPosition{ordinal: 1}
+			prior.fields[0] = p.successorSplits[0]
+			c := Cursor{Number: 1}
+			var explains, reads, gaps, released int
+			switch mode {
+			case "changed predecessor":
+				prior.fields[0].String = "aa"
+			case "positive":
+				c.Confirmed = 1
+			case "released":
+				released = 1
+			case "short":
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, time.Second)
+				defer stop()
+			case "cancelled":
+				cancel()
+			}
+			conn := newScriptConn(t, &mysqlScript{
+				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+					gap := strings.HasSuffix(q, "WHERE `g` > ? AND `g` < ? ORDER BY `g` LIMIT 1")
+					if len(a) == 0 || a[0].Value != prior.fields[0].String || gap && (len(a) != 2 || a[1].Value != "c") || !gap && (len(a) != 1 || !strings.HasSuffix(q, "WHERE `g` > ? ORDER BY `g` LIMIT 1")) {
+						t.Error("range changed")
+						return nil, ErrCandidate
+					}
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						explains++
+						access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
+						bound := "range:(" + p.groupLiteral(prior.fields[0]) + ",+inf]"
+						if gap {
+							gaps++
+							if mode == "explain error" {
+								return nil, context.DeadlineExceeded
+							}
+							if mode != "wrong bound" {
+								bound = `range:("a","c")`
+							}
+						}
+						return mysqlRows("id,access object,operator info", []driver.Value{"Limit_1", "", "count:1"}, []driver.Value{"IndexRangeScan_2", access, bound + ", keep order:" + strconv.FormatBool(!gap || mode != "wrong order")}), nil
+					}
+					reads++
+					switch mode {
+					case "empty":
+						return mysqlRows("g"), nil
+					case "out of range":
+						return mysqlRows("g", []driver.Value{"d"}), nil
+					case "equal split":
+						return mysqlRows("g", []driver.Value{"c"}), nil
+					case "lower":
+						return mysqlRows("g", []driver.Value{"a"}), nil
+					case "read timeout":
+						return nil, context.DeadlineExceeded
+					}
+					return mysqlRows("g", []driver.Value{"b"}), nil
+				},
+			})
+			r := tidbRun{mysqlRun: &mysqlRun{conn: conn, released: released}, plan: p, limiter: newTiDBLimiter(p.Spec.TiDBScan, 5*time.Second, nil), successors: tidbSuccessorBudget{groups: 3, extra: 3 * time.Second}}
+			pos, err := r.seekNextGroup(ctx, &c, &prior)
+			wantGaps, wantExplains, wantReads := 1, 1, 1
+			want := "b"
+			switch mode {
+			case "empty":
+				want = "c"
+			case "positive", "changed predecessor", "released", "short":
+				wantGaps = 0
+			case "wrong order", "wrong bound":
+				wantExplains = 2
+			case "cancelled":
+				want, wantGaps, wantExplains, wantReads = "", 0, 0, 0
+			case "explain error":
+				want, wantReads = "", 0
+			case "read timeout", "out of range", "equal split", "lower":
+				want = ""
+			}
+			if gaps != wantGaps || reads != wantReads || explains != wantExplains || prior.seekSplit.Valid || prior.seekBudget != 0 ||
+				(err != nil) != (want == "") || (pos == nil) != (want == "") || pos != nil && (pos.fields[0].String != want || pos.ordinal != 2 || pos.seekSplit.Valid || pos.seekBudget != 0) {
+				t.Fatal("unexpected seek", gaps, explains, reads, err)
+			}
+		})
+	}
+}
+
 func TestTiDBSuccessorLimit(t *testing.T) {
 	ctx := context.Background()
 	budget := tidbSuccessorBudget{groups: 6, extra: 3 * time.Second}

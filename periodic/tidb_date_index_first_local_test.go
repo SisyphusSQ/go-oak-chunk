@@ -149,7 +149,14 @@ func TestTiDBDateIndexFirstLocal(t *testing.T) {
 			}
 			probed = true
 			exec("UPDATE events SET dt='2025-01-01 00:00:00' WHERE id<13")
-			miss, full := plan(v, 1), plan(normal, 1)
+			shared := v
+			shared.ExtendFirstGroupSeek, shared.GroupDiscoveryTimeout = true, 10*time.Second
+			shared.UseRemainingGroupBudget, shared.UseRemainingDateIndexBudget = true, true
+			miss, full := plan(shared, 1), plan(normal, 1)
+			plain := plan(v, 1)
+			if !miss.previewDeadline.IsZero() || plain.Digest != miss.Digest || plain.ScanStats.Requests != miss.ScanStats.Requests || miss.firstRead != extra {
+				t.Fatal("preview changed execution eligibility")
+			}
 			if miss.probeHit || full.probeHit || miss.Digest != full.Digest || miss.Count.Rows != 1 || miss.ScanStats.Requests != full.ScanStats.Requests+2 {
 				t.Fatal("empty suffix discarded earlier rows", miss.ScanStats, full.ScanStats)
 			}

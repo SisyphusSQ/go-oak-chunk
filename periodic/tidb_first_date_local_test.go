@@ -27,6 +27,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 	cfg := s.TiDBScan
 	cfg.GroupDatePrefix, cfg.SampleFromHigh = true, true
 	cfg.RequestsPerSec, cfg.FirstPageReadTimeout = 1000, 5*time.Second
+	cfg.GroupReadTimeout = 5 * time.Second
 	v := TiDBPreview{HighReadTimeout: 3 * time.Second, ProbeHighGroup: true, ProbeGroupDate: true, VerifyISO: func(context.Context, TiDBISOCheck) (bool, error) { return true, nil }}
 	plan := func(opts TiDBPreview, capRows int64) TiDBPlan {
 		t.Helper()
@@ -46,7 +47,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		}
 		req := TiDBRequest{Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
 			Window: Window{Unlimited: true}, Plan: p, Writer: writer, Remaining: Limits{BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second}, NextNumber: 1, UseFreshGroupReadTimeout: fresh,
-			UseProbedGroupReadTimeout: true}
+			UseProbedGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, ShareGroupPreviewBudget: true}
 		if one {
 			n := int64(1)
 			req.Remaining.Rows = &n
@@ -57,7 +58,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.(*tidbRun).plan.probeHit != (fresh && p.probeHit) {
+		if r.(*tidbRun).plan.probeHit != (fresh && p.probeHit) || !r.(*tidbRun).plan.previewDeadline.IsZero() != (fresh && !p.previewDeadline.IsZero()) {
 			t.Fatal("wrong execution evidence")
 		}
 		if d := r.(*tidbRun).plan.firstRead; fresh && d != 8*time.Second || !fresh && d != 0 {
@@ -84,7 +85,13 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 	}
 	old.ScanStats.MaxLatency = 250 * time.Millisecond
 	fast.FirstGroup = old.FirstGroupHint(*first.DurableCursor)
-	p := plan(fast, 1)
+	shared := fast
+	shared.ExtendFirstGroupSeek, shared.UseRemainingGroupBudget, shared.GroupDiscoveryTimeout = true, true, 10*time.Second
+	p := plan(shared, 1)
+	plain := plan(fast, 1)
+	if p.previewDeadline.IsZero() || !plain.previewDeadline.IsZero() || p.Digest != plain.Digest || p.ScanStats.Requests != plain.ScanStats.Requests {
+		t.Fatal("preview budget changed the plan")
+	}
 	// The extra execution-plan check is counted. Only the narrow page is read.
 	if p.Digest != normal.Digest || p.Count.State != "at_least" || p.Count.Rows != 1 || p.ScanStats.Requests != normal.ScanStats.Requests+1 || p.ScanStats.Rows != normal.ScanStats.Rows {
 		t.Fatal("probe did not hit", normal.ScanStats, p.ScanStats)
@@ -99,10 +106,10 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 	}
 	raw, err := json.Marshal(p)
 	var copyPlan TiDBPlan
-	if !p.probeHit || normal.probeHit || err != nil || json.Unmarshal(raw, &copyPlan) != nil || copyPlan.firstRead != 0 || copyPlan.firstGroup.Valid || copyPlan.probeHit {
+	if !p.probeHit || normal.probeHit || err != nil || json.Unmarshal(raw, &copyPlan) != nil || copyPlan.firstRead != 0 || copyPlan.firstGroup.Valid || copyPlan.probeHit || !copyPlan.previewDeadline.IsZero() {
 		t.Fatal("serialized transient evidence")
 	}
-	for _, tc := range []string{"serialized", "resume", "short", "off", "no_fresh", "smaller_preview"} {
+	for _, tc := range []string{"serialized", "resume", "short", "off", "no_fresh", "smaller_preview", "no_share", "no_continuation"} {
 		writer, err := engine.Acquire(ctx, c, p.Spec.Target, "lease")
 		if err != nil {
 			t.Fatal(err)
@@ -112,12 +119,18 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 			Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
 			Plan:    p, Writer: writer, Window: Window{Unlimited: true}, NextNumber: 1, UseFreshGroupReadTimeout: true,
 			Remaining:                 Limits{BatchSize: 1, Rows: &zero, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: time.Second},
-			UseProbedGroupReadTimeout: true,
+			UseProbedGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, ShareGroupPreviewBudget: true,
 		}
 		var want time.Duration
 		switch tc {
 		case "off":
 			req.UseProbedGroupReadTimeout = false
+			want = 8 * time.Second
+		case "no_share":
+			req.ShareGroupPreviewBudget = false
+			want = 8 * time.Second
+		case "no_continuation":
+			req.UseContinuedGroupReadTimeout = false
 			want = 8 * time.Second
 		case "no_fresh":
 			req.UseFreshGroupReadTimeout = false
@@ -134,7 +147,7 @@ func TestTiDBFirstDateLocal(t *testing.T) {
 			req.Remaining.Statement = 3 * time.Second
 		}
 		r, err := engine.NewRun(ctx, c, req, newTiDBFixture(t).hooks)
-		if err != nil || r.(*tidbRun).plan.firstRead != want || r.(*tidbRun).plan.probeHit {
+		if err != nil || r.(*tidbRun).plan.firstRead != want || r.(*tidbRun).plan.probeHit != (tc == "no_share" || tc == "no_continuation") || !r.(*tidbRun).plan.previewDeadline.IsZero() {
 			t.Fatal("fresh budget leaked", tc, err)
 		}
 		if out, err := r.Run(ctx); err != nil || out.Batches != 0 {

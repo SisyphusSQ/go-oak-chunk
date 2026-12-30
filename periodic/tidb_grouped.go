@@ -20,6 +20,7 @@ type tidbPosition struct {
 	probeDate      sql.NullString    // positive-only preview probe, never encoded
 	fullPreview    time.Duration     // only the unsplit preview page, never encoded
 	unorderedCount bool              // one fresh existence check only, never encoded
+	seekSplit      sql.NullString    // upper bound of one open gap, never encoded
 	seekBudget     time.Duration     // one strict execution seek, never encoded
 	fields         [4]sql.NullString // group, date, first suffix, second suffix
 	id             []byte
@@ -171,8 +172,8 @@ type tidbProbeSeed struct {
 	prefixOnly bool
 }
 
-// The seed only changes the first non-NULL seek. Query NULL and all
-// strict successors in the usual order, including after a group ends.
+// A seed can bound the first non-NULL seek or one strict successor.
+// Each seek checks the open gap before visiting the split itself.
 func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, prev *tidbPosition, null bool, timeout string, withDate, withHandle bool) (tidbGroupQuery, tidbProbeSeed, error) {
 	col := quoted(p.Prefix[0])
 	fields := col
@@ -191,6 +192,16 @@ func (p TiDBPlan) groupSeek(ctx context.Context, q mysqlQuery, l *tidbLimiter, p
 		pred, lower, args = " IS NULL", "[NULL,", nil
 	} else if prev != nil && prev.fields[0].Valid {
 		pred, lower, args = " > ?", "("+p.groupLiteral(prev.fields[0])+",", []any{p.groupBound(prev.fields[0]).String}
+		if split := p.simpleGroup(prev.seekSplit); !withDate && split.Valid && p.groupOrder(prev.fields[0]) < p.groupOrder(split) {
+			gap := tidbGroupQuery{
+				stmt:  start + pred + " AND " + col + " < ?" + order,
+				args:  []any{args[0], split.String},
+				lower: lower + p.groupLiteral(split) + ")",
+			}
+			if err := gap.explainRange(ctx, q, l, p, true); !errors.Is(err, errTiDBIndexPlan) {
+				return gap, tidbProbeSeed{NullString: split, prefixOnly: true}, err
+			}
+		}
 	} else if first := p.simpleGroup(p.firstGroup); first.Valid && !p.dateOnly {
 		// A previous first group is never a lower bound. Look for every
 		// earlier value, then probe this group and all of its successors.
@@ -526,6 +537,11 @@ func (s tidbGroupQuery) explainScan(ctx context.Context, q mysqlQuery, l *tidbLi
 }
 
 func (p *TiDBPlan) groupPage(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, limit int, preview bool) ([]Cursor, error) {
+	if !preview && p.firstRead > tidbProbedGroupReadLimit {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, p.previewDeadline.Add(tidbProbedGroupReadLimit))
+		defer cancel()
+	}
 	probe := pos.probeDate
 	pos.probeDate = sql.NullString{}
 	query, err := p.groupQuery(pos, limit)
@@ -644,13 +660,15 @@ func (p TiDBPlan) advances(prev, cur tidbPosition) bool {
 	return ok && cmp < 0
 }
 
+const tidbProbedGroupReadLimit = 12 * time.Second
+
 // A probe can hit after a long deleted prefix. The first full read still
 // starts at the very beginning. Spend the allowance at most once, even if
 // a later lock conflict releases the batch without advancing the cursor.
 func (r *tidbRun) groupReadPlan(ctx context.Context, pos tidbPosition) TiDBPlan {
 	p := r.plan
 	r.plan.probeHit = false
-	const budget = 12 * time.Second
+	const budget = tidbProbedGroupReadLimit
 	end, bounded := ctx.Deadline()
 	match := p.firstGroup.Valid && pos.fields[0] == p.firstGroup
 	if p.UsesDateIndex() {
@@ -658,6 +676,14 @@ func (r *tidbRun) groupReadPlan(ctx context.Context, pos tidbPosition) TiDBPlan 
 	}
 	if p.probeHit && pos.ordinal == 1 && pos.id == nil && match && (!bounded || time.Until(end) >= budget) {
 		p.firstRead = budget
+		// A fresh group can only borrow time while the original preview
+		// would still have at least two seconds left. Charge planning and
+		// pacing against the joint deadline in groupPage.
+		const extra = 2 * time.Second
+		if !p.UsesDateIndex() && p.continued && time.Until(p.previewDeadline) >= extra &&
+			(!bounded || time.Until(end) >= budget+extra) {
+			p.firstRead = budget + extra
+		}
 	}
 	return p
 }
