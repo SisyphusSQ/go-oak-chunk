@@ -159,6 +159,9 @@ func validateSpecFor(spec Spec, strategy Strategy) error {
 		off != 0 || !spec.validFraction() || spec.CutoffUTC.Year() < 1000 || spec.CutoffUTC.Year() > 9999 {
 		return ErrPlan
 	}
+	if spec.BoundedScan && (strategy != MySQLPrimary || spec.TiDBScan != nil) {
+		return ErrPlan
+	}
 	if spec.KeyIndex != "" && !sessionIdentifier.MatchString(spec.KeyIndex) {
 		return ErrPlan
 	}
@@ -397,7 +400,15 @@ func planColumnsFor(ctx context.Context, q mysqlQuery, s Spec, extraCols []strin
 		}
 		if rows.Scan(dest...) != nil ||
 			kind != "BASE TABLE" || eng != "InnoDB" || !sessionIdentifier.MatchString(c.Name) ||
-			c.SQLType == "" || !utf8.ValidString(c.SQLType) || !c.bindGeneration(s, expression) {
+			c.SQLType == "" || !utf8.ValidString(c.SQLType) {
+			return nil, ErrStructure
+		}
+		if !c.bindGeneration(s, expression) {
+			// Optional covering prefixes may be generated. Exclude the
+			// index. Mandatory filter columns are still checked below.
+			if s.BoundedScan && slices.Contains(extraCols, c.Name) {
+				continue
+			}
 			return nil, ErrStructure
 		}
 		name := strings.ToLower(c.Name)

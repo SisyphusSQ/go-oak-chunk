@@ -73,7 +73,9 @@ func Observe(ctx context.Context, observer *sql.Conn, old periodic.Prior) (perio
 - 复合键游标保存 PRIMARY 顺序的全部列。续读按时间和去除时间列、等值前缀列后的剩余主键排序，显式索引后缀须依次匹配该序列的开头。按完整主键元组加锁、删除，每批主键参数最多 40000 个。使用可见完整升序 BTREE，时间列前缀须由非空等值固定，能按时间和 PK 顺序推进。拒绝破坏排序的中间列、filesort、临时表、不可证实的访问路径。每次按 (time, PK) 续读，同时间行按原列排序规则处理。
 - 依赖可见的 InnoDB 物理表目录、全局 SELECT 和目标 TRIGGER 权限证据，拒绝部分撤销、删除触发器或可能产生副作用的入站外键。计划采用固定 UTC 截止及最多 10 项 AND 过滤，IN 最多 100 值。计数限定 cap+1，结合 EXPLAIN、服务端时间提示和上下文超时。限匹配条数不保证实际扫描条数。
 - 调用方若要求部分命中回滚时在 Spec 设 RequireFullBatch=true。false 提交真实影响数（含 0），回执确认后按最后候选推进，下一周期重新从头扫描。该选择参与审批摘要。禁止执行时临时切换。
-- 失败时 no_write 表示未发 DELETE，rolled_back 表示已确认回滚。unknown 表示无法确认回滚或提交，冻结且不重放。committed + unconfirmed 表示已提交但回执未确认，只能回读和核对元库。CommittedRows、ConfirmedRows 包含入参水位，Batches 仅计本次明确提交的批数。空读、下一批失败时 Effect 反映当次尝试，以累计水位和 DurableCursor 为准。
+- 失败时 no_write 表示未发 DELETE，rolled_back 表示已确认回滚。unknown 表示无法确认回滚或提交，冻结且不重放。committed + unconfirmed 表示已提交但回执未确认，只能回读和核对元库。CommittedRows、ConfirmedRows 包含入参水位，Batches 仅计本次明确提交的批数，NextNumber 报告下一个未使用的已登记批次号。空读、下一批失败时 Effect 反映当次尝试，以累计水位和 DurableCursor 为准。
+- 目标写事务阶段（`lock`、`execute`、`rows_affected`、`commit`）失败时，`Result.Diagnostic` 返回脱敏后的结构化 `BatchDiagnostic`（仅含阶段、类别、协议错误号、是否已登记及耗时，不含原始 SQL、主键值或驱动文本）。`commit` 失败即使带服务器错误号也始终保持 `Effect=unknown` 且绝不重试。
+- 可选回调 `MySQLHooks.ReleaseLockWait` / `ReleaseTerminalLockWait`（可通过 `SupportsSerialLockWaitRecoveryV1()` 探测）允许在确认回滚的直连 MySQL 瞬时错误（`1205`/`1213`/`3024`）时，先由调用方同步闭合该批预留（`diag.Registered==true` 时写入无游标推进的释放记录并推进 `NextNumber`；`diag.Registered==false` 表示 `lock` 阶段未登记 intent），再执行单批减半与有界退避重读（连续 3 次、单轮总计 12 次熔断；稳定提交 10 批后逐步恢复批量）。任何回调失败、panic、回滚失败或上下文取消均立即中止且不重试。
 - Stop 幂等且仅请求本地取消，Wait 只确认本地退出。用独立连接及持久化的 Prior{Binding: oldBinding, Writers: []periodic.Session{oldWriter}} 验证。只有没有错误且 Proof.State 为 stopped 才具有停止证据。active、inconclusive 均禁止接管。调用方另须证明清单完整、旧 epoch 被封、目标互斥和证据时效，执行接管 CAS。停止证据不能消除未知提交。
 - SDK 不申请凭据、不重连、不自动回退或重试，不修改调用方元库。常规单测使用模拟驱动。如需额外验证，可在装有 mysqld 5.7 的本机执行以下命令。测试仅使用私有临时数据目录和 Unix 套接字，关闭网络监听，不接受外部 DSN。
 

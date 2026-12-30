@@ -105,6 +105,9 @@ const primaryBetween = " WHERE `id` >= ? AND `id` <= ?"
 // A separate admission read, not a DELETE allowance. Never COUNT the entire
 // table in one statement. Cap+1 and the common deadline limit the observation.
 func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c PrimaryCursor, pace *primaryReadPacer) (Count, error) {
+	if p.Spec.BoundedScan {
+		return boundedScanCount(ctx, q, p, cap, c, pace)
+	}
 	result := Count{At: time.Now().UTC(), State: "unavailable"}
 	predicate, filters, err := primaryPredicate(p)
 	if err != nil {
@@ -239,7 +242,7 @@ func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int
 	}()
 	p := r.req.Plan
 	// Hold target metadata across revalidation, sparse seek and segment read.
-	rows, err := tx.QueryContext(op, "SELECT `id` FROM "+pageTable(p)+" LIMIT 0")
+	rows, err := tx.QueryContext(op, "SELECT "+p.keyList()+" FROM "+pageTable(p)+" LIMIT 0")
 	if err != nil || rows.Close() != nil {
 		return PrimaryEvent{}, nil, sessionError(op, ErrStructure)
 	}
@@ -253,17 +256,26 @@ func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int
 	if !matchesPlan(actual, p) {
 		return PrimaryEvent{}, nil, ErrStructure
 	}
-	e, err := primaryRange(op, tx, p, c, r.scan.Span)
-	if err != nil {
-		return PrimaryEvent{}, nil, err
-	}
+	var e PrimaryEvent
 	var page []Cursor
-	if e.Lower != "" {
-		maxVisible := min(int64(limit), r.scan.Rows-c.Scanned, e.SpanRows)
-		page, err = primaryReadPage(op, tx, p, &e, int(maxVisible))
+	if p.Spec.BoundedScan {
+		size := min(r.scan.Span, r.scan.Rows-c.Scanned, int64(limit))
+		e, page, err = boundedScanPage(op, tx, p, c, size)
+	} else {
+		e, err = primaryRange(op, tx, p, c, r.scan.Span)
 		if err != nil {
 			return PrimaryEvent{}, nil, err
 		}
+		if e.Lower != "" {
+			maxVisible := min(int64(limit), r.scan.Rows-c.Scanned, e.SpanRows)
+			page, err = primaryReadPage(op, tx, p, &e, int(maxVisible))
+			if err != nil {
+				return PrimaryEvent{}, nil, err
+			}
+		}
+	}
+	if err != nil {
+		return PrimaryEvent{}, nil, err
 	}
 	if err = r.checkTime(op); err != nil {
 		return PrimaryEvent{}, nil, err

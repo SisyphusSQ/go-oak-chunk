@@ -24,9 +24,28 @@ type obExplainKey struct {
 }
 
 type obRun struct {
-	req   OBRequest
-	conns []*sql.Conn
-	hooks OBHooks
+	grouping        bool
+	burstGrouping   bool
+	eventReception  bool
+	pacing          bool
+	pressure        bool
+	adaptive        bool
+	feedbackTarget  int64
+	deleteBudget    bool
+	queryLimit      time.Duration
+	sqlLoad         obSQLLoad
+	settlingDrain   bool // coordinator only, while joining and settling a drain
+	shareCatalog    bool
+	drainAt         time.Time
+	guardOnly       bool
+	writeDiagnostic OBWriteDiagnosticV1
+	history         obWriteHistory
+	diagnostic      OBPartitionDiagnosticV1
+	diagnosticV2    OBPartitionDiagnosticV2
+	lastCacheClear  string
+	req             OBRequest
+	conns           []*sql.Conn
+	hooks           OBHooks
 	// Shared local lifecycle only. OB never uses a MySQL advisory lock.
 	control          mysqlRun
 	now              func() time.Time
@@ -37,6 +56,8 @@ type obRun struct {
 	lockWait         obLockWaitBudget
 	txLimit          time.Duration
 	refreshedWave    bool
+	recovery         *obRecovery
+	coalesce         bool
 	releaseBudget    func(context.Context, Batch, bool) error
 }
 
@@ -55,13 +76,24 @@ func (r *obRun) catalogCheckDue() bool {
 }
 
 func (r *obRun) backendSafetyFresh(backend uint64) bool {
+	fresh, _, _ := r.backendSafetyStatus(backend)
+	return fresh
+}
+
+func (r *obRun) backendSafetyStatus(backend uint64) (bool, string, string) {
 	if r.req.CatalogRecheckInterval <= 0 || backend == 0 {
-		return false
+		return false, "disabled", "unknown"
 	}
 	r.metaMu.Lock()
 	defer r.metaMu.Unlock()
 	last, ok := r.verifiedBackends[backend]
-	return ok && r.currentTime().Sub(last) < r.req.CatalogRecheckInterval
+	if !ok {
+		return false, "miss", r.lastCacheClear
+	}
+	if r.currentTime().Sub(last) >= r.req.CatalogRecheckInterval {
+		return false, "expired", r.lastCacheClear
+	}
+	return true, "hit", r.lastCacheClear
 }
 
 func (r *obRun) markBackendSafetyVerified(backend uint64) {
@@ -239,7 +271,7 @@ func validateOBStart(ctx context.Context, conns []*sql.Conn, req OBRequest, h OB
 	case h.AfterCommit == nil:
 		return ErrAfterCommit
 	case h.ReleaseAgedBatch != nil && (h.BeforeStatementWave == nil || h.AfterCommitWave == nil ||
-		req.Plan.Spec.Strategy != OBPartition || req.NextNumber != 1 || req.Confirmed != 0 || len(req.Resume) != 0):
+		req.Plan.Spec.Strategy != OBPartition):
 		return ErrBeforeStatement
 	}
 	return obValidate(req)
@@ -323,32 +355,51 @@ func buildOBRun(conns []*sql.Conn, req OBRequest, h OBHooks) (OBRunner, error) {
 }
 
 type obJob struct {
-	waveIDs        map[uint64]bool
-	tx             *sql.Tx
-	writeCtx       context.Context
-	beginRequested time.Time
-	txStarted      time.Time
-	txLimit        time.Duration
-	routeElapsed   time.Duration
-	commitElapsed  time.Duration
-	deleteDiag     OBDeleteDiagnostic
-	commitDiag     OBCommitDiagnostic
-	lockWait       bool
-	isolation      sql.IsolationLevel
-	txID           uint64
-	guardEntered   bool
-	peerStopped    bool
-	structureStage string
-	part           string
-	conn           *sql.Conn
-	writer         Session
-	limit          int
-	page           []Cursor
-	batch          Batch
-	n              int64
-	effect         Effect
-	phase          string
-	err            error
+	receiptOverlap, permitOverlap time.Duration // completed ledger I/O while queued after preparation
+
+	tableLoad          string
+	deleteLoad         string
+	deleteActive       int
+	deleteTable        string
+	prepTiming         *obPrepareTiming
+	trace              obWriteTrace
+	previous, gate     *obDispatchGate
+	remaining, reserve time.Duration
+	bindingPoint       string
+	proof              obBindingProof
+	previousBackend    uint64
+	budgetAt           time.Time
+	waveIDs            map[uint64]bool
+	tx                 *sql.Tx
+	writeCtx           context.Context
+	runCtx             context.Context
+	beginRequested     time.Time
+	txStarted          time.Time
+	txLimit            time.Duration
+	routeProbed        bool
+	commitAttempted    bool
+	routeElapsed       time.Duration
+	commitElapsed      time.Duration
+	deleteStarted      bool
+	deleteDiag         OBDeleteDiagnostic
+	commitDiag         OBCommitDiagnostic
+	lockWait           bool
+	isolation          sql.IsolationLevel
+	txID               uint64
+	guardEntered       bool
+	permitRolledBack   bool
+	peerStopped        bool
+	structureStage     string
+	part               string
+	conn               *sql.Conn
+	writer             Session
+	limit              int
+	page               []Cursor
+	batch              Batch
+	n                  int64
+	effect             Effect
+	phase              string
+	err                error
 }
 
 func (r *obRun) readOBJob(ctx context.Context, j *obJob, after *Cursor) {
@@ -445,8 +496,13 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		err = r.runIndependent(ctx, readCtx, &out)
 		return out, err
 	}
+	paceCtx, stopPace := r.pacingContext(readCtx)
+	defer stopPace()
 	queue := slices.Clone(req.Plan.Partitions)
 	for len(queue) > 0 {
+		if r.drainDue() {
+			return out, r.finishDrain(ctx, readCtx, &out)
+		}
 		if err = r.control.checkTime(ctx); err != nil {
 			return out, err
 		}
@@ -467,6 +523,9 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 		if err = r.control.checkTime(readCtx); err != nil {
 			return out, readStopError(err, r.control.checkTime(ctx))
 		}
+		if r.drainDue() {
+			return out, r.finishDrain(ctx, readCtx, &out)
+		}
 		if err = r.obDispatch(ctx, jobs, &out); err != nil {
 			return out, err
 		}
@@ -484,7 +543,10 @@ func (r *obRun) Run(parent context.Context) (out OBResult, err error) {
 			}
 		}
 		if len(queue) > 0 {
-			if err = pace(readCtx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
+			if err = pace(paceCtx, started, out.CommittedRows-base, req.Remaining.RowsPerSec); err != nil {
+				if err == context.DeadlineExceeded && r.drainDue() {
+					return out, r.finishDrain(ctx, readCtx, &out)
+				}
 				return out, readStopError(err, r.control.checkTime(ctx))
 			}
 		}
@@ -639,7 +701,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
 		// Refuse an outstanding SET TRANSACTION instead of overwriting it.
-		j.isolation, err = obIdleIsolation(op, j.conn)
+		j.isolation, err = j.idleIsolation(op)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
 			return op, cancel, err
@@ -698,7 +760,7 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 		}
 		j.writer.ConnectionID, j.writer.OBRoute = route.Backend, route
 	} else {
-		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit, r)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -799,6 +861,20 @@ func (r *obRun) obAdmit(parent context.Context, j *obJob, blocked *atomic.Bool) 
 	return op, cancel, r.control.checkTime(op)
 }
 
+func (r *obRun) prepareCatalog(parent context.Context, j *obJob) error {
+	j.prepTiming.enter(prepCatalog)
+	ctx, cancel := context.WithTimeout(parent, r.req.Remaining.Statement)
+	defer cancel()
+	if err := r.control.checkTime(ctx); err != nil {
+		return err
+	}
+	if _, stage, err := obCatalogRecheck(ctx, j.conn, &j.writer, r.req.Plan); err != nil {
+		j.phase, j.structureStage = "structure", stage
+		return err
+	}
+	return r.control.checkTime(ctx)
+}
+
 func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (op context.Context, cancel context.CancelFunc, err error) {
 	defer func() {
 		if recover() != nil {
@@ -806,29 +882,19 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		}
 	}()
 	if runCatalog {
-		catalogCtx, catalogCancel := context.WithTimeout(parent, r.req.Remaining.Statement)
-		if err = r.control.checkTime(catalogCtx); err != nil {
-			catalogCancel()
+		if err = r.prepareCatalog(parent, j); err != nil {
 			return nil, nil, err
 		}
-		if _, stage, recheckErr := obCatalogRecheck(catalogCtx, j.conn, &j.writer, r.req.Plan); recheckErr != nil {
-			catalogCancel()
-			j.phase, j.structureStage = "structure", stage
-			return nil, nil, recheckErr
-		}
-		if err = r.control.checkTime(catalogCtx); err != nil {
-			catalogCancel()
-			return nil, nil, err
-		}
-		catalogCancel()
 	}
+	j.runCtx = parent
 	op, j.writeCtx, cancel = statementContexts(parent, r.req.Remaining.Statement)
 	if err = r.control.checkTime(op); err != nil {
 		return op, cancel, err
 	}
 	var opts *sql.TxOptions
 	if j.writer.OBRoute.Proxy != 0 {
-		j.isolation, err = obIdleIsolation(op, j.conn)
+		j.prepTiming.enter(prepIsolation)
+		j.isolation, err = j.idleIsolation(op)
 		if err != nil {
 			j.phase, j.structureStage = "structure", "ob_tx_binding"
 			return op, cancel, err
@@ -838,6 +904,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return op, cancel, err
 		}
 	}
+	j.prepTiming.enter(prepBegin)
 	j.phase = "begin"
 	j.beginRequested = time.Now()
 	txCtx, txCancel := transactionContext(op, r.req.Remaining.Statement)
@@ -853,10 +920,12 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 	j.tx = tx
 	j.txStarted = time.Now()
 	j.phase = "structure"
+	j.prepTiming.enter(prepPin)
 	if err = pinPage(op, tx, r.req.Plan.Plan); err != nil {
 		j.structureStage = "ob_batch_pin"
 		return op, cancel, err
 	}
+	j.prepTiming.enter(prepBinding)
 	var pinned uint64
 	if opts != nil {
 		if pinned, err = j.checkTxBinding(op, 0, "ob_tx_binding"); err != nil {
@@ -880,8 +949,12 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 		j.structureStage = "ob_backend_mismatch"
 		return op, cancel, sessionError(op, ErrIdentity)
 	}
-	if r.req.CatalogRecheckInterval <= 0 || !r.backendSafetyFresh(route.Backend) {
-		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit)
+	fresh, cache, clearReason := r.backendSafetyStatus(route.Backend)
+	j.proof.cache, j.proof.clear = cache, clearReason
+	j.proof.previous = compareOB(j.previousBackend != 0, route.Backend == j.previousBackend)
+	if !fresh {
+		j.prepTiming.enter(prepSession)
+		got, err := obInspectSessionLimits(op, tx, r.req.Plan.Spec.Target, j.writer.Worker, &j.txLimit, r)
 		if err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -899,7 +972,18 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			j.structureStage = "ob_backend_mismatch"
 			return op, cancel, sessionError(op, ErrIdentity)
 		}
-		if _, err = obCheckTableID(op, tx, r.req.Plan.Spec.Target); err != nil {
+		j.prepTiming.enter(prepTable)
+		tableCtx := op
+		if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
+			tableCtx = context.WithValue(op, obStatementKey{}, "table")
+		}
+		if err = func() error {
+			if r.pacing && r.req.OnPhaseTiming != nil {
+				defer r.sqlLoad.trackTable(j)()
+			}
+			_, checkErr := obCheckTableID(tableCtx, tx, r.req.Plan.Spec.Target)
+			return checkErr
+		}(); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
 				j.structureStage = detail.stage
@@ -908,6 +992,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			}
 			return op, cancel, err
 		}
+		j.prepTiming.enter(prepSafety)
 		if err = obCheckSafety(op, tx, j.writer.Target); err != nil {
 			var detail *obIdentityFailure
 			if errors.As(err, &detail) && detail.stage != "" {
@@ -920,6 +1005,7 @@ func (r *obRun) obPrepareTx(parent context.Context, j *obJob, runCatalog bool) (
 			return op, cancel, sessionError(op, err)
 		}
 		if opts != nil {
+			j.prepTiming.enter(prepRecheck)
 			if _, err = j.checkTxBinding(op, pinned, "ob_tx_binding"); err != nil {
 				j.structureStage = "ob_tx_binding"
 				return op, cancel, err
@@ -1101,7 +1187,11 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	// Step 5: Execute DELETE + OBProxy route guard + COMMIT in parallel across all active writers.
 	var blocked atomic.Bool
 	var writeWG sync.WaitGroup
+	var prev *obDispatchGate
 	for idx, j := range active {
+		if r.hooks.ReleaseAgedBatch != nil {
+			prev = j.sequence(prev)
+		}
 		writeWG.Add(1)
 		go func(op context.Context, cancel context.CancelFunc, job *obJob) {
 			defer writeWG.Done()
@@ -1110,7 +1200,7 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 				if recover() != nil {
 					job.err = job.panicFailure()
 				}
-				if job.err != nil && job.err != ErrOBCommitBudget {
+				if job.err != nil && job.err != ErrOBCommitBudget && job.err != errOBDispatchBudget {
 					blocked.Store(true)
 				}
 			}()
@@ -1124,6 +1214,18 @@ func (r *obRun) obDispatchWave(ctx context.Context, jobs []obJob, out *OBResult)
 	}
 	writeWG.Wait()
 	r.observeWrites(jobs)
+	if prefix, aged, age := splitOBDispatch(jobs); len(aged) > 0 {
+		round := obBudgetRound{alreadyRefreshed: r.refreshedWave, forbidLockRetry: true}
+		err := r.obSettleAfter(ctx, prefix, out, nil, &round)
+		if out.Frozen || err != nil && out.Ack != Durable {
+			out.freezeAged(aged)
+			return errors.Join(err, ErrReceipt)
+		}
+		if err = r.ackAgedWave(ctx, aged, age, out, &round, err); err != nil {
+			return err
+		}
+		return r.finishBudget(ctx, round)
+	}
 	return r.obSettle(ctx, jobs, out)
 }
 
@@ -1189,6 +1291,8 @@ func (r *obRun) registerOBWave(ctx context.Context, active []*obJob, earliestDea
 }
 
 func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (err error) {
+	defer j.finishDecision()
+	j.trace.point = "precheck"
 	tx := j.tx
 	j.phase = "structure"
 	body, args, err := obDelete(r.req.Plan, j.part, j.page, r.req.Window)
@@ -1218,8 +1322,13 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return routeErr
 	}
 	if route != j.batch.Writer.OBRoute {
+		j.trace.reason = "route_changed"
 		j.phase, j.structureStage = "structure", "ob_tx_route_changed"
 		return ErrIdentity
+	}
+	j.trace.checked = time.Now()
+	if err = r.dispatchBudget(ctx, j); err != nil {
+		return err
 	}
 	if err = r.control.checkTime(ctx); err != nil {
 		return err
@@ -1228,16 +1337,43 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		j.peerStopped = true
 		return ErrBeforeStatement
 	}
+	deleteCtx := j.writeCtx
+	if r.deleteBudget {
+		var cancel context.CancelFunc
+		body, deleteCtx, cancel = r.boundedDelete(j, body)
+		if cancel == nil {
+			return j.rejectDispatchBudget()
+		}
+		defer cancel()
+	}
+	if j.gate != nil {
+		j.gate.allowed = true
+		close(j.gate.done)
+	}
 	j.phase, j.effect = "execute", Unknown
+	if r.req.IndependentPartitions && r.req.OnPhaseTiming != nil {
+		deleteCtx = context.WithValue(deleteCtx, obStatementKey{}, "delete")
+	}
 	start := time.Now()
-	res, err := tx.ExecContext(j.writeCtx, body, args...)
+	res, err := func() (sql.Result, error) {
+		if r.feedbackTarget > 0 || r.pacing && r.req.OnPhaseTiming != nil {
+			defer r.sqlLoad.trackDelete(j)()
+		}
+		j.deleteStarted = true
+		return tx.ExecContext(deleteCtx, body, args...)
+	}()
 	j.deleteDiag = OBDeleteDiagnostic{Before: start.Sub(j.txStarted), Elapsed: time.Since(start)}
+	// Only our own expired child deadline can cause a budget rollback.
+	// Never convert wrapped errors, cancellation or an early driver timeout.
+	childEnd, bounded := deleteCtx.Deadline()
+	overran := r.deleteBudget && bounded && !time.Now().Before(childEnd)
+	childTimeout := overran && route.Proxy != 0 && err == context.DeadlineExceeded && deleteCtx.Err() == context.DeadlineExceeded
 	if err != nil {
 		var server *mysql.MySQLError
 		// A wrapped or joined error can carry cancellation or another cause.
 		// Only a direct server reply is actionable. Diagnostics are broader.
 		direct, ok := err.(*mysql.MySQLError)
-		j.lockWait = ok && direct != nil && direct.Number == 1205 && ctx.Err() == nil
+		j.lockWait = ok && direct != nil && r.recoverableDeleteNumber(direct.Number) && ctx.Err() == nil
 		switch {
 		case errors.As(err, &server) && server != nil && server.Number != 0:
 			j.deleteDiag.Kind, j.deleteDiag.ErrorNumber = "server", server.Number
@@ -1266,17 +1402,55 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 	}
 	// Even a failed DELETE or RowsAffected call may have changed the
 	// backend. A rollback acknowledgement is evidence only for the
-	// registered transaction. Keep the original operation deadline.
+	// registered transaction. Establish a single proof deadline before
+	// issuing any probe. Only a verified rollback may use the extra time.
+	proofCtx, stopProof := r.rollbackProofContext(j)
+	if stopProof != nil {
+		defer stopProof()
+	}
 	proofStart := time.Now()
 	j.structureStage = "ob_tx_commit_route"
-	after, probeErr := readOBTxRoute(j.writeCtx, tx, "ob_tx_commit_route")
+	j.routeProbed = true
+	after, probeErr := observeOBTxRoute(proofCtx, tx, "ob_tx_commit_route", &j.trace)
 	if probeErr == nil && after != route {
+		j.trace.point = "route_compare"
+		switch {
+		case after.Backend != route.Backend && after.Proxy != route.Proxy:
+			j.trace.reason = "route_changed"
+		case after.Proxy != route.Proxy:
+			j.trace.reason = "proxy_changed"
+		default:
+			j.trace.reason = "backend_changed"
+		}
 		probeErr = ErrIdentity
 	}
 	if probeErr == nil && route.Proxy != 0 {
-		_, probeErr = j.checkTxBinding(j.writeCtx, route.Backend, "ob_tx_commit_route")
+		j.trace.point = "binding"
+		bindingStart := time.Now()
+		_, probeErr = j.checkTxBinding(proofCtx, route.Backend, "ob_tx_commit_route")
+		j.trace.binding = time.Since(bindingStart)
 	}
-	j.routeElapsed = time.Since(proofStart)
+	// A driver may return valid-looking evidence after the last query's
+	// deadline. A soft stop still permits timely proof of rollback,
+	// including after a failed DELETE.
+	if probeErr == nil {
+		j.trace.point = "proof_fence"
+		if cause := obProofContextErr(proofCtx); cause != nil {
+			probeErr = obIdentityError(proofCtx, "ob_tx_commit_route", cause)
+		}
+	}
+	proofEnd := time.Now()
+	j.routeElapsed = proofEnd.Sub(proofStart)
+	j.trace.afterProof = j.timeLeft(ctx, proofEnd, j.txLimit)
+	if end, ok := j.writeCtx.Deadline(); ok {
+		j.trace.hardLeft = end.Sub(proofEnd)
+	}
+	if probeErr != nil && j.trace.reason == "" {
+		j.trace.failure(probeErr)
+	}
+	if probeErr == nil {
+		j.trace.point = "before_commit"
+	}
 	if probeErr == nil {
 		j.structureStage = ""
 	}
@@ -1288,9 +1462,19 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		return errors.Join(err, probeErr, ErrCommitUnknown, j.rollback())
 	}
 
-	if err == nil {
-		err = r.control.checkTime(ctx)
-		if err == nil && !j.canCommit(ctx, time.Now()) {
+	// The original statement timer can expire during either the proof
+	// or ROLLBACK itself. It must still prevent COMMIT. A run deadline,
+	// window closure or cancellation must also prevent a restart.
+	statementExpired := func() bool {
+		return stopProof != nil && obProofContextErr(j.writeCtx) == context.DeadlineExceeded && r.control.checkTime(j.runCtx) == nil
+	}
+	if err == nil || childTimeout {
+		now := time.Now()
+		stop := r.control.checkTime(ctx)
+		if stop != nil && !(stop == context.DeadlineExceeded && statementExpired()) {
+			err = stop
+		} else if stop != nil || overran || !j.canCommit(ctx, now) {
+			j.budgetAt = now
 			err = ErrOBCommitBudget
 		}
 	}
@@ -1298,12 +1482,16 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 		if rb := j.rollback(); rb != nil {
 			return errors.Join(err, ErrCommitUnknown, rb)
 		}
+		if stopProof != nil && !time.Now().Before(j.beginRequested.Add(obGuardedTransactionLimit)) {
+			return errors.Join(err, ErrCommitUnknown, ErrRollback)
+		}
 		j.effect = RolledBack
-		j.lockWait = j.lockWait && ctx.Err() == nil
+		j.lockWait = j.lockWait && (ctx.Err() == nil || statementExpired())
 		return err
 	}
 	j.phase = "commit"
 	commitStart := time.Now()
+	j.commitAttempted = true
 	cause := tx.Commit()
 	j.commitElapsed = time.Since(commitStart)
 	if cause != nil {
@@ -1316,7 +1504,7 @@ func (r *obRun) obWrite(ctx context.Context, j *obJob, blocked *atomic.Bool) (er
 
 func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 	if r.req.OnPhaseTiming != nil {
-		defer r.phaseTimer("receipt")()
+		defer r.receiptTimer()()
 	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
@@ -1334,7 +1522,7 @@ func (r *obRun) obReceipt(ctx context.Context, receipt Receipt) (err error) {
 
 func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err error) {
 	if r.req.OnPhaseTiming != nil {
-		defer r.phaseTimer("receipt")()
+		defer r.receiptTimer()()
 	}
 	op, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.req.Remaining.Receipt)
 	defer cancel()
@@ -1357,12 +1545,16 @@ func (r *obRun) obReceiptWave(ctx context.Context, receipts []Receipt) (err erro
 // Settle known outcomes in issue order. Even a successful later commit
 // cannot make an earlier missing receipt disappear from a durable checkpoint.
 func (r *obRun) obSettle(ctx context.Context, jobs []obJob, out *OBResult) error {
-	return r.obSettleAfter(ctx, jobs, out, nil)
+	round := obBudgetRound{alreadyRefreshed: r.refreshedWave}
+	if err := r.obSettleAfter(ctx, jobs, out, nil, &round); err != nil {
+		return err
+	}
+	return r.finishBudget(ctx, round)
 }
 
 // A previous receipt failure is a durable gap even if later in-flight
 // transactions succeeded. Their callbacks may only record deferred evidence.
-func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, failure error) error {
+func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, failure error, round *obBudgetRound) error {
 	if failure == nil && r.hooks.AfterCommitWave != nil {
 		committed := make([]*obJob, 0, len(jobs))
 		allClean := true
@@ -1412,22 +1604,36 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 		}
 	}
 	peerStopped := false
-	release, terminal := r.lockWaitCandidate(jobs)
+	release, terminal := r.lockWaitCandidate(jobs, round.rollbackMixed)
+	terminal = terminal || round.terminalMixed
+	if round.forbidLockRetry {
+		release, terminal = nil, false
+	}
+	// A classified recovery must settle the complete set in order even
+	// if the caller stops during an acknowledgement. Cancellation gates
+	// the restart, not the durable recording of confirmed rollbacks.
+	settleWaits := release != nil && (terminal || r.pressure)
 	budget := r.budgetCandidate(jobs)
+	terminalBudgetStop := round.alreadyRefreshed && budget != nil
+	// A known stop permits prefix settlement. An unverified route, lost
+	// commit or failed rollback must fence the entire joined writer set.
+	uncertainPeer := slices.ContainsFunc(jobs, func(j obJob) bool {
+		return j.effect == Unknown || errors.Is(j.err, ErrRollback) || errors.Is(j.err, ErrCommitUnknown)
+	})
 	for i := range jobs {
 		j := &jobs[i]
 		if j.effect == "" {
 			continue
 		}
 		ack := NotDue
-		if failure == nil && budget != nil && j.effect == RolledBack {
-			if releaseErr := r.ackBudgetRollback(ctx, j); releaseErr != nil {
+		if failure == nil && !out.Frozen && !uncertainPeer && r.canReleaseBudgetJob(j) {
+			if releaseErr := r.ackBudgetRollback(ctx, j, terminalBudgetStop); releaseErr != nil {
 				j.err = errors.Join(j.err, releaseErr)
 				ack = Unconfirmed
 			} else {
 				continue
 			}
-		} else if failure == nil && (terminal && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
+		} else if failure == nil && (settleWaits && j.effect == RolledBack || j == release && r.control.checkTime(ctx) == nil) {
 			// Acknowledge in issue order. Later peers may only advance their
 			// watermarks when all preceding receipts, including this one, exist.
 			releaseErr := r.releaseLockWait(ctx, j, terminal)
@@ -1494,19 +1700,16 @@ func (r *obRun) obSettleAfter(ctx context.Context, jobs []obJob, out *OBResult, 
 			failure = errors.Join(failure, j.err)
 		}
 	}
-	if budget != nil && failure == nil {
+	if (budget != nil || round.rollbackMixed && !terminal) && failure == nil {
 		out.Effect, out.Ack = RolledBack, Durable
-		if r.refreshedWave {
+		if terminalBudgetStop {
 			out.Phase, out.Last, out.LastReceipt = "execute", &budget.batch, nil
 			return ErrOBCommitBudget
 		}
 		// The first rollback is fully settled. A stop during acknowledgement
 		// or before the next admission must not look like a failed DELETE.
 		out.Phase, out.Last, out.LastReceipt = "", nil, nil
-		if err := r.control.checkTime(ctx); err != nil {
-			return err
-		}
-		r.refreshBudget()
+		round.refresh = true
 		return nil
 	}
 	if terminal && failure == nil {

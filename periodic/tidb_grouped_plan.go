@@ -25,10 +25,12 @@ const tidbGroupSQL = `SELECT s.INDEX_NAME,i.INDEX_ID,s.SEQ_IN_INDEX,s.NON_UNIQUE
  ORDER BY s.INDEX_NAME,s.SEQ_IN_INDEX`
 
 type tidbGroupIndex struct {
-	name    string
-	id      int64
-	columns []TiDBGroupColumn
-	invalid bool
+	name      string
+	id        int64
+	columns   []TiDBGroupColumn
+	invalid   bool
+	leading   bool
+	nonunique int
 }
 
 // Check the actual comparison semantics on the pinned session. A collation
@@ -48,10 +50,11 @@ func tidbGroupOrderCheck(collation string) string {
  AND _%[1]s 0x6109 COLLATE %[2]s < _%[1]s'a!')`, strings.TrimSuffix(collation, "_bin"), collation)
 }
 
-func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string) (bool, error) {
+func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool) (bool, error) {
 	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
 		return false, nil
 	}
+	datePrefix := p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix
 	t := p.Spec.Target
 	rows, err := q.QueryContext(ctx, tidbGroupSQL, t.Schema, t.Table)
 	if err != nil {
@@ -72,13 +75,13 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 			continue
 		}
 		if len(indexes) == 0 || indexes[len(indexes)-1].name != name {
-			indexes = append(indexes, &tidbGroupIndex{name: name, id: id})
+			indexes = append(indexes, &tidbGroupIndex{name: name, id: id, nonunique: nonunique, leading: allowDateIndex && datePrefix && field.String == p.Time.Name})
 		}
 		idx := indexes[len(indexes)-1]
 		col := TiDBGroupColumn{Column: Column{Name: field.String, SQLType: typ.String, Collation: collation.String, MaxBytes: int(width.Int64)}, Nullable: nullable.String == "YES"}
-		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != 1 || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
-			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || planBaseType(col.SQLType) != "varchar" ||
-			col.MaxBytes <= 0 || col.MaxBytes > 3072 ||
+		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != idx.nonunique || (nonunique != 1 && (!idx.leading || nonunique != 0)) || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
+			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || !typ.Valid || typ.String == "" ||
+			((!datePrefix || seq == 1 || seq == 2 && !idx.leading) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
 			(nullable.String != "YES" && nullable.String != "NO") || !extra.Valid || extra.String != "" {
 			idx.invalid = true
 		}
@@ -87,8 +90,24 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 	if rows.Err() != nil || rows.Close() != nil {
 		return false, sessionError(ctx, ErrStructure)
 	}
+	// Keep the original preference for an eligible group/date index.
+	// Both paths consume the same catalog read.
+	var leading *tidbGroupIndex
 	for _, idx := range indexes {
-		if idx.invalid || len(idx.columns) != 4 || idx.columns[1].Column != p.Time {
+		if idx.leading {
+			if leading == nil && !idx.invalid && len(idx.columns) <= 16 && idx.columns[0].Column == p.Time {
+				leading = idx
+			}
+			continue
+		}
+		if idx.invalid || len(idx.columns) < 2 || len(idx.columns) > 16 || (!datePrefix && len(idx.columns) != 4) || idx.columns[1].Column != p.Time {
+			continue
+		}
+		if datePrefix {
+			ok, err := p.bindDatePrefix(ctx, q, idx)
+			if ok || err != nil {
+				return ok, err
+			}
 			continue
 		}
 		names := make([]string, 0, 4)
@@ -119,6 +138,9 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 		p.Shape, err = planHash(p.Shape, "tidb.grouped.v1", idx.name, idx.id, idx.columns)
 		return true, err
 	}
+	if leading != nil {
+		return p.bindDatePrefix(ctx, q, leading)
+	}
 	return false, nil
 }
 
@@ -132,24 +154,32 @@ func (p TiDBPlan) digest() (string, error) {
 var errTiDBIndexPlan = errors.New("periodic: ordered TiDB index range unavailable")
 var errTiDBGroups = errors.New("periodic: TiDB group limit exceeded")
 
+// When probing the high group, obtain the validated column name before
+// reading the ceiling. In both orders the catalog is read only once.
+func (p TiDBPlan) groupCandidate(ctx context.Context, c *sql.Conn, v TiDBPreview) (*TiDBPlan, error) {
+	if p.Spec.TiDBScan.GroupIndex == "" {
+		return nil, nil
+	}
+	ok, err := tidbGroupMetadata(ctx, c, &p, p.Spec.TiDBScan.GroupIndex, v.AllowDateIndex)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &p, nil
+}
+
 // Probe the complete group cardinality before counting, even if the first
 // group alone meets the cap. Only eligibility failures allow a pre-bind
 // fallback. A query failure, identity error or timeout always ends preview.
-func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, prefix int) error {
+func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, capRows int64, preview TiDBPreview, candidate *TiDBPlan) error {
 	cfg := p.Spec.TiDBScan
 	if cfg.GroupIndex != "" {
-		candidate := *p
-		ok, err := tidbGroupMetadata(ctx, c, &candidate, cfg.GroupIndex)
-		if err != nil {
-			return err
-		}
-		if !ok {
+		if candidate == nil {
 			p.Fallback = "index_ineligible"
 		} else {
-			err = candidate.countGroups(ctx, c, l, capRows)
+			err := candidate.countGroups(ctx, c, l, capRows, preview)
 			switch {
 			case err == nil:
-				*p = candidate
+				*p = *candidate
 				return nil
 			case errors.Is(err, errTiDBGroups):
 				p.Fallback = "group_limit"
@@ -167,41 +197,126 @@ func (p *TiDBPlan) chooseScan(ctx context.Context, c *sql.Conn, l *tidbLimiter, 
 		p.Count.State = "exact"
 		return nil
 	}
+	prefix := preview.PrefixRows
 	if prefix == 0 {
 		prefix = cfg.PageRows
 	}
 	return countISOPrefix(ctx, c, p, min(prefix, cfg.PageRows), capRows, l)
 }
 
-func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64) error {
+func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64, preview TiDBPreview) error {
 	if p.HighKey == nil {
 		p.Count.State = "exact"
 		return nil
 	}
-	probe, cancel := context.WithTimeout(ctx, p.Spec.TiDBScan.ProbeTimeout)
+	budget := p.Spec.TiDBScan.ProbeTimeout
+	if preview.GroupDiscoveryTimeout != 0 {
+		budget = preview.GroupDiscoveryTimeout
+	}
+	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	var groups []tidbPosition
-	var previous *tidbPosition
-	for {
-		pos, err := p.nextGroup(probe, q, l, previous)
-		if err != nil {
-			return err
+	groups, done, err := p.previewGroupSet(probe, q, l, capRows, &preview)
+	if done || err != nil {
+		return err
+	}
+	var witness *tidbPosition
+	if len(groups) == 0 {
+		var previous *tidbPosition
+		for {
+			pos, err := p.nextGroup(probe, q, l, previous, &preview, witness)
+			if err != nil {
+				return err
+			}
+			if pos == nil {
+				break
+			}
+			groups = append(groups, *pos)
+			reverse := preview.ReverseProgressTail && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget
+			if reverse && preview.ProbeFirstDate && pos.ordinal == 1 && !pos.lastPreview && preview.FirstGroup != nil &&
+				!preview.FirstGroup.dateOnly && !preview.FirstGroup.progress && len(p.GroupColumns) == 2 {
+				// Move the same narrow date probe ahead of the tail, at most
+				// once. A miss still requires the unrestricted first page.
+				if date := preview.FirstGroup.probeDate(*p, *pos, capRows); date.Valid {
+					preview.ProbeFirstDate = false
+					first := *pos
+					first.probeDate = date
+					page, err := p.previewDateSubset(probe, q, l, first)
+					if err != nil {
+						return err
+					}
+					if len(page) == 1 {
+						hit, err := p.decodePosition(page[0])
+						if err != nil {
+							return err
+						}
+						witness = &hit
+					}
+				}
+			}
+			// After a hit we need cardinality only. Keep the ascending prefix
+			// through the witness for countProgress and its page plan checks.
+			if reverse && witness != nil && witness.id != nil && witness.ordinal == pos.ordinal {
+				complete, err := p.reverseProgressTail(probe, q, l, *witness, preview.FirstGroupReadTimeout)
+				if err != nil {
+					return err
+				}
+				if complete {
+					break
+				}
+			}
+			if pos.ordinal == 1 && capRows == 1 && preview.ProbeProgress && preview.FirstGroup != nil &&
+				preview.FirstGroup.progress && p.firstGroup.Valid && pos.fields[0] == p.firstGroup &&
+				preview.FirstGroup.forPlan(*p) == p.firstGroup && !pos.emptyPreview {
+				if later := preview.FirstGroup.later; reverse && preview.ProbeLaterGroup && !pos.lastPreview &&
+					p.simpleGroup(later).Valid && p.groupOrder(later) > p.groupOrder(pos.fields[0]) {
+					fresh, hit, err := p.discoverLaterGroup(probe, q, l, *pos, later, preview.FirstGroupReadTimeout)
+					if err != nil {
+						return err
+					}
+					if fresh != nil {
+						groups, witness = fresh, hit
+						if hit != nil {
+							p.rememberSuccessors(fresh)
+						}
+						break
+					}
+				}
+				witness = &tidbPosition{}
+			}
+			previous = pos
+			if pos.lastPreview {
+				break
+			}
 		}
-		if pos == nil {
-			break
-		}
-		groups = append(groups, *pos)
-		previous = pos
 	}
 	if probe.Err() != nil {
 		return probe.Err()
 	}
 	cancel()
+	if witness != nil && witness.id != nil {
+		return p.countProgress(ctx, q, l, groups, *witness)
+	}
 	checkedSuccessor := false
 	for _, pos := range groups {
+		// A full group can cross a large deleted prefix even when no rows
+		// remain. Spend only unused preview time on the unrestricted
+		// read. A narrow probe or a later group never gets this allowance.
+		dateIndex := preview.UseRemainingDateIndexBudget && preview.ProbeDateIndex && p.UsesDateIndex()
+		if preview.UseRemainingGroupBudget && capRows == 1 && pos.ordinal == 1 && !pos.emptyPreview && (len(p.GroupColumns) == 2 || dateIndex) {
+			if end, ok := ctx.Deadline(); ok {
+				pos.fullPreview = min(10*time.Second, time.Until(end).Truncate(time.Millisecond))
+			}
+		}
+		if preview.ProbeFirstDate {
+			pos.probeDate = preview.FirstGroup.probeDate(*p, pos, capRows)
+			if len(groups) == 1 && capRows == 1 && preview.UseRemainingGroupBudget {
+				pos.unorderedCount = preview.UnorderedSingleGroupCount && preview.FirstGroup.canCountUnordered(*p, pos) ||
+					preview.UnorderedFirstRangeCount && p.canCountFirstRange(pos, dateIndex)
+			}
+		}
 		for {
 			limit := int(min(int64(l.config.PageRows), capRows-p.Count.Rows))
-			page, err := p.groupPage(ctx, q, l, pos, limit)
+			page, err := p.groupPage(ctx, q, l, pos, limit, true)
 			if err != nil {
 				return err
 			}
@@ -215,7 +330,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 			}
 			// A cap of one can otherwise bind a first-page-only plan.
 			// Test a real successor before allowing the first write.
-			if !checkedSuccessor && (p.Count.Rows == capRows || len(page) < limit) {
+			if !checkedSuccessor && (p.datePrefix() || p.Count.Rows == capRows || len(page) < limit) {
 				continuation, err := p.groupQuery(pos, l.config.PageRows)
 				if err != nil {
 					return err
@@ -225,7 +340,9 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 				}
 			}
 			checkedSuccessor = true
-			if p.Count.Rows == capRows {
+			// A preview cannot delete a page to consume a same-date tie.
+			// A full page therefore proves only a lower bound.
+			if p.Count.Rows == capRows || p.datePrefix() && len(page) == limit {
 				p.Count.State = "at_least"
 				return nil
 			}
@@ -238,32 +355,83 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	return nil
 }
 
-func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountRequest, prefix int) (TiDBPlan, error) {
+// A bounded probe already observed this row inside the fresh high key
+// and before the cutoff. Preserve the page plans up to the hit and check
+// a real continuation. The witness is neither a cursor nor proof that
+// earlier ranges are empty. Execution must read those ranges from scratch.
+func (p *TiDBPlan) countProgress(ctx context.Context, q mysqlQuery, l *tidbLimiter, groups []tidbPosition, hit tidbPosition) error {
+	if hit.ordinal < 1 || hit.ordinal > len(groups) || hit.fields[0] != groups[hit.ordinal-1].fields[0] {
+		return ErrCandidate
+	}
+	for _, pos := range groups[:hit.ordinal] {
+		page, err := p.groupQuery(pos, 1)
+		if err != nil {
+			return err
+		}
+		if err = page.explain(ctx, q, l, *p); err != nil {
+			return err
+		}
+	}
+	row, err := p.decodePosition(hit.cursor())
+	if err != nil {
+		return err
+	}
+	continuation, err := p.groupQuery(row, l.config.PageRows)
+	if err != nil {
+		return err
+	}
+	if err = continuation.explain(ctx, q, l, *p); err != nil {
+		return err
+	}
+	p.Count.State, p.Count.Rows, p.probeHit = "at_least", 1, true
+	if hit.ordinal > 1 && len(p.successorSplits) == len(groups) && p.successorSplits[hit.ordinal-1] == hit.fields[0] {
+		p.successorPage = hit.ordinal
+	}
+	return nil
+}
+
+func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountRequest, preview TiDBPreview, verified bool) (TiDBPlan, error) {
 	if !singleISOHandle(base) {
 		return TiDBPlan{}, ErrPlan
 	}
 	l := newTiDBLimiter(base.Spec.TiDBScan, min(count.Timeout, 3*time.Second), nil)
 	p := TiDBPlan{Plan: base, ScanStats: &l.stats}
 	p.Count = Count{At: time.Now().UTC(), State: "unavailable"}
-	err := l.do(ctx, false, func(op context.Context) (int, error) {
-		return tidbSampleISO(op, c, base)
-	})
-	if err != nil {
+	var candidate *TiDBPlan
+	var err error
+	var group string
+	if preview.ProbeHighGroup {
+		candidate, err = p.groupCandidate(ctx, c, preview)
+		if err != nil {
+			return p, err
+		}
+		if candidate != nil && len(candidate.GroupColumns) == 2 {
+			group = candidate.GroupColumns[0].Name
+		}
+	}
+	if err = preview.bounds(ctx, c, &p, l, verified, group); err != nil {
 		return p, err
 	}
-	err = l.do(ctx, false, func(op context.Context) (int, error) {
-		high, err := tidbHigh(op, c, base)
-		if err != nil {
-			return 0, err
+	if !preview.ProbeHighGroup {
+		candidate, err = p.groupCandidate(ctx, c, preview)
+	} else if candidate != nil {
+		candidate.HighKey, candidate.highGroup = p.HighKey, p.highGroup
+		if verified && group != "" && len(p.HighKey) == 1 {
+			candidate.firstGroup = preview.FirstGroup.forPlan(*candidate)
+			candidate.dateOnly = candidate.firstGroup.Valid && preview.FirstGroup.dateOnly
 		}
-		p.HighKey = high
-		if high == nil {
-			return 0, nil
+		p.highGroup = sql.NullString{}
+	}
+	if candidate != nil && (len(candidate.GroupColumns) == 2 || preview.ProbeDateIndex && candidate.UsesDateIndex()) {
+		candidate.firstRead = preview.FirstGroupReadTimeout
+		if !verified && candidate.UsesDateIndex() {
+			preview.FirstGroup = nil
 		}
-		return 1, nil
-	})
+	}
 	if err == nil {
-		err = p.chooseScan(ctx, c, l, count.Cap, prefix)
+		preview.UseRemainingGroupBudget = verified && preview.UseRemainingGroupBudget
+		preview.UnorderedFirstRangeCount = verified && preview.UnorderedFirstRangeCount
+		err = p.chooseScan(ctx, c, l, count.Cap, preview, candidate)
 	}
 	if err != nil || ctx.Err() != nil {
 		p.Count.State = "unavailable"
@@ -271,6 +439,11 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 			err = sessionError(ctx, ErrCount)
 		}
 		return p, err
+	}
+	// Keep only the local deadline of a verified, positive one-row
+	// preview. A persisted plan cannot donate unused time to execution.
+	if verified && preview.UseRemainingGroupBudget && p.probeHit && len(p.GroupColumns) == 2 && p.firstGroup.Valid {
+		p.previewDeadline, _ = ctx.Deadline()
 	}
 	p.Digest, err = p.digest()
 	return p, err

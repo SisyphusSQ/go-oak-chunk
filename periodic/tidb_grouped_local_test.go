@@ -23,6 +23,11 @@ import (
 // Start our own local, disposable TiDB. Never accept a server address or DSN.
 func isolatedTiDB(t *testing.T) (*sql.Conn, *sql.DB) {
 	t.Helper()
+	return startIsolatedTiDB(t, false)
+}
+
+func startIsolatedTiDB(t *testing.T, clusterViews bool) (*sql.Conn, *sql.DB) {
+	t.Helper()
 	binary := os.Getenv("GOC_TEST_TIDB_BINARY")
 	if binary == "" {
 		t.Skip("set GOC_TEST_TIDB_BINARY to a local tidb-server binary")
@@ -37,9 +42,22 @@ func isolatedTiDB(t *testing.T) (*sql.Conn, *sql.DB) {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
 	socket := filepath.Join(dir, "test.sock")
-	cmd := exec.Command(binary, "--store=unistore", "--host=127.0.0.1", "--status-host=127.0.0.1", "--report-status=false", fmt.Sprintf("-P=%d", port), "--socket="+socket, "--path="+filepath.Join(dir, "data"), "--temp-dir="+filepath.Join(dir, "temp"), "--metrics-interval=0", "-L", "error")
+	args := []string{"--store=unistore", "--host=127.0.0.1", "--status-host=127.0.0.1", fmt.Sprintf("-P=%d", port), "--socket=" + socket, "--path=" + filepath.Join(dir, "data"), "--temp-dir=" + filepath.Join(dir, "temp"), "--metrics-interval=0", "-L", "error"}
+	if clusterViews {
+		// CLUSTER_PROCESSLIST and CLUSTER_TIDB_TRX need a reachable status server.
+		status, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			listener.Close()
+			t.Fatal(err)
+		}
+		args = append(args, "--advertise-address=127.0.0.1", fmt.Sprintf("--status=%d", status.Addr().(*net.TCPAddr).Port))
+		status.Close()
+	} else {
+		args = append(args, "--report-status=false")
+	}
+	listener.Close()
+	cmd := exec.Command(binary, args...)
 	cmd.Dir = dir
 	if err = cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -331,7 +349,7 @@ func TestTiDBGroupedLocalSparse(t *testing.T) {
 		t.Fatal("late page scanned", scanned)
 	}
 	t.Logf("EXPLAIN ANALYZE dense page after 50000, limit 500, IndexRangeScan actRows=%d", scanned)
-	page, err := dense.groupPage(ctx, c, newTiDBLimiter(spec.TiDBScan, 3*time.Second, nil), pos, 500)
+	page, err := dense.groupPage(ctx, c, newTiDBLimiter(spec.TiDBScan, 3*time.Second, nil), pos, 500, false)
 	if err != nil || len(page) != 500 || string(page[0].Key[5]) != "50001" || string(page[499].Key[5]) != "50500" {
 		t.Fatal("wrong dense page", err)
 	}

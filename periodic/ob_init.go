@@ -13,6 +13,7 @@ import (
 // Only NewBoundRun can construct this evidence. A phase label or an arbitrary
 // wrapped error cannot establish that all the probes have joined and rolled back.
 type obInitFailure struct {
+	binding string
 	stage   string
 	writer  int
 	number  uint16
@@ -138,7 +139,7 @@ func probeOBWriter(parent context.Context, c *sql.Conn, w *Session, plan OBPlan,
 		f := &obInitFailure{stage: stage, writer: slot, cause: err, closed: closed}
 		var detail *obIdentityFailure
 		if errors.As(err, &detail) {
-			f.stage, f.number = detail.stage, detail.number
+			f.stage, f.number, f.binding = detail.stage, detail.number, detail.binding
 		}
 		// Only an explicit server OB_TIMEOUT from a metadata SELECT is
 		// retryable. The first rollback must be confirmed. Share the deadline.
