@@ -104,6 +104,9 @@ func (p TiDBPlan) dateIndexPage(pos tidbPosition, limit int, high any, ordered b
 	floor, pred := "-inf", ""
 	var args []any
 	start := pos.probeDate
+	if w := p.DateWindow; w != nil {
+		start = sql.NullString{String: w.Start, Valid: w.Start != ""}
+	}
 	if pos.id != nil {
 		start = pos.fields[1]
 	}
@@ -113,6 +116,9 @@ func (p TiDBPlan) dateIndexPage(pos tidbPosition, limit int, high any, ordered b
 		floor = strconv.Quote(start.String)
 	}
 	cutoff := tidbCutoff(p.Plan)
+	if w := p.DateWindow; w != nil {
+		cutoff = w.Before
+	}
 	pred += date + " < ? AND " + id + " <= ?"
 	args = append(args, cutoff, high, int64(limit))
 	order := ""

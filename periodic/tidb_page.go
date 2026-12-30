@@ -335,7 +335,7 @@ func (p TiDBPlan) lockScope(page []Cursor) ([]Cursor, tidbScope, error) {
 	if p.UsesDateIndex() {
 		// The date is re-evaluated on the locked PRIMARY row. There is
 		// no independently mutable grouping column in this plan.
-		return keys, tidbScope{}, nil
+		return keys, tidbScope{window: p.DateWindow}, nil
 	}
 	pred, args := groupComparison(p.Prefix[0], group, false)
 	return keys, tidbScope{clause: " AND " + pred, args: args, window: p.DateWindow}, nil

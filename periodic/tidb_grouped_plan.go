@@ -225,7 +225,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	}
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	rotate := preview.History != nil && capRows == 1 && p.datePrefix() && len(p.GroupColumns) == 2 && !p.UsesDateIndex() && tidbISO(p.Plan) && len(p.Spec.Filters) == 0
+	rotate := preview.History != nil && capRows == 1 && p.datePrefix() && (len(p.GroupColumns) == 2 || p.UsesDateIndex()) && tidbISO(p.Plan) && len(p.Spec.Filters) == 0
 	groups, done, err := p.previewGroupSet(probe, q, l, capRows, &preview)
 	if done || err != nil {
 		return err
@@ -445,7 +445,7 @@ func planTiDBScan(ctx context.Context, c *sql.Conn, base Plan, count CountReques
 		}
 		p.highGroup = sql.NullString{}
 	}
-	if candidate != nil && (len(candidate.GroupColumns) == 2 || preview.ProbeDateIndex && candidate.UsesDateIndex()) {
+	if candidate != nil && (len(candidate.GroupColumns) == 2 || (preview.ProbeDateIndex || preview.History != nil) && candidate.UsesDateIndex()) {
 		candidate.firstRead = preview.FirstGroupReadTimeout
 		if !verified && candidate.UsesDateIndex() {
 			preview.FirstGroup = nil

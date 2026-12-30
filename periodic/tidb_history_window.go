@@ -26,7 +26,7 @@ func (w TiDBDateWindow) contains(date string) bool {
 }
 
 func (w TiDBDateWindow) valid(p TiDBPlan) bool {
-	if !p.datePrefix() || p.UsesDateIndex() || len(p.GroupColumns) != 2 || !tidbISO(p.Plan) || len(p.Spec.Filters) != 0 ||
+	if !p.datePrefix() || (!p.UsesDateIndex() && len(p.GroupColumns) != 2) || !tidbISO(p.Plan) || len(p.Spec.Filters) != 0 ||
 		w.Before > tidbCutoff(p.Plan) || w.Start >= w.Before || w.Next.Before > tidbCutoff(p.Plan) {
 		return false
 	}

@@ -319,3 +319,244 @@ func TestHistoryDenseLocal(t *testing.T) {
 		previous = stats.Requests
 	}
 }
+
+func TestHistoryDateIndexWindowValidation(t *testing.T) {
+	p := dateFixture(t)
+	p.Index, p.Prefix = "by_time", []string{"ts"}
+	p.GroupColumns = []TiDBGroupColumn{{Column: p.Time}}
+	p.HighKey = [][]byte{[]byte("99999")}
+	if !p.UsesDateIndex() {
+		t.Fatal("expected date index plan")
+	}
+	cutoff := tidbCutoff(p.Plan)
+	cut, err := time.Parse(time.DateOnly, cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevDay := cut.AddDate(0, 0, -1).Format(time.DateOnly)
+	nextDay := cut.AddDate(0, 0, 1).Format(time.DateOnly)
+	hot := TiDBDateWindow{Start: prevDay, Before: cutoff}
+	if !hot.valid(p) {
+		t.Fatal("expected valid hot window on date index")
+	}
+	coldOpen := TiDBDateWindow{Start: "", Before: "2025-12-01"}
+	if !coldOpen.valid(p) {
+		t.Fatal("expected valid open-ended cold window on date index")
+	}
+	for name, bad := range map[string]TiDBDateWindow{
+		"after-cutoff": {Start: cutoff, Before: nextDay},
+		"inverted":     {Start: cutoff, Before: cutoff},
+		"bad-next":     {Start: "2025-12-01", Before: "2025-12-15", Next: TiDBHistory{Before: nextDay}},
+	} {
+		if bad.valid(p) {
+			t.Fatalf("%s unexpectedly accepted", name)
+		}
+	}
+	withFilter := p
+	withFilter.Spec.Filters = []Filter{{Field: "x", Op: "=", ValueType: "int", Values: []string{"1"}}}
+	if hot.valid(withFilter) {
+		t.Fatal("filtered date index must not accept DateWindow")
+	}
+
+	p.DateWindow = &hot
+	q := p.dateIndexPage(tidbPosition{ordinal: 1}, 500, int64(99999), true)
+	if !strings.Contains(q.stmt, "`ts` >= ? AND `ts` < ? AND `id` <= ? ORDER BY `ts` LIMIT ?") || q.lower != `["`+prevDay+`","`+cutoff+`")` {
+		t.Fatalf("unexpected bounded query: %s lower=%s", q.stmt, q.lower)
+	}
+	p.DateWindow = &coldOpen
+	qOpen := p.dateIndexPage(tidbPosition{ordinal: 1}, 500, int64(99999), true)
+	if strings.Contains(qOpen.stmt, "`ts` >= ?") || qOpen.lower != `[-inf,"2025-12-01")` {
+		t.Fatalf("unexpected open query: %s lower=%s", qOpen.stmt, qOpen.lower)
+	}
+
+	p.DateWindow = &hot
+	pos := tidbPosition{ordinal: 1, id: []byte("10")}
+	pos.fields[1] = sql.NullString{String: prevDay, Valid: true}
+	_, scope, err := p.lockScope([]Cursor{pos.cursor()})
+	if err != nil || scope.window != p.DateWindow {
+		t.Fatalf("expected lockScope to propagate DateWindow, err=%v scope=%+v", err, scope)
+	}
+	outPos := tidbPosition{ordinal: 1, id: []byte("11")}
+	outPos.fields[1] = sql.NullString{String: "2025-12-01", Valid: true}
+	if _, _, err := p.lockScope([]Cursor{outPos.cursor()}); !errors.Is(err, ErrCandidate) {
+		t.Fatalf("expected out-of-window cursor rejection, got %v", err)
+	}
+}
+
+func TestHistoryDateIndexWindowLocal(t *testing.T) {
+	c, db := isolatedTiDB(t)
+	ctx := context.Background()
+	e := TiDBEngine{CompactChecks: true}
+	exec := func(s string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED, dt VARCHAR(32), x INT, KEY by_time(dt, x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	exec("INSERT INTO events VALUES (1,'2025-12-02',1),(2,'2026-01-02',2),(3,NULL,3)")
+	for i := 4; i <= 27; i++ {
+		exec("INSERT INTO events VALUES (" + strconv.Itoa(i) + ",'2026-01-01'," + strconv.Itoa(i) + ")")
+	}
+	spec := groupSpec()
+	cfg := spec.TiDBScan
+	cfg.GroupDatePrefix, cfg.SampleFromHigh = true, true
+	cfg.FirstPageReadTimeout, cfg.GroupReadTimeout = 5*time.Second, 5*time.Second
+	cfg.RequestsPerSec = 1000
+	history := TiDBHistory{}
+	preview := TiDBPreview{
+		History:               &history,
+		HighReadTimeout:       3 * time.Second,
+		ProbeHighGroup:        true,
+		ProbeGroupDate:        true,
+		AllowDateIndex:        true,
+		ProbeDateIndex:        true,
+		ProbeFirstDate:        true,
+		FirstGroupReadTimeout: 8 * time.Second,
+		VerifyISO:             func(context.Context, TiDBISOCheck) (bool, error) { return true, nil },
+	}
+	interrupt := true
+	driftOnce := true
+	run := func() int64 {
+		t.Helper()
+		p, err := e.PlanWithPreview(ctx, c, spec, CountRequest{Cap: 1, Timeout: 10 * time.Second}, preview)
+		if err != nil || !p.UsesDateIndex() || p.Index != "by_time" || p.DateWindow == nil || p.Fallback != "" {
+			t.Fatal("plan", err, p.Index, p.UsesDateIndex(), p.Fallback, p.Count)
+		}
+		history = p.DateWindow.Next
+		if p.Count.State == "window_empty" {
+			return 0
+		}
+		raw, _ := json.Marshal(p)
+		var cloned TiDBPlan
+		if err = json.Unmarshal(raw, &cloned); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := cloned.digest(); err != nil || d != p.Digest {
+			t.Fatal("lost window", err)
+		}
+		cloned.DateWindow.Before = "2027-01-01"
+		if _, err := cloned.digest(); err == nil {
+			t.Fatal("unbounded plan")
+		}
+		writer, err := e.Acquire(ctx, c, p.Spec.Target, "local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		quota := int64(1000)
+		req := TiDBRequest{
+			Plan: p, Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
+			Writer: writer, NextNumber: 1, Window: Window{Unlimited: true},
+			Remaining:                        Limits{Rows: &quota, BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: 10 * time.Second},
+			UseFreshGroupReadTimeout:         true,
+			UseContinuedDateIndexReadTimeout: true,
+			UseDateReadAhead:                 true,
+			CombineDateChecks:                true,
+		}
+		f := newTiDBFixture(t)
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		beforeBatch := f.hooks.BeforeBatch
+		if driftOnce {
+			// Move row id=4 out of the approved hot window after candidate read
+			// and before FOR UPDATE locks it. The row remains expired (< cutoff)
+			// but outside DateWindow, so the hot run must skip it and leave it
+			// for the cold sweep.
+			f.hooks.BeforeBatch = func(op context.Context, b Batch) error {
+				if driftOnce && b.Number == 1 {
+					driftOnce = false
+					if _, err := db.ExecContext(op, "UPDATE events SET dt='2025-12-05' WHERE id=4"); err != nil {
+						return err
+					}
+				}
+				return beforeBatch(op, b)
+			}
+		}
+		ack := f.hooks.AfterCommit
+		if interrupt {
+			f.hooks.AfterCommit = func(op context.Context, rc Receipt) error {
+				if err := ack(op, rc); err != nil {
+					return err
+				}
+				if rc.Number == 2 {
+					cancel()
+				}
+				return nil
+			}
+		}
+		runner, err := e.NewRun(ctx, c, req, f.hooks)
+		if err != nil {
+			t.Fatal("new", err)
+		}
+		result, err := runner.Run(runCtx)
+		if interrupt {
+			interrupt = false
+			if err == nil || result.ConfirmedRows != 3 || result.DurableCursor == nil || result.DurableCursor.Number != 2 || result.Effect == Unknown {
+				t.Fatal("stop", err, result)
+			}
+			var drifted string
+			if err := db.QueryRowContext(ctx, "SELECT dt FROM events WHERE id=4").Scan(&drifted); err != nil || drifted != "2025-12-05" {
+				t.Fatal("row moved outside DateWindow was deleted or missing", drifted, err)
+			}
+			req.Confirmed, req.NextNumber, req.Resume = result.ConfirmedRows, 3, result.DurableCursor
+			req.UseFreshGroupReadTimeout, req.UseContinuedDateIndexReadTimeout, req.UseDateReadAhead, req.CombineDateChecks = false, false, false, false
+			quota -= result.ConfirmedRows
+			req.Binding.Epoch++
+			var data []byte
+			data, err = json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resume TiDBRequest
+			if err = json.Unmarshal(data, &resume); err != nil {
+				t.Fatal(err)
+			}
+			if err = e.Release(ctx, c, writer); err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxIdleConns(0)
+			if err = c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c, err = db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+			resume.Writer, err = e.Acquire(ctx, c, p.Spec.Target, "next-local")
+			if err != nil || resume.Writer.ConnectionID == writer.ConnectionID {
+				t.Fatal("acquire", err)
+			}
+			f.hooks.AfterCommit = ack
+			f.hooks.BeforeBatch = beforeBatch
+			runner, err = e.NewRun(ctx, c, resume, f.hooks)
+			if err != nil {
+				t.Fatal("resume", err)
+			}
+			result, err = runner.Run(ctx)
+		}
+		if err != nil || result.Reason != oak.ControlledExhausted || result.ConfirmedRows != result.CommittedRows {
+			t.Fatal(result.Reason, result.Phase, err)
+		}
+		return result.ConfirmedRows
+	}
+	if n := run(); n != 23 {
+		t.Fatal("hot", n)
+	}
+	if n := run(); n != 0 {
+		t.Fatal("cold", n)
+	}
+	exec("INSERT INTO events VALUES (99,'2025-12-31',1)")
+	var deleted int64
+	for i := 0; i < 120 && deleted != 3; i++ {
+		deleted += run()
+	}
+	var got string
+	if err := c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&got); err != nil || got != "2,3" || deleted != 3 {
+		t.Fatal(got, deleted, err)
+	}
+	exec("ALTER TABLE events DROP INDEX by_time")
+	if _, err := e.PlanWithPreview(ctx, c, spec, CountRequest{Cap: 1, Timeout: 10 * time.Second}, preview); !errors.Is(err, ErrPlan) {
+		t.Fatal("lost index allowed primary fallback", err)
+	}
+}
