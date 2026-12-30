@@ -506,11 +506,8 @@ scan. These lookups normally cover the full strict range in order. Any time
 over five seconds, including pacing and EXPLAIN, is charged against the
 shared allowance. Only whole seconds can extend a query. No lookup
 gets more than eight seconds, or an extension beyond the run deadline.
-The option does not retry or skip a group, change a cursor, or extend
+This option alone does not retry or skip a group, change a cursor, or extend
 the time allowed for a page, EXPLAIN, locking read, write or receipt.
-A timeout still leaves the count unavailable. Cold samples, date-only
-indexes, narrow probes, later groups, execution and resume keep their
-original budgets.
 
 A controller can also set `TiDBRequest.UseSuccessorSplits` to use
 fresh boundaries after a positive `ProbeLaterGroup` preview. This
@@ -528,6 +525,21 @@ Only an unsuitable EXPLAIN before a read can fall back to an ordinary
 seek. A read error, unexpected result or missing acknowledgement ends
 the attempt. The group cap, shared time allowance and write checks
 stay unchanged. The option defaults to off.
+
+With `UseSuccessorSplits` enabled, `TiDBRequest.ShareSuccessorPageBudget`
+can spend the remaining whole seconds of that same allowance on one
+ordered read. The fresh preview must have found an eligible row in this
+later group. Execution must reach the same group at the same ordinal
+through matching strict seeks and acknowledged empty groups. The page
+starts at the beginning of the group with its original cutoff and high
+key. Pacing and plan checks count against the page deadline. Each
+EXPLAIN retains its own five-second ceiling.
+
+This option defaults to off. It adds no queries or retries. A changed
+boundary, a positive receipt, a released batch, a short deadline or a
+restored plan cannot extend the page. Continuations, locking reads,
+deletes and receipts keep their existing limits. No page can take
+more than eight seconds from this allowance.
 
 A successful date probe or successor probe leaves the cost of reading
 the whole first group unknown. A controller with enough lease headroom may set

@@ -121,6 +121,9 @@ func (p TiDBPlan) firstPageReadTimeout(pos tidbPosition) time.Duration {
 			return p.firstRead
 		}
 		if !p.UsesDateIndex() {
+			if pos.ordinal > 1 && p.continued && pos.pageBudget > 5*time.Second && pos.pageBudget <= 8*time.Second {
+				return pos.pageBudget
+			}
 			return p.Spec.TiDBScan.FirstPageReadTimeout
 		}
 	}

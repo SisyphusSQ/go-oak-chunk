@@ -378,6 +378,9 @@ func (p *TiDBPlan) countProgress(ctx context.Context, q mysqlQuery, l *tidbLimit
 		return err
 	}
 	p.Count.State, p.Count.Rows, p.probeHit = "at_least", 1, true
+	if hit.ordinal > 1 && len(p.successorSplits) == len(groups) && p.successorSplits[hit.ordinal-1] == hit.fields[0] {
+		p.successorPage = hit.ordinal
+	}
 	return nil
 }
 

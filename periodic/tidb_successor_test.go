@@ -125,6 +125,8 @@ func TestTiDBFreshSuccessorBoundaries(t *testing.T) {
 
 func TestTiDBSuccessorGap(t *testing.T) {
 	p, _, _ := progressFixture(t)
+	p.firstRead, p.continued = 8*time.Second, true
+	p.successorPage = 2
 	p.successorSplits = []sql.NullString{{String: "a", Valid: true}, {String: "c", Valid: true}, {String: "d", Valid: true}}
 	for _, mode := range []string{"empty", "inserted", "wrong order", "wrong bound", "explain error", "read timeout", "out of range", "equal split", "lower", "released", "changed predecessor", "positive", "short", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
@@ -207,6 +209,122 @@ func TestTiDBSuccessorGap(t *testing.T) {
 			if gaps != wantGaps || reads != wantReads || explains != wantExplains || prior.seekSplit.Valid || prior.seekBudget != 0 ||
 				(err != nil) != (want == "") || (pos == nil) != (want == "") || pos != nil && (pos.fields[0].String != want || pos.ordinal != 2 || pos.seekSplit.Valid || pos.seekBudget != 0) {
 				t.Fatal("unexpected seek", gaps, explains, reads, err)
+			}
+			if r.plan.successorPage != 0 {
+				t.Fatal("reused witness after a changed seek or a read")
+			}
+			if pos != nil {
+				d := time.Duration(0)
+				if mode == "empty" {
+					d = 8 * time.Second
+				}
+				decoded, err := p.decodePosition(pos.cursor())
+				hint := "MAX_EXECUTION_TIME(" + strconv.FormatInt(max(d, 5*time.Second).Milliseconds(), 10) + ")"
+				if err != nil || decoded.pageBudget != 0 || pos.pageBudget != d || !strings.Contains(p.datePageSelect(*pos), hint) {
+					t.Fatal("wrong successor page budget", err, pos.pageBudget, p.datePageSelect(*pos))
+				}
+			}
+		})
+	}
+}
+
+func TestTiDBSuccessorPage(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		mode        string
+		extra, want time.Duration
+	}{
+		{"fresh", 3 * second, 8 * second},
+		{"partly spent", 2500 * time.Millisecond, 7 * second},
+		{"no whole second", 999 * time.Millisecond, 5 * second},
+		{"off", 3 * second, 5 * second},
+		{"earlier group", 3 * second, 5 * second},
+		{"missing order", 3 * second, 8 * second},
+		{"read failed", 3 * second, 8 * second},
+		{"invalid date", 3 * second, 8 * second},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			p, _, _ := progressFixture(t)
+			p.firstRead, p.continued, p.successorPage = 8*second, true, 5
+			for _, g := range []string{"a", "b", "c", "d", "e", "f"} {
+				p.successorSplits = append(p.successorSplits, sql.NullString{String: g, Valid: true})
+			}
+			if tc.mode == "off" {
+				p.successorPage = 0
+			}
+			if tc.mode == "earlier group" {
+				p.successorPage = 6
+			}
+			prev := tidbPosition{ordinal: 4}
+			prev.fields[0] = p.successorSplits[3]
+			c := prev.cursor()
+			c.Number = 4
+			var plans, reads int
+			conn := newScriptConn(t, &mysqlScript{
+				observeSQL: func(op context.Context, q string) {
+					if !strings.Contains(q, "ORDER BY `g`, `ts` LIMIT ?") {
+						return
+					}
+					deadline, ok := op.Deadline()
+					want := tc.want
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						want = 5 * second
+					}
+					d := time.Until(deadline)
+					if !ok || d > want || d < want-500*time.Millisecond || !strings.Contains(q, "MAX_EXECUTION_TIME("+strconv.FormatInt(tc.want.Milliseconds(), 10)+")") {
+						t.Fatal("unexpected page timeout", d, q)
+					}
+				},
+				query: func(q string, a []driver.NamedValue) (driver.Rows, error) {
+					page := strings.Contains(q, "ORDER BY `g`, `ts` LIMIT ?")
+					bound, ordered := `("d","e")`, true
+					if tc.extra < second {
+						bound = `("d",+inf]`
+					}
+					if page {
+						if len(a) != 4 || a[0].Value != "e" || a[1].Value != tidbCutoff(p.Plan) || a[3].Value != int64(2) {
+							t.Fatal("wrong page range")
+						}
+						bound = `["e" -inf,"e" ` + strconv.Quote(tidbCutoff(p.Plan)) + ")"
+						ordered = tc.mode != "missing order"
+					}
+					if strings.HasPrefix(q, "EXPLAIN ") {
+						plans++
+						access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
+						return mysqlRows("id,access object,operator info", []driver.Value{"Limit_1", "", "count:2"}, []driver.Value{"IndexRangeScan_2", access, "range:" + bound + ", keep order:" + strconv.FormatBool(ordered)}), nil
+					}
+					if !page {
+						if tc.extra < second {
+							return mysqlRows("g", []driver.Value{"e"}), nil
+						}
+						return mysqlRows("g"), nil
+					}
+					reads++
+					switch tc.mode {
+					case "read failed":
+						return nil, context.DeadlineExceeded
+					case "invalid date":
+						return mysqlRows("ts,id", []driver.Value{"2025-02-29", "1"}), nil
+					}
+					return mysqlRows("ts,id"), nil
+				},
+			})
+			r := tidbRun{mysqlRun: &mysqlRun{conn: conn}, plan: p, limiter: newTiDBLimiter(p.Spec.TiDBScan, 5*second, nil), successors: tidbSuccessorBudget{groups: 6, extra: tc.extra}}
+			page, err := r.readGroup(context.Background(), &c, 2)
+			fail := tc.mode == "missing order" || tc.mode == "read failed" || tc.mode == "invalid date"
+			wantReads := 1
+			if tc.mode == "missing order" {
+				wantReads = 0
+			}
+			if plans != 2 || reads != wantReads ||
+				(err != nil) != fail || r.scanOnly == fail || r.plan.successorPage == 5 || r.successors.extra != tc.extra {
+				t.Fatal("unexpected group read", plans, reads, r.scanOnly, err)
+			}
+			if tc.mode == "invalid date" && !errors.Is(err, ErrTiDBISODate) {
+				t.Fatal("invalid date accepted", err)
+			}
+			if !fail && (len(page) != 1 || string(page[0].Key[0]) != "end/5") {
+				t.Fatal("wrong checkpoint")
 			}
 		})
 	}
