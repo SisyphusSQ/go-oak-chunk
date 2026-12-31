@@ -14,20 +14,95 @@ import (
 
 var _ TiDBAPI = TiDBEngine{}
 
+const (
+	tidbDefaultPlanRecheckBatches = 20
+	tidbMaxPlanRecheckInterval    = 30 * time.Second
+	tidbMaxPlanRecheckBatches     = 100
+	tidbMaxDateReadAheadBatches   = 8
+	tidbMaxDateReadAheadTTL       = 10 * time.Second
+	tidbMaxExplainReusePages      = 32
+	tidbMaxSlowScanThreshold      = 2500 * time.Millisecond
+)
+
 type tidbRun struct {
-	engine            TiDBEngine
-	limiter           *tidbLimiter
-	scanRows          int
-	scanOnly          bool
-	dense             bool
-	dateAhead         *tidbDateAhead
-	extendFirst       bool
-	combineDateChecks bool
-	reverseGroupSeek  bool
-	successors        tidbSuccessorBudget
-	*mysqlRun         // common lifecycle, budget, batching and receipt handling only
-	plan              TiDBPlan
-	beforeCommit      func(context.Context, Batch) error
+	engine                TiDBEngine
+	limiter               *tidbLimiter
+	scanRows              int
+	scanOnly              bool
+	dense                 bool
+	dateAhead             *tidbDateAhead
+	dateAheadBatches      int
+	dateAheadTTL          time.Duration
+	explainReusePages     int
+	explainCache          tidbExplainCache
+	planRecheckInterval   time.Duration
+	planRecheckBatches    int
+	planChecked           bool
+	forcePlanRecheck      bool
+	lastPlanCheck         time.Time
+	batchesSincePlanCheck int
+	clock                 func() time.Time
+	extendFirst           bool
+	combineDateChecks     bool
+	reverseGroupSeek      bool
+	successors            tidbSuccessorBudget
+	*mysqlRun             // common lifecycle, budget, batching and receipt handling only
+	plan                  TiDBPlan
+	beforeCommit          func(context.Context, Batch) error
+}
+
+func (r *tidbRun) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
+}
+
+func isTiDBSchemaError(code uint16) bool {
+	switch code {
+	case 8028, 1412, 1146, 1054, 1176:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *tidbRun) planCheckDue(now time.Time) bool {
+	if r.planRecheckInterval <= 0 {
+		return false
+	}
+	if !r.planChecked || r.forcePlanRecheck {
+		return true
+	}
+	if r.planRecheckBatches > 0 && r.batchesSincePlanCheck >= r.planRecheckBatches {
+		return true
+	}
+	return now.Sub(r.lastPlanCheck) >= r.planRecheckInterval
+}
+
+func (r *tidbRun) markPlanChecked(now time.Time) {
+	if r.planRecheckInterval <= 0 {
+		return
+	}
+	r.lastPlanCheck = now
+	r.batchesSincePlanCheck = 0
+	r.planChecked = true
+	r.forcePlanRecheck = false
+}
+
+func (r *tidbRun) forcedPlanRecheck(ctx context.Context) error {
+	if err := r.checkTime(ctx); err != nil {
+		return err
+	}
+	checkCtx, checkCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+	defer checkCancel()
+	if _, err := r.engine.checkPlan(checkCtx, r.conn, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
+		r.forcePlanRecheck = true
+		r.invalidateReadCaches()
+		return err
+	}
+	r.markPlanChecked(r.now())
+	return nil
 }
 
 func tidbValidate(req TiDBRequest, h TiDBHooks) error {
@@ -43,6 +118,24 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 	}
 	p, b, w, l := req.Plan, req.Binding, req.Window, req.Remaining
 	if req.ISOScanRows < 0 || req.ISOScanRows > 5000 {
+		return ErrBudget
+	}
+	if req.PlanRecheckInterval < 0 || req.PlanRecheckInterval > tidbMaxPlanRecheckInterval ||
+		req.PlanRecheckBatches < 0 || req.PlanRecheckBatches > tidbMaxPlanRecheckBatches ||
+		(req.PlanRecheckInterval == 0 && req.PlanRecheckBatches != 0) {
+		return ErrBudget
+	}
+	if req.DateReadAheadBatches < 0 || req.DateReadAheadBatches == 1 || req.DateReadAheadBatches > tidbMaxDateReadAheadBatches ||
+		(req.DateReadAheadBatches > 0 && !req.UseDateReadAhead) ||
+		req.DateReadAheadTTL < 0 || req.DateReadAheadTTL > tidbMaxDateReadAheadTTL ||
+		(req.DateReadAheadTTL > 0 && req.DateReadAheadTTL < tidbDefaultDateAheadTTL) ||
+		(req.DateReadAheadBatches == 0 && req.DateReadAheadTTL != 0) {
+		return ErrBudget
+	}
+	if req.ExplainReusePages < 0 || req.ExplainReusePages == 1 || req.ExplainReusePages > tidbMaxExplainReusePages {
+		return ErrBudget
+	}
+	if req.SlowScanThreshold < 0 || req.SlowScanThreshold > tidbMaxSlowScanThreshold {
 		return ErrBudget
 	}
 	if !tidbValidSpec(p.Spec) || p.Version != string(TiDBTuple) || p.Digest == "" || p.Digest != b.ApprovedDigest || strings.TrimSpace(b.TaskID) == "" || strings.TrimSpace(b.RunID) == "" || strings.TrimSpace(b.UnitID) == "" || b.Epoch == 0 || p.Count.At.IsZero() || p.Count.Rows < 0 || (p.Count.State != "exact" && p.Count.State != "at_least") {
@@ -239,6 +332,7 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		readLimit = min(readLimit, cfg.PrimaryReadTimeout)
 	}
 	l := newTiDBLimiter(p.Spec.TiDBScan, readLimit, h.OnScan)
+	l.setSlowThreshold(req.SlowScanThreshold)
 	successors := req.successorBudget(p)
 	if req.UseSuccessorSplits && p.probeHit && successors.groups > 1 && len(req.Plan.successorSplits) == successors.groups {
 		p.successorSplits = req.Plan.successorSplits
@@ -247,8 +341,19 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		}
 	}
 	var ahead *tidbDateAhead
-	if req.UseDateReadAhead && p.continued {
+	var dateAheadTTL time.Duration
+	if req.UseDateReadAhead && (p.continued || req.DateReadAheadBatches > 0 && p.datePrefix()) {
 		ahead = &tidbDateAhead{}
+		if req.DateReadAheadBatches > 0 {
+			dateAheadTTL = req.DateReadAheadTTL
+			if dateAheadTTL == 0 {
+				dateAheadTTL = tidbExpandedDateAheadTTL
+			}
+		}
+	}
+	planRecheckBatches := req.PlanRecheckBatches
+	if req.PlanRecheckInterval > 0 && planRecheckBatches == 0 {
+		planRecheckBatches = tidbDefaultPlanRecheckBatches
 	}
 	reverseGroupSeek := false
 	if req.Resume == nil && req.UseReverseGroupSeek && req.UseFreshGroupReadTimeout &&
@@ -258,10 +363,15 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		reverseGroupSeek = true
 	}
 	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, dateAhead: ahead,
-		combineDateChecks: req.CombineDateChecks && p.continued && e.CompactChecks,
-		extendFirst:       extendFirst,
-		reverseGroupSeek:  reverseGroupSeek,
-		successors:        successors, beforeCommit: h.BeforeCommit}, nil
+		dateAheadBatches:    req.DateReadAheadBatches,
+		dateAheadTTL:        dateAheadTTL,
+		explainReusePages:   req.ExplainReusePages,
+		planRecheckInterval: req.PlanRecheckInterval,
+		planRecheckBatches:  planRecheckBatches,
+		combineDateChecks:   req.CombineDateChecks && p.continued && e.CompactChecks,
+		extendFirst:         extendFirst,
+		reverseGroupSeek:    reverseGroupSeek,
+		successors:          successors, beforeCommit: h.BeforeCommit}, nil
 }
 
 func (r *tidbRun) Run(ctx context.Context) (Result, error) {
@@ -281,14 +391,34 @@ func (r *tidbRun) Run(ctx context.Context) (Result, error) {
 // A single transaction per batch. The controller must reconcile failed
 // registration and any uncertain result. No error authorizes local replay.
 func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result) (failure error) {
+	if !r.scanOnly && r.planCheckDue(r.now()) {
+		out.Phase = "structure"
+		checkCtx, checkCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
+		_, err := r.engine.checkPlan(checkCtx, r.conn, r.req.Writer, r.plan, r.combineDateChecks)
+		checkCancel()
+		if err != nil {
+			r.forcePlanRecheck = true
+			r.invalidateReadCaches()
+			return err
+		}
+		if err := r.checkTime(ctx); err != nil {
+			return err
+		}
+		r.markPlanChecked(r.now())
+	}
 	op, writeCtx, cancel := statementContexts(ctx, r.req.Remaining.Statement)
 	defer cancel()
 	if r.scanOnly {
 		// The sole key is a scan boundary, never a DELETE candidate.
-		if err := r.guardPage(op, r.conn, b, out); err != nil {
+		if err := r.guardPage(op, r.conn, b, out, true); err != nil {
+			r.forcePlanRecheck = true
+			r.invalidateReadCaches()
 			return err
 		}
+		r.markPlanChecked(r.now())
 		if err := r.finishGuard(op, b); err != nil {
+			r.forcePlanRecheck = true
+			r.invalidateReadCaches()
 			return err
 		}
 		out.Effect = NoWrite
@@ -303,27 +433,38 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	defer txCancel()
 	tx, err := r.conn.BeginTx(txCtx, nil)
 	if err != nil {
+		r.forcePlanRecheck = true
+		r.invalidateReadCaches()
 		return sessionError(op, ErrTiDBWrite)
 	}
 	txStart := time.Now()
 	var expired *BatchDiagnostic
+	var recheckAfterRollback bool
 	committed := false
 	defer func() {
 		if committed {
 			return
 		}
+		r.forcePlanRecheck = true
+		r.invalidateReadCaches()
 		if err := tx.Rollback(); err != nil {
 			r.lastDirectErr = 0
+			r.afterLockRelease = nil
 			if out.Effect == Unknown {
 				failure = errors.Join(ErrCommitUnknown, ErrRollback)
 			} else {
 				failure = errors.Join(failure, ErrRollback)
 			}
-		} else if out.Effect == Unknown {
-			out.Effect = RolledBack
-			if expired != nil {
-				out.Diagnostic = expired
-				failure = rolledBackGuardDeadline{failure}
+		} else {
+			if out.Effect == Unknown {
+				out.Effect = RolledBack
+				if expired != nil {
+					out.Diagnostic = expired
+					failure = rolledBackGuardDeadline{failure}
+				}
+			}
+			if recheckAfterRollback && r.planRecheckInterval > 0 {
+				r.afterLockRelease = r.forcedPlanRecheck
 			}
 		}
 	}()
@@ -340,9 +481,12 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 			d := lockDiag
 			out.Diagnostic = &d
 		}
+		if isTiDBSchemaError(directErr) {
+			recheckAfterRollback = true
+		}
 		return err
 	}
-	if err = r.guardPage(op, tx, b, out); err != nil {
+	if err = r.guardPage(op, tx, b, out, r.planRecheckInterval <= 0); err != nil {
 		return err
 	}
 	var n int64
@@ -356,6 +500,9 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 				r.lastDirectErr = directErr
 				d := delDiag
 				out.Diagnostic = &d
+			}
+			if isTiDBSchemaError(directErr) {
+				recheckAfterRollback = true
 			}
 			return err
 		}
@@ -388,14 +535,19 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 		return ErrCommitUnknown
 	}
 	out.Effect = Committed
+	if r.planRecheckInterval > 0 {
+		r.batchesSincePlanCheck++
+	}
 	r.recordPage(b, out, n)
 	return nil
 }
 
-func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result) error {
-	out.Phase = "structure"
-	if _, err := r.engine.checkPlan(op, q, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
-		return err
+func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result, checkPlan bool) error {
+	if checkPlan {
+		out.Phase = "structure"
+		if _, err := r.engine.checkPlan(op, q, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
+			return err
+		}
 	}
 	out.Phase = "guard"
 	if err := r.checkTime(op); err != nil {

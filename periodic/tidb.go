@@ -87,6 +87,46 @@ type TiDBRequest struct {
 	// inclusive date boundary on a fresh continued scan. Never extends
 	// a transaction, cursor, row limit or deadline. Defaults to false.
 	UseDateReadAhead bool `json:",omitempty"`
+	// PlanRecheckInterval moves steady-state metadata/identity rechecks
+	// (checkPlan) outside the per-batch row-lock transaction and runs them
+	// periodically on the same pinned connection: at run start (NewRun),
+	// before the first batch, whenever PlanRecheckInterval elapses or
+	// PlanRecheckBatches batches commit, on scan-only checkpoints, and
+	// immediately after DDL/schema errors (such as TiDB 8028) or retries.
+	// Zero preserves the legacy per-batch in-transaction checkPlan.
+	// Maximum 30s.
+	PlanRecheckInterval time.Duration `json:",omitempty"`
+	// PlanRecheckBatches bounds the maximum number of committed batches
+	// between periodic checkPlan rechecks when PlanRecheckInterval > 0.
+	// Zero defaults to 20 when PlanRecheckInterval > 0. Maximum 100.
+	// Must be 0 when PlanRecheckInterval == 0.
+	PlanRecheckBatches int `json:",omitempty"`
+	// DateReadAheadBatches expands steady-state ordered grouped / date-index
+	// candidate read-ahead up to this many complete batches (2..8, capped by
+	// scan.PageRows, scan.RowsPerSec, 2*Remaining.RowsPerSec, remaining rows,
+	// and 5000) with a bounded TTL (DateReadAheadTTL, default 6s). Requires
+	// UseDateReadAhead. Zero preserves legacy UseDateReadAhead behavior.
+	// Maximum 8.
+	DateReadAheadBatches int `json:",omitempty"`
+	// DateReadAheadTTL bounds the lifetime of a read-ahead buffer when
+	// DateReadAheadBatches > 0. Zero defaults to 6s when
+	// DateReadAheadBatches > 0. Range: 2s..10s. Must be 0 when
+	// DateReadAheadBatches == 0.
+	DateReadAheadTTL time.Duration `json:",omitempty"`
+	// ExplainReusePages allows skipping redundant EXPLAIN calls on
+	// consecutive steady-state continuation pages within the same group
+	// using the exact same query template, limit and range mode, re-verifying
+	// EXPLAIN on the first page and first continuation page of each group, on
+	// any shape/boundary/limit/group change, on any error/retry/release/penalty,
+	// and every ExplainReusePages pages (or 10s). Zero keeps legacy per-page
+	// EXPLAIN. Range: 0 or 2..32.
+	ExplainReusePages int `json:",omitempty"`
+	// SlowScanThreshold overrides the default 250ms scan-limiter slow
+	// threshold during execution so healthy multi-batch prefetch scans over
+	// tombstone-heavy tables are not falsely penalized, while still backing
+	// off on genuine slow scans and timeouts. Zero keeps the legacy 250ms
+	// threshold. Maximum 2500ms (further capped by Statement/2).
+	SlowScanThreshold time.Duration `json:",omitempty"`
 	// UseFreshGroupReadTimeout opts the initial nonlocking date page into
 	// the in-memory preview's read budget. Requires a 5s statement limit.
 	// A resume, a serialized plan or a shorter limit never inherits it.
