@@ -121,15 +121,13 @@ func parseInt64(s string) (int64, bool) {
 // pipe-delimited table; it locates the EST.ROWS column from the header row and
 // then returns the largest value in that column across the data rows.
 func parseOBPlanRows(plan string) (int64, bool) {
-	scanner := bufio.NewScanner(strings.NewReader(plan))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
 	rowsColIdx := -1
 	var maxRows int64
 	found := false
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	for plan != "" {
+		var line string
+		line, plan, _ = strings.Cut(plan, "\n")
 		if !strings.Contains(line, "|") {
 			continue // border / separator lines
 		}
