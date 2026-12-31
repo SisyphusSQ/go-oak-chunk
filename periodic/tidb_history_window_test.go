@@ -3,8 +3,10 @@ package periodic
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -558,5 +560,261 @@ func TestHistoryDateIndexWindowLocal(t *testing.T) {
 	exec("ALTER TABLE events DROP INDEX by_time")
 	if _, err := e.PlanWithPreview(ctx, c, spec, CountRequest{Cap: 1, Timeout: 10 * time.Second}, preview); !errors.Is(err, ErrPlan) {
 		t.Fatal("lost index allowed primary fallback", err)
+	}
+}
+
+func TestHistoryMultiGroupSkipsUnboundedProbes(t *testing.T) {
+	for _, hitGroup := range []string{"", "tail"} {
+		t.Run("hit="+hitGroup, func(t *testing.T) {
+			p, first, _ := progressFixture(t)
+			first.fields[0] = sql.NullString{String: "early", Valid: true}
+			p.firstGroup = first.fields[0]
+			p.highGroup = sql.NullString{String: "tail", Valid: true}
+			p.Count = Count{State: "unavailable"}
+			p.firstRead = 8 * time.Second
+			p.Spec.TiDBScan.RequestsPerSec = 1000
+			p.Spec.TiDBScan.FirstPageReadTimeout = 5 * time.Second
+			hint := &TiDBFirstGroup{
+				target: p.Spec.Target, shape: p.Shape, index: p.Index, column: p.Prefix[0],
+				split: first.fields[0], progress: true, later: sql.NullString{String: "tail", Valid: true},
+			}
+			v := TiDBPreview{
+				History:                  &TiDBHistory{Narrow: true},
+				FirstGroup:               hint,
+				ProbeHighGroup:           true,
+				ProbeGroupDate:           true,
+				ProbeFirstDate:           true,
+				ProbeProgress:            true,
+				ProbeLaterGroup:          true,
+				ReverseProgressTail:      true,
+				UseProgressTailBudget:    true,
+				UseRemainingGroupBudget:  true,
+				UnorderedFirstRangeCount: true,
+				UnorderedGroupSetCount:   true,
+				FirstGroupReadTimeout:    8 * time.Second,
+				GroupDiscoveryTimeout:    10 * time.Second,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			l := newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
+			reverseSeeks, windowReads := 0, 0
+			conn := newScriptConn(t, &mysqlScript{query: func(s string, args []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(s, " IN (") {
+					return nil, fmt.Errorf("unexpected unordered group-set query during rotation: %s", s)
+				}
+				if strings.Contains(s, "AS recent") {
+					return nil, fmt.Errorf("unexpected unbounded later-group probe during rotation: %s", s)
+				}
+				isExplain := strings.HasPrefix(s, "EXPLAIN ")
+				if strings.Contains(s, "IS NULL") {
+					if isExplain {
+						return mysqlRows("id,access object,operator info",
+							[]driver.Value{"Limit_1", "", "count:1"},
+							[]driver.Value{"IndexRangeScan_2", "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)", `range:[NULL,NULL], keep order:true`}), nil
+					}
+					return mysqlRows("g,ts"), nil
+				}
+				if strings.Contains(s, "DESC LIMIT 1") {
+					if isExplain {
+						bound := `("early",+inf]`
+						if len(args) == 2 {
+							bound = `("early","` + args[1].Value.(string) + `")`
+						}
+						return mysqlRows("id,access object,operator info",
+							[]driver.Value{"Limit_1", "", "count:1"},
+							[]driver.Value{"IndexRangeScan_2", "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)", "range:" + bound + ", keep order:true, desc"}), nil
+					}
+					reverseSeeks++
+					switch reverseSeeks {
+					case 1:
+						return mysqlRows("g", []driver.Value{"tail"}), nil
+					case 2:
+						return mysqlRows("g", []driver.Value{"middle"}), nil
+					default:
+						return mysqlRows("g"), nil
+					}
+				}
+				if strings.Contains(s, "`g` >= ? AND `g` < ?") {
+					if isExplain {
+						return mysqlRows("id,access object,operator info",
+							[]driver.Value{"Limit_1", "", "count:1"},
+							[]driver.Value{"IndexRangeScan_2", "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)", `range:["","early"), keep order:true`}), nil
+					}
+					return mysqlRows("g,ts"), nil
+				}
+				if strings.Contains(s, "`ts` >= ? AND `ts` < ?") {
+					g := args[0].Value.(string)
+					start := args[1].Value.(string)
+					before := args[2].Value.(string)
+					if isExplain {
+						return mysqlRows("id,access object,operator info",
+							[]driver.Value{"Limit_1", "", "count:1"},
+							[]driver.Value{"IndexRangeScan_2", "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)", `range:["` + g + `" "` + start + `","` + g + `" "` + before + `"), keep order:true`}), nil
+					}
+					windowReads++
+					if g == hitGroup && before == "2026-01-02" {
+						return mysqlRows("ts,id", []driver.Value{"2026-01-01", "8"}), nil
+					}
+					return mysqlRows("ts,id"), nil
+				}
+				return nil, fmt.Errorf("unexpected query: %s args=%v", s, args)
+			}})
+			if err := p.countGroups(ctx, conn, l, 1, v); err != nil {
+				t.Fatal(err)
+			}
+			if reverseSeeks != 3 || p.DateWindow == nil {
+				t.Fatalf("reverseSeeks=%d window=%+v", reverseSeeks, p.DateWindow)
+			}
+			if hitGroup == "" {
+				if p.Count.State != "window_empty" || p.DateWindow.Start != "2025-12-31" || p.DateWindow.Before != "2026-01-01" || windowReads != 6 {
+					t.Fatalf("empty rotation mismatch: count=%+v window=%+v reads=%d", p.Count, p.DateWindow, windowReads)
+				}
+				if len(p.groupBounds) != 0 {
+					t.Fatalf("empty rotation must not cache group bounds: %v", p.groupBounds)
+				}
+			} else {
+				if p.Count.State != "at_least" || p.Count.Rows != 1 || p.DateWindow.Start != "2026-01-01" || p.DateWindow.Before != "2026-01-02" || windowReads != 3 {
+					t.Fatalf("hit rotation mismatch: count=%+v window=%+v reads=%d", p.Count, p.DateWindow, windowReads)
+				}
+				gotBounds := make([]string, len(p.groupBounds))
+				for i, b := range p.groupBounds {
+					gotBounds[i] = b.String
+				}
+				if strings.Join(gotBounds, ",") != "early,middle,tail" {
+					t.Fatalf("unexpected group bounds: %v", p.groupBounds)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryMultiGroupLocal(t *testing.T) {
+	c, _ := isolatedTiDB(t)
+	ctx := context.Background()
+	e := TiDBEngine{CompactChecks: true}
+	exec := func(s string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE events (id BIGINT PRIMARY KEY CLUSTERED,g VARCHAR(16),dt VARCHAR(32),x INT, KEY by_time(g,dt,x)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	exec("INSERT INTO events VALUES " +
+		"(1,NULL,'2026-01-01',1)," +
+		"(2,'a','2026-01-01',2)," +
+		"(3,'c','2026-01-01',3)," +
+		"(4,'b','2025-12-31',4)," +
+		"(5,'c','2025-12-02',5)," +
+		"(6,'a','2026-01-02',6)," +
+		"(7,'c',NULL,7)")
+	spec := groupSpec()
+	cfg := spec.TiDBScan
+	cfg.GroupDatePrefix, cfg.SampleFromHigh = true, true
+	cfg.FirstPageReadTimeout, cfg.GroupReadTimeout = 5*time.Second, 5*time.Second
+	cfg.RequestsPerSec = 1000
+	history := TiDBHistory{Narrow: true}
+	preview := TiDBPreview{
+		History:                  &history,
+		HighReadTimeout:          3 * time.Second,
+		ProbeHighGroup:           true,
+		ProbeGroupDate:           true,
+		ProbeFirstDate:           true,
+		ExtendFirstGroupSeek:     true,
+		ProbeProgress:            true,
+		ExtendProgressSeek:       true,
+		ProbeLaterGroup:          true,
+		ReverseProgressTail:      true,
+		UseProgressTailBudget:    true,
+		UseRemainingGroupBudget:  true,
+		UnorderedFirstRangeCount: true,
+		UnorderedGroupSetCount:   true,
+		FirstGroupReadTimeout:    8 * time.Second,
+		GroupDiscoveryTimeout:    10 * time.Second,
+		VerifyISO:                func(context.Context, TiDBISOCheck) (bool, error) { return true, nil },
+	}
+	run := func(beforeBatch func(context.Context, Batch) error) (int64, string) {
+		t.Helper()
+		p, err := e.PlanWithPreview(ctx, c, spec, CountRequest{Cap: 1, Timeout: 10 * time.Second}, preview)
+		if err != nil || p.Index != "by_time" || p.DateWindow == nil || p.Fallback != "" {
+			t.Fatalf("plan err=%v index=%q fallback=%q window=%+v count=%+v", err, p.Index, p.Fallback, p.DateWindow, p.Count)
+		}
+		history = p.DateWindow.Next
+		if p.Count.State == "window_empty" {
+			return 0, p.DateWindow.Start + ".." + p.DateWindow.Before
+		}
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cloned TiDBPlan
+		if err := json.Unmarshal(raw, &cloned); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := cloned.digest(); err != nil || d != p.Digest {
+			t.Fatalf("digest mismatch err=%v", err)
+		}
+		cloned.DateWindow.Before = "2027-01-01"
+		if _, err := cloned.digest(); err == nil {
+			t.Fatal("tampered DateWindow passed digest")
+		}
+		writer, err := e.Acquire(ctx, c, p.Spec.Target, "local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Release(ctx, c, writer)
+		quota := int64(100)
+		req := TiDBRequest{
+			Plan: p, Binding: Binding{TaskID: "task", RunID: "run", UnitID: "unit", Epoch: 1, ApprovedDigest: p.Digest},
+			Writer: writer, NextNumber: 1, Window: Window{Unlimited: true},
+			Remaining:                Limits{Rows: &quota, BatchSize: 2, RowsPerSec: 500, Statement: 5 * time.Second, Receipt: 10 * time.Second},
+			UseFreshGroupReadTimeout: true, UseContinuedGroupReadTimeout: true, UseReverseGroupSeek: true,
+		}
+		f := newTiDBFixture(t)
+		if beforeBatch != nil {
+			orig := f.hooks.BeforeBatch
+			f.hooks.BeforeBatch = func(op context.Context, b Batch) error {
+				if err := beforeBatch(op, b); err != nil {
+					return err
+				}
+				return orig(op, b)
+			}
+		}
+		runner, err := e.NewRun(ctx, c, req, f.hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := runner.Run(ctx)
+		if err != nil || result.Reason != oak.ControlledExhausted || result.ConfirmedRows != result.CommittedRows {
+			t.Fatalf("run err=%v reason=%v confirmed=%d committed=%d", err, result.Reason, result.ConfirmedRows, result.CommittedRows)
+		}
+		return result.ConfirmedRows, p.DateWindow.Start + ".." + p.DateWindow.Before
+	}
+	moved := false
+	n, win := run(func(_ context.Context, b Batch) error {
+		if !moved && b.Number == 2 {
+			moved = true
+			exec("UPDATE events SET dt='2025-12-31' WHERE id=3")
+		}
+		return nil
+	})
+	if win != "2026-01-01..2026-01-02" || n != 2 {
+		t.Fatalf("hot run win=%s n=%d", win, n)
+	}
+	n, win = run(nil)
+	if win != "2025-12-31..2026-01-01" || n != 2 {
+		t.Fatalf("cold 2025-12-31 run win=%s n=%d", win, n)
+	}
+	n, win = run(nil)
+	if win != "2025-12-31..2026-01-01" || n != 0 {
+		t.Fatalf("empty narrow cold run win=%s n=%d", win, n)
+	}
+	var swept int64
+	for i := 0; i < 40 && swept == 0; i++ {
+		d, _ := run(nil)
+		swept += d
+	}
+	var got string
+	if err := c.QueryRowContext(ctx, "SELECT GROUP_CONCAT(id ORDER BY id) FROM events").Scan(&got); err != nil || got != "6,7" || swept != 1 {
+		t.Fatalf("final rows=%q swept=%d err=%v", got, swept, err)
 	}
 }
