@@ -20,7 +20,8 @@ func tidbGroupSetRelease(version string) bool {
 // A complete discovery is reusable for ordered counting even if the
 // combined plan is unsuitable. A partial discovery is never reused.
 func (p *TiDBPlan) previewGroupSet(ctx context.Context, q mysqlQuery, l *tidbLimiter, capRows int64, preview *TiDBPreview) ([]tidbPosition, bool, error) {
-	if !preview.UnorderedGroupSetCount || !preview.UnorderedFirstRangeCount || capRows != 1 || preview.FirstGroup != nil ||
+	if !preview.UnorderedGroupSetCount || !preview.UnorderedFirstRangeCount || capRows != 1 ||
+		(preview.FirstGroup != nil && preview.FirstGroup.singleEnd) ||
 		!preview.UseRemainingGroupBudget || !preview.ProbeFirstDate || !p.groupHint().Valid || !l.countScanReady() {
 		return nil, false, nil
 	}
@@ -44,7 +45,7 @@ func (p *TiDBPlan) previewGroupSet(ctx context.Context, q mysqlQuery, l *tidbLim
 func (p TiDBPlan) discoverGroupSet(ctx context.Context, q mysqlQuery, l *tidbLimiter, limit time.Duration) ([]tidbPosition, error) {
 	end, bounded := ctx.Deadline()
 	if !bounded || limit <= 0 || !p.groupHint().Valid || !p.datePrefix() || len(p.GroupColumns) != 2 || p.GroupColumns[1].Column != p.Time ||
-		!tidbISO(p.Plan) || len(p.Spec.Filters) != 0 || len(p.HighKey) != 1 || p.firstGroup.Valid || p.probeHit || p.Count.Rows != 0 {
+		!tidbISO(p.Plan) || len(p.Spec.Filters) != 0 || len(p.HighKey) != 1 || p.probeHit || p.Count.Rows != 0 {
 		return nil, nil
 	}
 	col := quoted(p.Prefix[0])
@@ -210,6 +211,7 @@ func (p *TiDBPlan) countGroupSet(ctx context.Context, q mysqlQuery, l *tidbLimit
 	if err = next.explain(ctx, q, l, *p); err != nil {
 		return false, err
 	}
+	p.rememberGroupBounds(groups)
 	p.Count.State, p.Count.Rows = "at_least", 1
 	return true, nil
 }
