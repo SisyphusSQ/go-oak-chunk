@@ -308,6 +308,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		return p.countDateWindow(ctx, q, l, groups[0], *preview.History)
 	}
 	if witness != nil && witness.id != nil {
+		p.rememberGroupBounds(groups)
 		return p.countProgress(ctx, q, l, groups, *witness)
 	}
 	checkedSuccessor := false
@@ -357,6 +358,7 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 			// A preview cannot delete a page to consume a same-date tie.
 			// A full page therefore proves only a lower bound.
 			if p.Count.Rows == capRows || p.datePrefix() && len(page) == limit {
+				p.rememberGroupBounds(groups)
 				p.Count.State = "at_least"
 				return nil
 			}

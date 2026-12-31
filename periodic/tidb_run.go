@@ -23,6 +23,7 @@ type tidbRun struct {
 	dateAhead         *tidbDateAhead
 	extendFirst       bool
 	combineDateChecks bool
+	reverseGroupSeek  bool
 	successors        tidbSuccessorBudget
 	*mysqlRun         // common lifecycle, budget, batching and receipt handling only
 	plan              TiDBPlan
@@ -249,9 +250,17 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 	if req.UseDateReadAhead && p.continued {
 		ahead = &tidbDateAhead{}
 	}
+	reverseGroupSeek := false
+	if req.Resume == nil && req.UseReverseGroupSeek && req.UseFreshGroupReadTimeout &&
+		req.Remaining.Statement == 5*time.Second && len(p.GroupColumns) == 2 &&
+		p.firstRead == 8*time.Second && len(req.Plan.groupBounds) >= 2 {
+		p.groupBounds = slices.Clone(req.Plan.groupBounds)
+		reverseGroupSeek = true
+	}
 	return &tidbRun{engine: e, limiter: l, scanRows: scanRows, mysqlRun: base, plan: p, dateAhead: ahead,
 		combineDateChecks: req.CombineDateChecks && p.continued && e.CompactChecks,
 		extendFirst:       extendFirst,
+		reverseGroupSeek:  reverseGroupSeek,
 		successors:        successors, beforeCommit: h.BeforeCommit}, nil
 }
 

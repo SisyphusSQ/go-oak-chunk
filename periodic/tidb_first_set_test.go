@@ -180,3 +180,91 @@ func TestTiDBGroupSetCount(t *testing.T) {
 		})
 	}
 }
+
+func TestTiDBGroupSetWithProgressHint(t *testing.T) {
+	for _, singleEnd := range []bool{false, true} {
+		name := "progress-hint"
+		if singleEnd {
+			name = "single-end-hint"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, first, _ := progressFixture(t)
+			p.highGroup = first.fields[0]
+			p.firstGroup = first.fields[0]
+			p.Count = Count{State: "unavailable"}
+			p.firstRead = 8 * time.Second
+			p.Spec.TiDBScan.RequestsPerSec = 1000
+			v := TiDBPreview{
+				FirstGroup:               &TiDBFirstGroup{singleEnd: singleEnd, progress: !singleEnd},
+				ProbeHighGroup:           true,
+				ProbeGroupDate:           true,
+				ProbeFirstDate:           true,
+				ExtendFirstGroupSeek:     true,
+				FirstGroupReadTimeout:    p.firstRead,
+				GroupDiscoveryTimeout:    10 * time.Second,
+				UseRemainingGroupBudget:  true,
+				UnorderedFirstRangeCount: true,
+				UnorderedGroupSetCount:   true,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			l := newTiDBLimiter(p.Spec.TiDBScan, 3*time.Second, nil)
+			sets, reverse := 0, 0
+			conn := newScriptConn(t, &mysqlScript{query: func(s string, args []driver.NamedValue) (driver.Rows, error) {
+				if s == "SELECT @@SESSION.tidb_distsql_scan_concurrency" {
+					return mysqlRows("concurrency", []driver.Value{"15"}), nil
+				}
+				alt := strings.Contains(s, " IN (")
+				desc := strings.Contains(s, " DESC LIMIT")
+				page := strings.Contains(s, "`id` <= ?")
+				if strings.HasPrefix(s, "EXPLAIN ") {
+					access := "table:" + p.Spec.Target.Table + ", index:by_time(g, ts)"
+					bound, order := `["","middle"), ("middle",+inf]`, ", keep order:true"
+					if desc {
+						bound = `["",+inf]`
+						if len(args) == 2 {
+							bound = `["","` + args[1].Value.(string) + `")`
+						}
+						order += ", desc"
+					} else if alt {
+						order = ", keep order:false"
+						bound = `["early" -inf,"early" "2026-01-02"), ["middle" -inf,"middle" "2026-01-02")`
+					} else if page {
+						g := args[0].Value.(string)
+						bound = `["` + g + `" -inf,"` + g + `" "2026-01-02")`
+					}
+					return mysqlRows("id,access object,operator info", []driver.Value{"Limit_1", "", "count:1"}, []driver.Value{"IndexRangeScan_2", access, "range:" + bound + order}), nil
+				}
+				if desc {
+					reverse++
+					switch reverse {
+					case 1:
+						return mysqlRows("g", []driver.Value{"middle"}), nil
+					case 2:
+						return mysqlRows("g", []driver.Value{"early"}), nil
+					default:
+						return mysqlRows("g"), nil
+					}
+				}
+				if alt {
+					sets++
+					return mysqlRows("g,ts,id"), nil
+				}
+				return mysqlRows("g,ts"), nil
+			}})
+			groups, done, err := p.previewGroupSet(ctx, conn, l, 1, &v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if singleEnd {
+				if done || sets != 0 || len(groups) != 0 {
+					t.Fatalf("singleEnd must skip previewGroupSet: done=%v sets=%d groups=%d", done, sets, len(groups))
+				}
+			} else {
+				if !done || sets != 1 || len(groups) != 2 || p.Count.State != "exact" || p.Count.Rows != 0 {
+					t.Fatalf("progress hint should allow previewGroupSet after verified timeout: done=%v sets=%d groups=%d count=%+v", done, sets, len(groups), p.Count)
+				}
+			}
+		})
+	}
+}
