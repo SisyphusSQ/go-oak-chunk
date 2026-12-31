@@ -484,6 +484,9 @@ func (s tidbGroupQuery) explainScan(ctx context.Context, q mysqlQuery, l *tidbLi
 	return l.do(ctx, true, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, "EXPLAIN "+s.stmt, s.args...)
 		if err != nil {
+			if l != nil {
+				l.lastServerErr = directServerErrorNumber(err)
+			}
 			return 0, sessionError(op, ErrCandidate)
 		}
 		defer rows.Close()
@@ -604,6 +607,9 @@ func (p TiDBPlan) readGroupPage(ctx context.Context, q mysqlQuery, l *tidbLimite
 	err := l.doWithin(ctx, false, budget, func(op context.Context) (int, error) {
 		rows, err := q.QueryContext(op, query.stmt, query.args...)
 		if err != nil {
+			if l != nil {
+				l.lastServerErr = directServerErrorNumber(err)
+			}
 			return 0, sessionError(op, ErrCandidate)
 		}
 		defer rows.Close()

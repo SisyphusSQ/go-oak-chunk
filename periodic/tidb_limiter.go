@@ -41,13 +41,15 @@ func (s *TiDBScan) primaryReadBudget() time.Duration {
 // transactions and inside the preview/run deadline. A single page is the
 // maximum starting burst. Even a zero-row read consumes request budget.
 type tidbLimiter struct {
-	config      TiDBScan
-	stats       TiDBScanStats
-	countProbe  *tidbCountProbe
-	start, next time.Time
-	statement   time.Duration
-	penalty     int
-	observe     func(TiDBScanStats)
+	config        TiDBScan
+	stats         TiDBScanStats
+	countProbe    *tidbCountProbe
+	start, next   time.Time
+	statement     time.Duration
+	slowThreshold time.Duration
+	lastServerErr uint16
+	penalty       int
+	observe       func(TiDBScanStats)
 }
 
 func newTiDBLimiter(s *TiDBScan, statement time.Duration, observe func(TiDBScanStats)) *tidbLimiter {
@@ -55,6 +57,13 @@ func newTiDBLimiter(s *TiDBScan, statement time.Duration, observe func(TiDBScanS
 		return nil
 	}
 	return &tidbLimiter{config: *s, statement: statement, observe: observe, penalty: 1}
+}
+
+func (l *tidbLimiter) setSlowThreshold(d time.Duration) {
+	if l == nil || d <= 0 {
+		return
+	}
+	l.slowThreshold = d
 }
 
 func (l *tidbLimiter) do(ctx context.Context, explain bool, fn func(context.Context) (int, error)) error {
@@ -109,6 +118,7 @@ func (l *tidbLimiter) doWithin(ctx context.Context, explain bool, limit time.Dur
 		return err
 	}
 	start := time.Now()
+	l.lastServerErr = 0
 	n, err := fn(op)
 	if stopped := op.Err(); stopped != nil {
 		// Do not turn a simultaneous driver failure into a clean shutdown.
@@ -143,7 +153,15 @@ func (l *tidbLimiter) account(start time.Time, elapsed time.Duration, rows int, 
 		l.stats.EmptyPages++
 	}
 	l.stats.MaxLatency = max(l.stats.MaxLatency, elapsed)
-	slow := min(l.statement/2, tidbSlowScan)
+	baseSlow := tidbSlowScan
+	if l.slowThreshold > 0 {
+		if explain {
+			baseSlow = min(l.slowThreshold, max(tidbSlowScan, 500*time.Millisecond))
+		} else {
+			baseSlow = l.slowThreshold
+		}
+	}
+	slow := min(l.statement/2, baseSlow)
 	timeout := errors.Is(err, context.DeadlineExceeded)
 	if timeout {
 		l.stats.Timeouts++
