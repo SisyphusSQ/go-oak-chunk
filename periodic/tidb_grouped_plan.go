@@ -226,13 +226,19 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 	probe, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	rotate := preview.History != nil && capRows == 1 && p.datePrefix() && (len(p.GroupColumns) == 2 || p.UsesDateIndex()) && tidbISO(p.Plan) && len(p.Spec.Filters) == 0
-	groups, done, err := p.previewGroupSet(probe, q, l, capRows, &preview)
-	if done || err != nil {
-		return err
+	var groups []tidbPosition
+	if !rotate {
+		var done bool
+		var err error
+		groups, done, err = p.previewGroupSet(probe, q, l, capRows, &preview)
+		if done || err != nil {
+			return err
+		}
 	}
 	var witness *tidbPosition
 	if len(groups) == 0 {
 		var previous *tidbPosition
+		triedReverse := false
 		for {
 			pos, err := p.nextGroup(probe, q, l, previous, &preview, witness)
 			if err != nil {
@@ -242,6 +248,36 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 				break
 			}
 			groups = append(groups, *pos)
+			if rotate {
+				if !triedReverse && !pos.lastPreview && pos.fields[0].Valid && len(p.GroupColumns) == 2 {
+					triedReverse = true
+					limit := preview.FirstGroupReadTimeout
+					if limit <= 0 {
+						limit = l.statement
+					}
+					start := len(groups)
+					complete, err := p.reverseGroups(probe, q, l, *pos, limit, func(group sql.NullString) {
+						var g tidbPosition
+						g.fields[0] = group
+						groups = append(groups, g)
+					})
+					if err != nil {
+						return err
+					}
+					if complete {
+						slices.Reverse(groups[start:])
+						for i := start; i < len(groups); i++ {
+							groups[i].ordinal = i + 1
+						}
+						break
+					}
+				}
+				previous = pos
+				if pos.lastPreview {
+					break
+				}
+				continue
+			}
 			reverse := preview.ReverseProgressTail && preview.UseProgressTailBudget && preview.UseRemainingGroupBudget
 			if reverse && preview.ProbeFirstDate && pos.ordinal == 1 && !pos.lastPreview && preview.FirstGroup != nil &&
 				!preview.FirstGroup.dateOnly && !preview.FirstGroup.progress && len(p.GroupColumns) == 2 {
@@ -304,8 +340,8 @@ func (p *TiDBPlan) countGroups(ctx context.Context, q mysqlQuery, l *tidbLimiter
 		return probe.Err()
 	}
 	cancel()
-	if rotate && len(groups) == 1 {
-		return p.countDateWindow(ctx, q, l, groups[0], *preview.History)
+	if rotate && len(groups) >= 1 {
+		return p.countDateWindow(ctx, q, l, groups, *preview.History)
 	}
 	if witness != nil && witness.id != nil {
 		p.rememberGroupBounds(groups)

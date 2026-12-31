@@ -90,11 +90,13 @@ func (h TiDBHistory) selectWindow(cut time.Time, probe func(TiDBDateWindow) (boo
 	return cold, false, nil
 }
 
-func (p *TiDBPlan) countDateWindow(ctx context.Context, q mysqlQuery, l *tidbLimiter, pos tidbPosition, h TiDBHistory) error {
+func (p *TiDBPlan) countDateWindow(ctx context.Context, q mysqlQuery, l *tidbLimiter, groups []tidbPosition, h TiDBHistory) error {
+	if len(groups) == 0 {
+		p.Count.State = "exact"
+		return nil
+	}
 	// Ignore transient shortcuts here. A hit must verify both the first
 	// and continuation access paths against this exact interval.
-	first := tidbPosition{ordinal: 1}
-	first.fields[0] = pos.fields[0]
 	window, hit, err := h.selectWindow(p.dateBoundary(), func(w TiDBDateWindow) (bool, error) {
 		candidate := *p
 		if w.Before == tidbCutoff(p.Plan) {
@@ -106,19 +108,27 @@ func (p *TiDBPlan) countDateWindow(ctx context.Context, q mysqlQuery, l *tidbLim
 		if !w.valid(candidate) {
 			return false, ErrPlan
 		}
-		page, err := candidate.groupPage(ctx, q, l, first, 1, true)
-		if err != nil || len(page) == 0 {
-			return false, err
+		for i, src := range groups {
+			pos := tidbPosition{ordinal: i + 1}
+			pos.fields[0] = src.fields[0]
+			page, err := candidate.groupPage(ctx, q, l, pos, 1, true)
+			if err != nil {
+				return false, err
+			}
+			if len(page) == 0 {
+				continue
+			}
+			last, err := candidate.decodePosition(page[0])
+			if err != nil {
+				return false, err
+			}
+			cont, err := candidate.groupQuery(last, l.config.PageRows)
+			if err != nil {
+				return false, err
+			}
+			return true, cont.explain(ctx, q, l, candidate)
 		}
-		last, err := candidate.decodePosition(page[0])
-		if err != nil {
-			return false, err
-		}
-		cont, err := candidate.groupQuery(last, l.config.PageRows)
-		if err != nil {
-			return false, err
-		}
-		return true, cont.explain(ctx, q, l, candidate)
+		return false, nil
 	})
 	if err != nil {
 		return err
@@ -126,6 +136,9 @@ func (p *TiDBPlan) countDateWindow(ctx context.Context, q mysqlQuery, l *tidbLim
 	p.DateWindow = &window
 	p.Count.State, p.Count.Rows = "window_empty", 0
 	if hit {
+		if len(groups) > 1 {
+			p.rememberGroupBounds(groups)
+		}
 		p.Count.State, p.Count.Rows = "at_least", 1
 	}
 	return nil
