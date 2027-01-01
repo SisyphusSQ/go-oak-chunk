@@ -97,6 +97,61 @@ func tidbParseISO(v string) (time.Time, error) {
 	return t, nil
 }
 
+type tidbColumnRow struct {
+	c      planColumn
+	seq    sql.NullInt64
+	prefix sql.NullInt64
+}
+
+func tidbBuildPlanShape(s Spec, t Target, kind string, colRows []tidbColumnRow) (Plan, error) {
+	clustered := kind == "CLUSTERED"
+	p := Plan{Spec: s, Index: "PRIMARY", Version: string(TiDBTuple)}
+	cols := map[string]planColumn{}
+	for _, r := range colRows {
+		c := r.c
+		if !sessionIdentifier.MatchString(c.Name) || c.SQLType == "" || slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") {
+			return Plan{}, ErrStructure
+		}
+		name := strings.ToLower(c.Name)
+		if _, duplicate := cols[name]; duplicate || name == "_tidb_rowid" {
+			return Plan{}, ErrStructure
+		}
+		cols[name] = c
+		if r.seq.Valid {
+			if !clustered || r.prefix.Valid || r.seq.Int64 != int64(len(p.PK)+1) || c.Nullable != "NO" {
+				return Plan{}, ErrStructure
+			}
+			if mysqlIntegerBits(c.SQLType) == 0 {
+				base := planBaseType(c.SQLType)
+				if (base != "varchar" && base != "char") || c.MaxBytes < 1 || c.MaxBytes > 3072 || c.Collation == "" {
+					return Plan{}, ErrStructure
+				}
+			}
+			p.PK = append(p.PK, c.Column)
+		}
+	}
+	if !clustered {
+		p.Index = "_tidb_rowid"
+		p.PK = []Column{{Name: p.Index, SQLType: "bigint"}}
+	}
+	p.Time = cols[strings.ToLower(s.TimeColumn)].Column
+	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
+		return Plan{}, ErrStructure
+	}
+	if len(p.PK) == 0 || len(p.PK) > 16 || !tidbValidTime(p.Time, p.Spec.Target.unixClock()) {
+		return Plan{}, ErrStructure
+	}
+	for _, f := range s.Filters {
+		c, ok := cols[strings.ToLower(f.Field)]
+		if !ok || !validFilterColumn(f, c.Column, s.TimeColumn) || tidbISO(p) && strings.EqualFold(f.Field, s.TimeColumn) {
+			return Plan{}, ErrStructure
+		}
+	}
+	var err error
+	p.Shape, err = planHash(p.Version, t.TableID, kind, cols, p.PK)
+	return p, err
+}
+
 func (e TiDBEngine) shape(ctx context.Context, q mysqlQuery, s Spec, check tidbTableCheck) (Plan, error) {
 	t := s.Target
 	if t != check.target || t.TableID == "" || check.grantee == "" || (check.kind != "CLUSTERED" && check.kind != "NONCLUSTERED") {
@@ -130,54 +185,18 @@ func (e TiDBEngine) shape(ctx context.Context, q mysqlQuery, s Spec, check tidbT
 		return Plan{}, sessionError(ctx, ErrStructure)
 	}
 	defer rows.Close()
-	p := Plan{Spec: s, Index: "PRIMARY", Version: string(TiDBTuple)}
-	cols := map[string]planColumn{}
+	var colRows []tidbColumnRow
 	for rows.Next() {
-		var c planColumn
-		var seq, prefix sql.NullInt64
-		if rows.Scan(&c.Name, &c.SQLType, &c.Collation, &c.MaxBytes, &c.Precision, &c.Extra, &c.Nullable, &seq, &prefix) != nil || !sessionIdentifier.MatchString(c.Name) || c.SQLType == "" || slices.Contains(strings.Fields(strings.ToUpper(c.Extra)), "GENERATED") {
+		var r tidbColumnRow
+		if rows.Scan(&r.c.Name, &r.c.SQLType, &r.c.Collation, &r.c.MaxBytes, &r.c.Precision, &r.c.Extra, &r.c.Nullable, &r.seq, &r.prefix) != nil {
 			return Plan{}, ErrStructure
 		}
-		name := strings.ToLower(c.Name)
-		if _, duplicate := cols[name]; duplicate || name == "_tidb_rowid" {
-			return Plan{}, ErrStructure
-		}
-		cols[name] = c
-		if seq.Valid {
-			if !clustered || prefix.Valid || seq.Int64 != int64(len(p.PK)+1) || c.Nullable != "NO" {
-				return Plan{}, ErrStructure
-			}
-			if mysqlIntegerBits(c.SQLType) == 0 {
-				base := planBaseType(c.SQLType)
-				if (base != "varchar" && base != "char") || c.MaxBytes < 1 || c.MaxBytes > 3072 || c.Collation == "" {
-					return Plan{}, ErrStructure
-				}
-			}
-			p.PK = append(p.PK, c.Column)
-		}
+		colRows = append(colRows, r)
 	}
 	if rows.Err() != nil || rows.Close() != nil {
 		return Plan{}, sessionError(ctx, ErrStructure)
 	}
-	if !clustered {
-		p.Index = "_tidb_rowid"
-		p.PK = []Column{{Name: p.Index, SQLType: "bigint"}}
-	}
-	p.Time = cols[strings.ToLower(s.TimeColumn)].Column
-	if p.Spec.Target.TimeRule == BeijingCalendar && planBaseType(p.Time.SQLType) == "datetime" {
-		return Plan{}, ErrStructure
-	}
-	if len(p.PK) == 0 || len(p.PK) > 16 || !tidbValidTime(p.Time, p.Spec.Target.unixClock()) {
-		return Plan{}, ErrStructure
-	}
-	for _, f := range s.Filters {
-		c, ok := cols[strings.ToLower(f.Field)]
-		if !ok || !validFilterColumn(f, c.Column, s.TimeColumn) || tidbISO(p) && strings.EqualFold(f.Field, s.TimeColumn) {
-			return Plan{}, ErrStructure
-		}
-	}
-	p.Shape, err = planHash(p.Version, t.TableID, kind, cols, p.PK)
-	return p, err
+	return tidbBuildPlanShape(s, t, kind, colRows)
 }
 
 func (s *TiDBScan) primaryReadHint() string {
