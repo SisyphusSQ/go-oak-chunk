@@ -73,3 +73,17 @@ keys on the previous page, including misses. The wait honors cancellation. `Scan
 to the saved counters and keep the same upper key and cutoff. With `EnforceTotalBudget`,
 the pre-write verification consumes up to half the remaining read allowance by integer range
 width. Failure to prove the whole pass stops before the first write.
+
+For a paced integer scan, a miss can enable a bounded aggregate on the next
+interval. Only a proven zero-match interval may advance as a unit. If any key
+matches, the original ordered page and per-row write checks still apply.
+A mixed interval charges both the aggregate and the page to `Cursor.Scanned`
+and read pacing. `VisibleRows` describes the page itself. The probe is skipped
+for whole-pass admission, string keys and insufficient remaining read budget.
+
+`IsPrimaryReadRollback(runErr)` recognizes only the direct error from an
+unconfirmed rollback of the SELECT-only segment transaction. It still matches
+`ErrRollback`. Discard the physical connection and independently verify stop.
+Require a joined runner, select phase, NoWrite, NotDue, no open intent and
+a complete committed ledger before distinguishing this from a write failure.
+Never use this signal to acknowledge an earlier batch or to authorize replay.
