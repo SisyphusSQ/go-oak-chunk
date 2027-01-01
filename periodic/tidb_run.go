@@ -44,6 +44,11 @@ type tidbRun struct {
 	clock                 func() time.Time
 	extendFirst           bool
 	combineDateChecks     bool
+	combinePlanCheck      bool
+	writerAccount         string
+	writerGrantee         string
+	oomConfig             bool
+	legacyPK              bool
 	reverseGroupSeek      bool
 	successors            tidbSuccessorBudget
 	*mysqlRun             // common lifecycle, budget, batching and receipt handling only
@@ -90,13 +95,20 @@ func (r *tidbRun) markPlanChecked(now time.Time) {
 	r.forcePlanRecheck = false
 }
 
+func (r *tidbRun) checkCurrentPlan(ctx context.Context, q mysqlQuery) (TiDBPlan, error) {
+	if r.combinePlanCheck {
+		return r.engine.checkPlanCompact(ctx, q, r.req.Writer, r.plan, r.writerAccount, r.writerGrantee, r.oomConfig, r.legacyPK)
+	}
+	return r.engine.checkPlan(ctx, q, r.req.Writer, r.plan, r.combineDateChecks)
+}
+
 func (r *tidbRun) forcedPlanRecheck(ctx context.Context) error {
 	if err := r.checkTime(ctx); err != nil {
 		return err
 	}
 	checkCtx, checkCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
 	defer checkCancel()
-	if _, err := r.engine.checkPlan(checkCtx, r.conn, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
+	if _, err := r.checkCurrentPlan(checkCtx, r.conn); err != nil {
 		r.forcePlanRecheck = true
 		r.invalidateReadCaches()
 		return err
@@ -171,23 +183,29 @@ func tidbValidate(req TiDBRequest, h TiDBHooks) error {
 }
 
 func (e TiDBEngine) recheck(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan) (TiDBPlan, error) {
-	return e.checkPlan(ctx, q, s, expected, false)
+	p, _, err := e.checkPlanWithInfo(ctx, q, s, expected, false)
+	return p, err
 }
 
 func (e TiDBEngine) checkPlan(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan, combined bool) (TiDBPlan, error) {
+	p, _, err := e.checkPlanWithInfo(ctx, q, s, expected, combined)
+	return p, err
+}
+
+func (e TiDBEngine) checkPlanWithInfo(ctx context.Context, q mysqlQuery, s Session, expected TiDBPlan, combined bool) (TiDBPlan, tidbTableCheck, error) {
 	check, err := e.writer(ctx, q, s, combined && expected.datePrefix())
 	if err != nil {
-		return TiDBPlan{}, err
+		return TiDBPlan{}, tidbTableCheck{}, err
 	}
 	p, err := e.shape(ctx, q, expected.Spec, check)
 	if err != nil {
-		return TiDBPlan{}, err
+		return TiDBPlan{}, tidbTableCheck{}, err
 	}
 	fresh := TiDBPlan{Plan: p, Fallback: expected.Fallback}
 	if len(expected.GroupColumns) > 0 {
 		cfg := p.Spec.TiDBScan
 		if cfg == nil || cfg.GroupIndex == "" || cfg.GroupIndex != "auto" && cfg.GroupIndex != expected.Index || expected.Fallback != "" {
-			return TiDBPlan{}, ErrPlan
+			return TiDBPlan{}, tidbTableCheck{}, ErrPlan
 		}
 		var order *sql.NullInt64
 		if check.date != nil {
@@ -195,25 +213,25 @@ func (e TiDBEngine) checkPlan(ctx context.Context, q mysqlQuery, s Session, expe
 		}
 		ok, err := tidbCheckedGroupMetadata(ctx, q, &fresh, expected.Index, expected.UsesDateIndex(), order)
 		if err != nil {
-			return TiDBPlan{}, err
+			return TiDBPlan{}, tidbTableCheck{}, err
 		}
 		if !ok || !slices.Equal(fresh.GroupColumns, expected.GroupColumns) {
-			return TiDBPlan{}, ErrStructure
+			return TiDBPlan{}, tidbTableCheck{}, ErrStructure
 		}
 	} else if cfg := p.Spec.TiDBScan; cfg != nil {
 		if !singleISOHandle(p) || cfg.GroupIndex != "" && (!cfg.AllowPrimary || expected.Fallback == "") {
-			return TiDBPlan{}, ErrPlan
+			return TiDBPlan{}, tidbTableCheck{}, ErrPlan
 		}
 	} else if expected.Fallback != "" {
-		return TiDBPlan{}, ErrPlan
+		return TiDBPlan{}, tidbTableCheck{}, ErrPlan
 	}
 	if fresh.Shape != expected.Shape {
-		return TiDBPlan{}, ErrStructure
+		return TiDBPlan{}, tidbTableCheck{}, ErrStructure
 	}
 	high := copyCursor(Cursor{Key: expected.HighKey}).Key
 	if high != nil {
 		if _, err := tidbValues(p, high); err != nil {
-			return TiDBPlan{}, ErrPlan
+			return TiDBPlan{}, tidbTableCheck{}, ErrPlan
 		}
 	}
 	fresh.HighKey, fresh.Count = high, expected.Count
@@ -223,9 +241,9 @@ func (e TiDBEngine) checkPlan(ctx context.Context, q mysqlQuery, s Session, expe
 	}
 	fresh.Digest, err = fresh.digest()
 	if err != nil || !matchesPlan(fresh.Plan, expected.Plan) {
-		return TiDBPlan{}, ErrPlan
+		return TiDBPlan{}, tidbTableCheck{}, ErrPlan
 	}
-	return fresh, nil
+	return fresh, check, nil
 }
 
 func (req *TiDBRequest) allowContinuedRead(p TiDBPlan) bool {
@@ -247,7 +265,7 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 	}
 	op, cancel := context.WithTimeout(ctx, req.Remaining.Statement)
 	defer cancel()
-	p, err := e.recheck(op, c, req.Writer, req.Plan)
+	p, initCheck, err := e.checkPlanWithInfo(op, c, req.Writer, req.Plan, false)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +387,11 @@ func (e TiDBEngine) NewRun(ctx context.Context, c *sql.Conn, req TiDBRequest, h 
 		planRecheckInterval: req.PlanRecheckInterval,
 		planRecheckBatches:  planRecheckBatches,
 		combineDateChecks:   req.CombineDateChecks && p.continued && e.CompactChecks,
+		combinePlanCheck:    req.CombinePlanCheck && e.CompactChecks && initCheck.account != "" && initCheck.grantee != "",
+		writerAccount:       initCheck.account,
+		writerGrantee:       initCheck.grantee,
+		oomConfig:           initCheck.oomConfig,
+		legacyPK:            initCheck.legacyPK,
 		extendFirst:         extendFirst,
 		reverseGroupSeek:    reverseGroupSeek,
 		successors:          successors, beforeCommit: h.BeforeCommit}, nil
@@ -394,7 +417,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 	if !r.scanOnly && r.planCheckDue(r.now()) {
 		out.Phase = "structure"
 		checkCtx, checkCancel := context.WithTimeout(ctx, r.req.Remaining.Statement)
-		_, err := r.engine.checkPlan(checkCtx, r.conn, r.req.Writer, r.plan, r.combineDateChecks)
+		_, err := r.checkCurrentPlan(checkCtx, r.conn)
 		checkCancel()
 		if err != nil {
 			r.forcePlanRecheck = true
@@ -545,7 +568,7 @@ func (r *tidbRun) write(ctx context.Context, page []Cursor, b Batch, out *Result
 func (r *tidbRun) guardPage(op context.Context, q mysqlQuery, b Batch, out *Result, checkPlan bool) error {
 	if checkPlan {
 		out.Phase = "structure"
-		if _, err := r.engine.checkPlan(op, q, r.req.Writer, r.plan, r.combineDateChecks); err != nil {
+		if _, err := r.checkCurrentPlan(op, q); err != nil {
 			return err
 		}
 	}

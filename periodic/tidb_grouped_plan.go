@@ -54,45 +54,60 @@ func tidbGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index str
 	return tidbCheckedGroupMetadata(ctx, q, p, index, allowDateIndex, nil)
 }
 
+type tidbGroupMetadataRow struct {
+	name, kind, visible                           string
+	order, field, typ, collation, nullable, extra sql.NullString
+	id                                            int64
+	seq, nonunique                                int
+	prefix, width                                 sql.NullInt64
+}
+
 func tidbCheckedGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool, dateOrder *sql.NullInt64) (bool, error) {
 	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
 		return false, nil
 	}
-	datePrefix := p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix
 	t := p.Spec.Target
 	rows, err := q.QueryContext(ctx, tidbGroupSQL, t.Schema, t.Table)
 	if err != nil {
 		return false, sessionError(ctx, ErrStructure)
 	}
 	defer rows.Close()
-	var indexes []*tidbGroupIndex
+	var groupRows []tidbGroupMetadataRow
 	for rows.Next() {
-		var name, kind, visible string
-		var order, field, typ, collation, nullable, extra sql.NullString
-		var id int64
-		var seq, nonunique int
-		var prefix, width sql.NullInt64
-		if rows.Scan(&name, &id, &seq, &nonunique, &kind, &order, &visible, &prefix, &field, &typ, &collation, &width, &nullable, &extra) != nil {
+		var r tidbGroupMetadataRow
+		if rows.Scan(&r.name, &r.id, &r.seq, &r.nonunique, &r.kind, &r.order, &r.visible, &r.prefix, &r.field, &r.typ, &r.collation, &r.width, &r.nullable, &r.extra) != nil {
 			return false, ErrStructure
 		}
-		if index != "auto" && index != name {
-			continue
-		}
-		if len(indexes) == 0 || indexes[len(indexes)-1].name != name {
-			indexes = append(indexes, &tidbGroupIndex{name: name, id: id, nonunique: nonunique, leading: allowDateIndex && datePrefix && field.String == p.Time.Name})
-		}
-		idx := indexes[len(indexes)-1]
-		col := TiDBGroupColumn{Column: Column{Name: field.String, SQLType: typ.String, Collation: collation.String, MaxBytes: int(width.Int64)}, Nullable: nullable.String == "YES"}
-		if id < 1 || id != idx.id || seq != len(idx.columns)+1 || nonunique != idx.nonunique || (nonunique != 1 && (!idx.leading || nonunique != 0)) || kind != "BTREE" || order.String != "A" || visible != "YES" || prefix.Valid ||
-			!sessionIdentifier.MatchString(name) || !sessionIdentifier.MatchString(col.Name) || !typ.Valid || typ.String == "" ||
-			((!datePrefix || seq == 1 || seq == 2 && !idx.leading) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
-			(nullable.String != "YES" && nullable.String != "NO") || !extra.Valid || extra.String != "" {
-			idx.invalid = true
-		}
-		idx.columns = append(idx.columns, col)
+		groupRows = append(groupRows, r)
 	}
 	if rows.Err() != nil || rows.Close() != nil {
 		return false, sessionError(ctx, ErrStructure)
+	}
+	return tidbApplyGroupMetadata(ctx, q, p, index, allowDateIndex, dateOrder, groupRows)
+}
+
+func tidbApplyGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, index string, allowDateIndex bool, dateOrder *sql.NullInt64, groupRows []tidbGroupMetadataRow) (bool, error) {
+	if !singleISOHandle(p.Plan) || len(p.Spec.Filters) != 0 {
+		return false, nil
+	}
+	datePrefix := p.Spec.TiDBScan != nil && p.Spec.TiDBScan.GroupDatePrefix
+	var indexes []*tidbGroupIndex
+	for _, r := range groupRows {
+		if index != "auto" && index != r.name {
+			continue
+		}
+		if len(indexes) == 0 || indexes[len(indexes)-1].name != r.name {
+			indexes = append(indexes, &tidbGroupIndex{name: r.name, id: r.id, nonunique: r.nonunique, leading: allowDateIndex && datePrefix && r.field.String == p.Time.Name})
+		}
+		idx := indexes[len(indexes)-1]
+		col := TiDBGroupColumn{Column: Column{Name: r.field.String, SQLType: r.typ.String, Collation: r.collation.String, MaxBytes: int(r.width.Int64)}, Nullable: r.nullable.String == "YES"}
+		if r.id < 1 || r.id != idx.id || r.seq != len(idx.columns)+1 || r.nonunique != idx.nonunique || (r.nonunique != 1 && (!idx.leading || r.nonunique != 0)) || r.kind != "BTREE" || r.order.String != "A" || r.visible != "YES" || r.prefix.Valid ||
+			!sessionIdentifier.MatchString(r.name) || !sessionIdentifier.MatchString(col.Name) || !r.typ.Valid || r.typ.String == "" ||
+			((!datePrefix || r.seq == 1 || r.seq == 2 && !idx.leading) && (planBaseType(col.SQLType) != "varchar" || col.MaxBytes <= 0 || col.MaxBytes > 3072)) ||
+			(r.nullable.String != "YES" && r.nullable.String != "NO") || !r.extra.Valid || r.extra.String != "" {
+			idx.invalid = true
+		}
+		idx.columns = append(idx.columns, col)
 	}
 	// Keep the original preference for an eligible group/date index.
 	// Both paths consume the same catalog read.
@@ -138,6 +153,7 @@ func tidbCheckedGroupMetadata(ctx context.Context, q mysqlQuery, p *TiDBPlan, in
 		if !verified.Valid || verified.Int64 != 1 {
 			return false, nil
 		}
+		var err error
 		p.Index, p.Prefix, p.GroupColumns = idx.name, names, idx.columns
 		p.Shape, err = planHash(p.Shape, "tidb.grouped.v1", idx.name, idx.id, idx.columns)
 		return true, err

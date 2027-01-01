@@ -36,7 +36,29 @@ func tidbServerError(err error, code uint16) bool {
 	return errors.As(err, &server) && server.Number == code
 }
 
+func tidbParsePKKind(raw string, legacy bool) (string, bool) {
+	if !legacy {
+		if raw == "CLUSTERED" || raw == "NONCLUSTERED" {
+			return raw, true
+		}
+		return "", false
+	}
+	switch {
+	case raw == "NOT_SHARDED(PK_IS_HANDLE)", strings.HasPrefix(raw, "PK_AUTO_RANDOM_BITS="):
+		return "CLUSTERED", true
+	case raw == "NOT_SHARDED", strings.HasPrefix(raw, "SHARD_BITS="):
+		return "NONCLUSTERED", true
+	default:
+		return "", false
+	}
+}
+
 func tidbPhysical(ctx context.Context, q mysqlQuery, t Target, date *tidbDateCatalog) (id, kind string, err error) {
+	id, kind, _, err = tidbPhysicalWithMode(ctx, q, t, date)
+	return id, kind, err
+}
+
+func tidbPhysicalWithMode(ctx context.Context, q mysqlQuery, t Target, date *tidbDateCatalog) (id, kind string, legacyPK bool, err error) {
 	var engine string
 	var n int64
 	read := func(legacy bool, pk *string) error {
@@ -62,31 +84,32 @@ func tidbPhysical(ctx context.Context, q mysqlQuery, t Target, date *tidbDateCat
 	}
 	err = read(false, &kind)
 	if tidbServerError(err, 1054) {
+		legacyPK = true
 		var sharding string
 		err = read(true, &sharding)
-		switch {
-		case sharding == "NOT_SHARDED(PK_IS_HANDLE)", strings.HasPrefix(sharding, "PK_AUTO_RANDOM_BITS="):
-			kind = "CLUSTERED"
-		case sharding == "NOT_SHARDED", strings.HasPrefix(sharding, "SHARD_BITS="):
-			kind = "NONCLUSTERED"
-		default:
-			return "", "", ErrStructure
+		var ok bool
+		kind, ok = tidbParsePKKind(sharding, true)
+		if !ok {
+			return "", "", true, ErrStructure
 		}
 	}
 	if err != nil || n <= 0 || engine != "InnoDB" || (kind != "CLUSTERED" && kind != "NONCLUSTERED") {
-		return "", "", sessionError(ctx, ErrStructure)
+		return "", "", legacyPK, sessionError(ctx, ErrStructure)
 	}
 	id = strconv.FormatInt(n, 10)
 	if t.TableID != "" && t.TableID != id {
-		return "", "", ErrIdentity
+		return "", "", legacyPK, ErrIdentity
 	}
-	return id, kind, nil
+	return id, kind, legacyPK, nil
 }
 
 // Private, short-lived evidence. Never put it on a plan or a checkpoint.
 type tidbTableCheck struct {
 	target        Target
 	kind, grantee string
+	account       string
+	oomConfig     bool
+	legacyPK      bool
 	groupSet      bool
 	date          *tidbDateCatalog
 }
@@ -105,11 +128,13 @@ func (e TiDBEngine) checkedIdentity(ctx context.Context, q mysqlQuery, t Target,
 	var connection uint64
 	var auto, quota int
 	fields := []any{&cluster, &account, &schema, &connection, &zone, &version, &auto, &quota}
+	var oomConfig bool
 	var err error
 	if e.CompactChecks {
 		fields = append(fields, &oom)
 		err = q.QueryRowContext(ctx, tidbIdentitySQL+",@@global.tidb_mem_oom_action").Scan(fields...)
 		if tidbServerError(err, 1193) {
+			oomConfig = true
 			err = q.QueryRowContext(ctx, tidbIdentitySQL+","+tidbOOMConfig).Scan(fields...)
 		}
 	} else {
@@ -126,6 +151,7 @@ func (e TiDBEngine) checkedIdentity(ctx context.Context, q mysqlQuery, t Target,
 	if !e.CompactChecks {
 		err = q.QueryRowContext(ctx, "SELECT @@global.tidb_mem_oom_action").Scan(&oom)
 		if tidbServerError(err, 1193) {
+			oomConfig = true
 			err = q.QueryRowContext(ctx, "SELECT "+tidbOOMConfig).Scan(&oom)
 		}
 	}
@@ -137,12 +163,21 @@ func (e TiDBEngine) checkedIdentity(ctx context.Context, q mysqlQuery, t Target,
 	if combined && e.CompactChecks {
 		date = &tidbDateCatalog{grantee: grantee}
 	}
-	id, kind, err := tidbPhysical(ctx, q, t, date)
+	id, kind, legacyPK, err := tidbPhysicalWithMode(ctx, q, t, date)
 	if err != nil {
 		return Session{}, tidbTableCheck{}, err
 	}
 	t.TableID, t.AccountDigest = id, digest
-	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{target: t, kind: kind, grantee: grantee, date: date, groupSet: tidbGroupSetRelease(version)}, nil
+	return Session{Target: t, ConnectionID: connection}, tidbTableCheck{
+		target:    t,
+		kind:      kind,
+		grantee:   grantee,
+		account:   account,
+		oomConfig: oomConfig,
+		legacyPK:  legacyPK,
+		date:      date,
+		groupSet:  tidbGroupSetRelease(version),
+	}, nil
 }
 
 // Acquire records a non-secret reference to an already-held platform lease.

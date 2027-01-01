@@ -83,6 +83,12 @@ type TiDBRequest struct {
 	// CombineDateChecks combines the physical, safety and ordering reads
 	// within each continued date page's guard. Requires CompactChecks.
 	CombineDateChecks bool `json:",omitempty"`
+	// CombinePlanCheck runs each per-batch plan recheck (session identity,
+	// physical table, privileges, foreign keys, triggers, collation ordering,
+	// columns, and secondary indexes) in a single UNION ALL query inside the
+	// active transaction when TiDBEngine.CompactChecks is enabled. Zero
+	// preserves the legacy multi-query recheck.
+	CombinePlanCheck bool `json:",omitempty"`
 	// UseDateReadAhead permits bounded read-only batches at a dense
 	// inclusive date boundary on a fresh continued scan. Never extends
 	// a transaction, cursor, row limit or deadline. Defaults to false.
