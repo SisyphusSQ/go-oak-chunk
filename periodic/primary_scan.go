@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"time"
 )
 
@@ -24,6 +25,16 @@ func primaryCompare(a, b string) int {
 
 func primaryTable(p Plan) string { return pageTable(p) + " FORCE INDEX (`PRIMARY`)" }
 
+// A socket deadline may precede cancellation of the enclosing context.
+// Preserve only the timeout category, never driver text or query values.
+func primaryCandidateError(ctx context.Context, cause error) error {
+	var network net.Error
+	if ctx.Err() == nil && (errors.Is(cause, context.DeadlineExceeded) || errors.As(cause, &network) && network.Timeout()) {
+		return errors.Join(ErrCandidate, context.DeadlineExceeded)
+	}
+	return sessionError(ctx, ErrCandidate)
+}
+
 func primaryOne(ctx context.Context, q mysqlQuery, p Plan, tail string, args ...any) (string, error) {
 	var id string
 	err := q.QueryRowContext(ctx, "SELECT `id` FROM "+primaryTable(p)+tail, args...).Scan(&id)
@@ -31,7 +42,7 @@ func primaryOne(ctx context.Context, q mysqlQuery, p Plan, tail string, args ...
 		return "", nil
 	}
 	if err != nil {
-		return "", sessionError(ctx, ErrCandidate)
+		return "", primaryCandidateError(ctx, err)
 	}
 	if _, err := primaryKey(p, id); err != nil {
 		return "", ErrCandidate
@@ -171,19 +182,21 @@ func primaryCount(ctx context.Context, q mysqlQuery, p Plan, cap int64, c Primar
 // Let MySQL evaluate the full predicate including column collations. Return
 // one row for every inspected key, including misses, so a scan budget cannot
 // turn into a bound on affected rows. Do not prefetch the next write batch.
-func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, limit int) ([]Cursor, error) {
+func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, readFrom string, limit int) ([]Cursor, error) {
 	predicate, args, err := primaryPredicate(p)
 	if err != nil {
 		return nil, err
 	}
-	bounds, err := primaryBounds(p, *e)
+	pageBounds := *e
+	pageBounds.Lower = readFrom
+	bounds, err := primaryBounds(p, pageBounds)
 	if err != nil {
 		return nil, err
 	}
 	query := "SELECT `id`, CASE WHEN " + predicate + " THEN " + quoted(p.Time.Name) + " END FROM " + primaryTable(p) + primaryBetween + " ORDER BY `id` LIMIT ?"
 	rows, err := tx.QueryContext(ctx, query, append(append(args, bounds...), limit)...)
 	if err != nil {
-		return nil, sessionError(ctx, ErrCandidate)
+		return nil, primaryCandidateError(ctx, err)
 	}
 	defer rows.Close()
 	var page []Cursor
@@ -194,7 +207,7 @@ func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, l
 		if rows.Scan(&key, &ts) != nil || e.VisibleRows >= int64(limit) {
 			return nil, ErrCandidate
 		}
-		if _, err := primaryKey(p, key); err != nil || primaryCompare(key, e.Lower) < 0 || primaryCompare(key, e.Upper) > 0 || prev != "" && primaryCompare(key, prev) <= 0 {
+		if _, err := primaryKey(p, key); err != nil || primaryCompare(key, readFrom) < 0 || primaryCompare(key, e.Upper) > 0 || prev != "" && primaryCompare(key, prev) <= 0 {
 			return nil, ErrCandidate
 		}
 		prev = key
@@ -208,8 +221,8 @@ func primaryReadPage(ctx context.Context, tx *sql.Tx, p Plan, e *PrimaryEvent, l
 		}
 		page = append(page, cur)
 	}
-	if rows.Err() != nil || rows.Close() != nil {
-		return nil, sessionError(ctx, ErrCandidate)
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, primaryCandidateError(ctx, err)
 	}
 	// If LIMIT cut a segment short, never skip the unobserved suffix.
 	if e.VisibleRows == int64(limit) {
@@ -237,7 +250,11 @@ func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int
 	committing := false
 	defer func() {
 		if !committing && tx.Rollback() != nil {
-			failure = errors.Join(failure, ErrRollback)
+			if failure == nil {
+				failure = ErrRollback
+			} else {
+				failure = primaryReadRollback{cause: failure}
+			}
 		}
 	}()
 	p := r.req.Plan
@@ -262,17 +279,7 @@ func (r *primaryRun) readSegment(ctx context.Context, c PrimaryCursor, limit int
 		size := min(r.scan.Span, r.scan.Rows-c.Scanned, int64(limit))
 		e, page, err = boundedScanPage(op, tx, p, c, size)
 	} else {
-		e, err = primaryRange(op, tx, p, c, r.scan.Span)
-		if err != nil {
-			return PrimaryEvent{}, nil, err
-		}
-		if e.Lower != "" {
-			maxVisible := min(int64(limit), r.scan.Rows-c.Scanned, e.SpanRows)
-			page, err = primaryReadPage(op, tx, p, &e, int(maxVisible))
-			if err != nil {
-				return PrimaryEvent{}, nil, err
-			}
-		}
+		e, page, err = r.readIntegerSegment(op, tx, p, c, int64(limit))
 	}
 	if err != nil {
 		return PrimaryEvent{}, nil, err

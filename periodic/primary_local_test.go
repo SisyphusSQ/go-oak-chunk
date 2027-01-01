@@ -100,3 +100,76 @@ func TestPrimaryLocal(t *testing.T) {
 	}
 	t.Logf("primary rows=%d scanned=%d empty segments=%d, held upper bound=%s, receipts=%d", out.ConfirmedRows, saved.Scanned, advances, saved.High, len(events.receipts))
 }
+
+// Compare 100-key segments with a wider empty interval. Both runs use a
+// 100-row DELETE budget per statement. Then backfill scattered eligible rows.
+func TestPrimaryEmptyPagesLocal(t *testing.T) {
+	s := startLocal(t)
+	spec := s.table(t, "empty_pages", "INT")
+	spec.Strategy = MySQLPrimary
+	localExec(t, s.admin, "ALTER TABLE empty_pages DROP INDEX idx_ts, MODIFY ts DATETIME(6) NULL")
+	localExec(t, s.admin, "INSERT INTO empty_pages(id,tenant,ts) VALUES (1,7,'2026-01-01')")
+	for n := 1; n < 20100; n *= 2 {
+		localExec(t, s.admin, "INSERT INTO empty_pages(id,tenant,ts) SELECT id+?,tenant,ts FROM empty_pages WHERE id<=?", n, 20100-n)
+	}
+	localExec(t, s.admin, "UPDATE empty_pages SET ts=NULL WHERE id=991")
+	ctx := context.Background()
+	engine := PrimaryEngine{}
+	plan, err := engine.PlanForScan(ctx, s.admin, spec, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(span int64, want int64) int {
+		writer, base := s.writer(t, plan)
+		defer func() {
+			if err := engine.Release(ctx, writer, base.Writer); err != nil {
+				t.Error(err)
+			}
+		}()
+		base.Remaining.BatchSize = 100
+		base.Remaining.Rows = nil
+		var events localEvents
+		var advances int
+		var cp PrimaryCursor
+		hooks := PrimaryHooks{MySQLHooks: events.hooks(), Save: func(_ context.Context, e PrimaryEvent) error {
+			if e.Phase == PrimaryAdvance {
+				advances++
+			}
+			cp = e.Cursor
+			return nil
+		}}
+		ack := hooks.AfterCommit
+		hooks.AfterCommit = func(ctx context.Context, receipt Receipt) error {
+			ev, ok := PrimaryProgress(ctx)
+			if !ok || receipt.AffectedRows > 100 || !cp.Pending {
+				t.Fatal("lost write fence")
+			}
+			cp = ev.Cursor
+			return ack(ctx, receipt)
+		}
+		req := PrimaryRequest{MySQLRequest: base, Scan: PrimaryLimits{Span: span, Rows: 100000, Duration: time.Minute}}
+		runner, err := engine.NewPacedRun(ctx, writer, req, hooks, 50000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		out, err := runner.Run(ctx)
+		if err != nil || out.Reason != oak.ControlledExhausted || out.ConfirmedRows != want || cp.Confirmed != want || !cp.Complete || cp.Pending || cp.After != "20100" || cp.Scanned < 20100 || want == 0 && cp.Scanned != 20100 {
+			t.Fatalf("span=%d count=%d checkpoint=%+v err=%v", span, out.ConfirmedRows, cp, err)
+		}
+		t.Logf("span=%d advances=%d charged=%d deleted=%d elapsed=%s", span, advances, cp.Scanned, out.ConfirmedRows, time.Since(started))
+		return advances
+	}
+	if run(100, 0) != 201 || run(10000, 0) != 3 {
+		t.Fatal("unbounded empty page overhead")
+	}
+	localExec(t, s.admin, "UPDATE empty_pages SET ts='2025-12-31' WHERE id IN (1,200,201,202,20100)")
+	localExec(t, s.admin, "UPDATE empty_pages SET tenant=8 WHERE id=201")
+	localExec(t, s.admin, "UPDATE empty_pages SET flag=3 WHERE id=202")
+	run(10000, 3)
+	if localInt(t, s.admin, "SELECT COUNT(*) FROM empty_pages") != 20097 ||
+		localInt(t, s.admin, "SELECT COUNT(*) FROM empty_pages WHERE id IN (1,200,20100)") != 0 ||
+		localInt(t, s.admin, "SELECT COUNT(*) FROM empty_pages WHERE id IN (201,202,991)") != 3 {
+		t.Fatal("incorrect retained rows")
+	}
+}

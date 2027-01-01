@@ -11,13 +11,15 @@ import (
 
 type primaryRun struct {
 	*mysqlRun
-	pace    *primaryReadPacer
-	scan    PrimaryLimits
-	save    func(context.Context, PrimaryEvent) error
-	cursor  PrimaryCursor
-	segment PrimaryEvent
-	enforce bool
-	yieldAt time.Time
+	pace         *primaryReadPacer
+	scan         PrimaryLimits
+	save         func(context.Context, PrimaryEvent) error
+	cursor       PrimaryCursor
+	segment      PrimaryEvent
+	enforce      bool
+	yieldAt      time.Time
+	lastEmpty    bool
+	mixedThrough string
 }
 
 var errPrimaryYield = errors.New("periodic: primary scan paused")
@@ -262,8 +264,9 @@ func (r *primaryRun) readPrimary(ctx context.Context, _ *Cursor, limit int) ([]C
 			return nil, r.checkpoint(ctx, event)
 		}
 		if r.pace != nil {
-			r.pace.charge(started, event.VisibleRows)
+			r.pace.charge(started, event.Cursor.Scanned-r.cursor.Scanned)
 		}
+		r.lastEmpty = len(page) == 0
 		if len(page) > 0 {
 			r.segment = event
 			return page, nil
