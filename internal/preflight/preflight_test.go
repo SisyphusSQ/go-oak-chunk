@@ -157,6 +157,13 @@ func TestEstimateRows_OceanBasePlanText(t *testing.T) {
 	}
 }
 
+func TestParseOBPlanRows_LongLine(t *testing.T) {
+	plan := "|ID|EST.ROWS|\n|0|10|\n" + strings.Repeat("-", 1<<20) + "\n|1|123456|"
+	if n, ok := parseOBPlanRows(plan); !ok || n != 123456 {
+		t.Fatalf("estimated = %d, ok = %v, want 123456, true", n, ok)
+	}
+}
+
 func TestEstimateRows_NoEstimateReturnsZero(t *testing.T) {
 	db := newExplainDB(t, &explainFakeDriverState{
 		columns: []string{"Query Plan"},
